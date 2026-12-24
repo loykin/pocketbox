@@ -144,6 +144,8 @@ jobs:
           POCKETBOX_CACHE_DIR: ${{ github.workspace }}/target/no-cache
           UNKERNEL_RS_CACHE_DIR: ${{ github.workspace }}/target/no-cache
           POCKETBOX_STATS: "1"
+          # Git Bash would make Windows paths of those in the guest.
+          MSYS_NO_PATHCONV: "1"
         run: |
           box=$(ls target/dist/pocketbox*)
           time "$box" exec -- uname -a

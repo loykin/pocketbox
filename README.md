@@ -49,7 +49,7 @@ pocketbox pack                  # or: pocketbox pack -f other.toml
 - **Do not pack credentials**: whoever has the executable can read them. The state file has those entered later.
 - Without `[start]` the executable is a pocketbox to give a command to, and `devbox --pocketbox shell` makes it that. Other options of `exec` and `shell` go into `start.options`; a program without a terminal can have `start.env` and `start.timeout`.
 - `--into FILE` uses the pocketbox executable of another system instead of the running one, except that one for macOS has to be made on macOS, which signs it.
-- Everything can be given on the command line too, see `pocketbox pack --help`.
+- Everything can be given on the command line too, see `pocketbox pack --help`. Git Bash on Windows changes guest paths there into Windows paths unless `MSYS_NO_PATHCONV=1` is set; a recipe is not affected.
 
 ## Status
 
