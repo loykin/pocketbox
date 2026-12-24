@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows x64, os: windows-latest }
+          - { name: Linux x64, os: ubuntu-latest }
+          - { name: macOS arm64, os: macos-latest }
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Our engine is off by default where it has not been tried enough: test it, not the
+      # emulator of the kernel. The runners have no Hypervisor.framework, so macOS tests the JIT.
+      POCKETBOX_JIT: "1"
+      POCKETBOX_CACHE_DIR: ${{ github.workspace }}/target/guest
+      UNKERNEL_RS_CACHE_DIR: ${{ github.workspace }}/target/guest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Cache the guest's downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          # Not the compiled kernel: it only fits the processor it was made on.
+          path: |
+            target/guest
+            !target/guest/**/*.cwasm
+          key: guest-${{ hashFiles('third_party/unkernel-rs/src/cache.rs') }}
+
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
+      - name: Fetch the guest
+        run: cargo run --release --locked -- fetch
+
+      # Each part runs even if another failed, to see all that is wrong at once.
+      - name: Engine against the results of an arm64 processor
+        if: ${{ !cancelled() }}
+        run: cargo test --release --locked -p pocketbox-cpu
+      - name: Command
+        if: ${{ !cancelled() }}
+        run: cargo test --release --locked -p pocketbox
+      - name: VM library
+        if: ${{ !cancelled() }}
+        run: >
+          cargo test --release --locked -p unkernel-rs --no-fail-fast --
+          --skip smp_guest_runs_concurrent_jobs_with_jit
+          --skip cranelift_jit_compiles_blocks_without_errors
+      # These two look at the counters of the library's own JIT, which ours replaces.
+      - name: VM library, its own JIT
+        if: ${{ !cancelled() }}
+        env:
+          POCKETBOX_JIT: "0"
+        run: cargo test --release --locked -p unkernel-rs --test integration -- _jit
+
+      - name: Build the self-contained executable
+        if: ${{ !cancelled() }}
+        run: scripts/pack.sh
+      - name: Run it alone, without a cache
+        if: ${{ !cancelled() }}
+        env:
+          POCKETBOX_CACHE_DIR: ${{ github.workspace }}/target/no-cache
+          UNKERNEL_RS_CACHE_DIR: ${{ github.workspace }}/target/no-cache
+          POCKETBOX_STATS: "1"
+        run: |
+          box=$(ls target/dist/pocketbox*)
+          time "$box" exec -- uname -a
+          test ! -e target/no-cache
