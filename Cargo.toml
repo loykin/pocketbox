@@ -1,0 +1,27 @@
+[workspace]
+members = ["crates/pocketbox-cpu", "third_party/unkernel-rs"]
+exclude = ["third_party/unkernel-rs/bindings"]
+
+[package]
+name = "pocketbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A Linux work environment for agents in one executable"
+publish = false
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+pocketbox-cpu = { path = "crates/pocketbox-cpu" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3"
+unkernel-rs = { path = "third_party/unkernel-rs" }
+wasmtime = { version = "48.0.10", default-features = false, features = ["runtime", "std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

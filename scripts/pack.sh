@@ -1,0 +1,21 @@
+#!/bin/sh
+# Builds target/dist/pocketbox, one file with the kernel and the Linux image inside.
+# The pinned files are downloaded once unless they are in the cache; OFFLINE=1 forbids that.
+#
+# The kernel inside is GPL-2.0-only: whoever gives the file to others has to offer its source.
+set -eu
+cd "$(dirname "$0")/.."
+out=target/dist
+mkdir -p "$out"
+
+POCKETBOX_EMBED= cargo build --release
+target/release/pocketbox embed-files ${OFFLINE:+--offline} target/embed
+POCKETBOX_EMBED="$PWD/target/embed" cargo build --release
+
+cp target/release/pocketbox "$out/pocketbox.new"
+if [ "$(uname)" = Darwin ]; then
+	# Without the entitlement it still runs, without the hypervisor. SIGN names an identity.
+	codesign --force --sign "${SIGN:--}" --entitlements scripts/pocketbox.entitlements "$out/pocketbox.new"
+fi
+mv "$out/pocketbox.new" "$out/pocketbox"
+ls -l "$out/pocketbox"

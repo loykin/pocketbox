@@ -1,0 +1,15 @@
+[package]
+name = "pocketbox-cpu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Runs the user code of an unkernel guest fast: JITs for arm64 and x86-64, and Hypervisor.framework"
+publish = false
+
+[dependencies]
+wasm-encoder = { version = "0.254.2", default-features = false, features = ["std", "wasmparser"] }
+wasmparser = { version = "0.254.2", default-features = false, features = ["std"] }
+wasmtime = { version = "48.0.10", default-features = false, features = ["runtime", "std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

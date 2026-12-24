@@ -1,0 +1,68 @@
+//! A guest the program carries itself, instead of one in the cache.
+
+use crate::cache::{
+    DEFAULT_ALPINE_SHA256, DEFAULT_BUNDLE_SHA256, DEFAULT_UNKERNEL_VERSION, KernelCacheMode,
+    prepare_artifacts_for_cpus, resolve_bundle_path, sha256_hex,
+};
+use std::path::Path;
+use std::sync::OnceLock;
+use wasmtime::{Engine, Result, bail};
+
+/// The contents of what [`crate::Vm::write_embedded_files`] wrote for this very program.
+pub struct Files {
+    /// The upstream release: kernel, initramfs, command line, data disk.
+    pub bundle: &'static [u8],
+    /// Its kernel, patched and compiled for this processor.
+    pub kernel: &'static [u8],
+    pub alpine: &'static [u8],
+}
+
+static FILES: OnceLock<Files> = OnceLock::new();
+
+/// Makes VMs use `files` for the default release, before the first one boots.
+///
+/// # Safety
+/// `kernel` is native code that will run as it is.
+pub unsafe fn provide(files: Files) {
+    let _ = FILES.set(files);
+}
+
+pub(crate) fn get() -> Option<&'static Files> {
+    FILES.get()
+}
+
+/// Writes to `dir` the files of [`Files`].
+pub(crate) fn write(engine: &Engine, cache_root: &Path, offline: bool, dir: &Path) -> Result<()> {
+    if !pocketbox_cpu::enabled() {
+        bail!("the kernel has to be compiled for the JIT");
+    }
+    let art = prepare_artifacts_for_cpus(
+        engine,
+        None,
+        Some("alpine"),
+        None,
+        cache_root,
+        DEFAULT_UNKERNEL_VERSION,
+        offline,
+        true,
+        KernelCacheMode::Reuse,
+        1,
+    )?;
+    let bundle = resolve_bundle_path(None, cache_root, DEFAULT_UNKERNEL_VERSION, offline)?;
+    let Some(alpine) = art.distro_path else {
+        bail!("no Alpine image");
+    };
+    std::fs::create_dir_all(dir)?;
+    for (from, name, pin) in [
+        (&bundle, "unkernel.wasm", DEFAULT_BUNDLE_SHA256),
+        (&alpine, "alpine.erofs", DEFAULT_ALPINE_SHA256),
+    ] {
+        let bytes = std::fs::read(from)?;
+        if sha256_hex(&bytes) != pin {
+            bail!("{} is not the pinned one", from.display());
+        }
+        std::fs::write(dir.join(name), bytes)?;
+    }
+    std::fs::write(dir.join("kernel.cwasm"), art.module.serialize()?)?;
+    Ok(())
+}
