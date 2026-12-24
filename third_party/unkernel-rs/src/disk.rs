@@ -575,6 +575,12 @@ impl DiskIdentity {
     }
 }
 
+/// The contents of a read-only disk that is not a file.
+pub trait Image: Send + Sync {
+    fn size(&self) -> u64;
+    fn read_at(&self, dst: &mut [u8], off: u64) -> io::Result<()>;
+}
+
 /// Host block device backing `/dev/wda`, `/dev/wdb`, etc.
 pub struct BlockDevice {
     base_path: PathBuf,
@@ -585,9 +591,18 @@ pub struct BlockDevice {
     pub read_only: bool,
     /// When `Some`, writes go to an in-memory 4 KiB copy-on-write overlay and never mutate `file`.
     cow: Option<Mutex<DirtyBlocks>>,
+    /// When `Some`, what is read, instead of `file`.
+    image: Option<Arc<dyn Image>>,
 }
 
 impl BlockDevice {
+    /// This read-only disk with other contents.
+    pub(crate) fn with_image(mut self, image: Arc<dyn Image>) -> Self {
+        self.size = image.size();
+        self.image = Some(image);
+        self
+    }
+
     pub fn open_readonly(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("open disk {}", path.display()))?;
         Self::from_readonly_file(path, Arc::new(file))
@@ -603,6 +618,7 @@ impl BlockDevice {
             size,
             read_only: true,
             cow: None,
+            image: None,
         })
     }
 
@@ -623,6 +639,7 @@ impl BlockDevice {
                 } else {
                     None
                 },
+                image: None,
             })
         } else {
             let file = OpenOptions::new()
@@ -639,6 +656,7 @@ impl BlockDevice {
                 size,
                 read_only: false,
                 cow: None,
+                image: None,
             })
         }
     }
@@ -666,6 +684,7 @@ impl BlockDevice {
             size: snap.size,
             read_only: false,
             cow: Some(Mutex::new(snap.dirty_blocks.clone())),
+            image: None,
         })
     }
 
@@ -712,6 +731,9 @@ impl BlockDevice {
     }
 
     pub fn read_at(&self, mut off: u64, mut dst: &mut [u8]) -> std::io::Result<()> {
+        if let Some(image) = &self.image {
+            return image.read_at(dst, off);
+        }
         if let Some(cow_mu) = &self.cow {
             let cow = cow_mu.lock().unwrap();
             while !dst.is_empty() {

@@ -1,4 +1,5 @@
 mod embedded;
+mod pack;
 
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -425,6 +426,49 @@ enum Commands {
         cache_dir: Option<PathBuf>,
     },
 
+    /// Make an executable like this one, with tools and files in its Linux
+    ///
+    /// The result needs nothing else to run. With arguments after `--` it runs as if it were
+    /// given these first, `{dir}` being the directory it is in; `--pocketbox` as its first
+    /// argument leaves them out.
+    #[command(
+        after_help = "Example:\n  pocketbox pack -o devbox --mem 1024 \\\n    \
+        --allow-host alpinelinux.org --run 'apk add git python3' \\\n    \
+        --add ./agent:/usr/local/bin/agent -- exec -m .:/work -w /work -- agent"
+    )]
+    Pack {
+        #[command(flatten)]
+        vm: CommonVmArgs,
+
+        /// Add a file or directory of the host: HOST_PATH:/GUEST_PATH (repeatable)
+        #[arg(long)]
+        add: Vec<String>,
+
+        /// Run a shell command as root in the guest and keep what it changes (repeatable)
+        #[arg(long)]
+        run: Vec<String>,
+
+        /// The executable to write
+        #[arg(short = 'o', long)]
+        output: PathBuf,
+
+        /// Put it into this pocketbox executable, made for another system, instead of this one
+        #[arg(long)]
+        into: Option<PathBuf>,
+
+        /// Identity to sign an executable for macOS with
+        #[arg(long, default_value = "-")]
+        sign: String,
+
+        /// Timeout of each command in milliseconds
+        #[arg(long, default_value_t = 1_800_000)]
+        timeout_ms: u64,
+
+        /// Arguments the executable starts with (pass after `--`)
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+
     /// Boot a disposable Linux VM, execute a command, and exit with its status code
     Exec {
         #[command(flatten)]
@@ -467,7 +511,7 @@ enum Commands {
         cmd: Vec<String>,
     },
 
-    /// Boot Linux and attach an interactive PTY shell
+    /// Boot Linux and attach a shell, or another program, to the terminal
     Shell {
         #[command(flatten)]
         vm: CommonVmArgs,
@@ -479,6 +523,10 @@ enum Commands {
         /// Guest working directory
         #[arg(short = 'w', long)]
         cwd: Option<String>,
+
+        /// Program and arguments to run instead of a shell (pass after `--`)
+        #[arg(last = true)]
+        cmd: Vec<String>,
     },
 
     /// Start a long-lived NDJSON stdin/stdout sandbox daemon for external AI agents
@@ -740,10 +788,31 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<i32> {
-    let cli = Cli::parse();
     pocketbox_cpu::prefer();
     embedded::install();
+    let cli = Cli::parse_from(pack::install(std::env::args_os().collect())?);
     match cli.command {
+        Commands::Pack {
+            vm,
+            add,
+            run,
+            output,
+            into,
+            sign,
+            timeout_ms,
+            args,
+        } => pack::run(
+            vm.to_vm_config()?,
+            pack::Options {
+                add,
+                run,
+                output,
+                into,
+                sign,
+                timeout_ms,
+                args,
+            },
+        ),
         Commands::EmbedFiles { vm, dir } => {
             Vm::write_embedded_files(&vm.to_vm_config()?, &dir)?;
             Ok(0)
@@ -764,7 +833,7 @@ fn run() -> Result<i32> {
         } => cmd_exec(
             vm, user, cwd, env, timeout_ms, stdin, json, show_diff, commit_cow, cmd,
         ),
-        Commands::Shell { vm, user, cwd } => cmd_shell(vm, user, cwd),
+        Commands::Shell { vm, user, cwd, cmd } => cmd_shell(vm, user, cwd, cmd),
         Commands::Serve { vm } => cmd_serve(vm),
         Commands::Mcp { vm, snapshot_dir } => {
             let cfg = vm.to_vm_config()?;
@@ -1175,7 +1244,12 @@ fn cmd_wrap_mcp(
     Ok(code)
 }
 
-fn cmd_shell(vm_args: CommonVmArgs, user: Option<String>, cwd: Option<String>) -> Result<i32> {
+fn cmd_shell(
+    vm_args: CommonVmArgs,
+    user: Option<String>,
+    cwd: Option<String>,
+    cmd: Vec<String>,
+) -> Result<i32> {
     let cfg = vm_args.to_vm_config()?;
     let vm = Vm::boot(cfg)?;
     let (cols, rows) = terminal_size();
@@ -1183,7 +1257,14 @@ fn cmd_shell(vm_args: CommonVmArgs, user: Option<String>, cwd: Option<String>) -
     #[cfg(any(unix, windows))]
     let _raw = RawModeGuard::enter();
 
-    let code = vm.interactive_pty(cols, rows, user.as_deref(), cwd.as_deref(), None, &[])?;
+    let code = vm.interactive_pty(
+        cols,
+        rows,
+        user.as_deref(),
+        cwd.as_deref(),
+        cmd.first().map(|c| &c[..]),
+        cmd.get(1..).unwrap_or_default(),
+    )?;
     vm.shutdown();
     Ok(code)
 }

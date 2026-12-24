@@ -4,8 +4,9 @@ use crate::cache::{
     DEFAULT_ALPINE_SHA256, DEFAULT_BUNDLE_SHA256, DEFAULT_UNKERNEL_VERSION, KernelCacheMode,
     prepare_artifacts_for_cpus, resolve_bundle_path, sha256_hex,
 };
+use crate::disk::Image;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use wasmtime::{Engine, Result, bail};
 
 /// The contents of what [`crate::Vm::write_embedded_files`] wrote for this very program.
@@ -18,6 +19,16 @@ pub struct Files {
 }
 
 static FILES: OnceLock<Files> = OnceLock::new();
+static ROOT: OnceLock<Arc<dyn Image>> = OnceLock::new();
+
+/// Makes VMs boot from `image`, labelled `kwroot`, instead of the Alpine image.
+pub fn provide_root(image: Arc<dyn Image>) {
+    let _ = ROOT.set(image);
+}
+
+pub(crate) fn root() -> Option<Arc<dyn Image>> {
+    ROOT.get().cloned()
+}
 
 /// Makes VMs use `files` for the default release, before the first one boots.
 ///

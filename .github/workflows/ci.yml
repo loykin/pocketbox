@@ -147,4 +147,8 @@ jobs:
         run: |
           box=$(ls target/dist/pocketbox*)
           time "$box" exec -- uname -a
+          echo hello > target/note
+          "$box" pack -o target/packed.exe --add target/note:/opt/note \
+            --run 'echo made > /etc/made' -- exec -- cat /etc/made /opt/note
+          test "$(target/packed.exe | tr '\n' ' ')" = "made hello "
           test ! -e target/no-cache

@@ -49,3 +49,71 @@ fn a_mounted_folder_keeps_what_the_guest_wrote() {
     assert_eq!(out.stdout, b"in");
     assert_eq!(std::fs::read(dir.path().join("b")).unwrap(), b"out\n");
 }
+
+#[test]
+fn a_pack_has_what_was_added_and_can_be_packed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).display().to_string();
+    let run = |exe: &str, args: &[&str]| {
+        let out = Command::new(exe).args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {err}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    std::fs::create_dir_all(dir.path().join("tool/sub")).unwrap();
+    std::fs::write(dir.path().join("tool/run"), "#!/bin/sh\necho \"tool $*\"\n").unwrap();
+    // Short, longer than a block, and of whole blocks.
+    for (name, len) in [("a", 5), ("b", 200_001), ("c", 8192)] {
+        std::fs::write(dir.path().join("tool/sub").join(name), "z".repeat(len)).unwrap();
+    }
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        dir.path().join("tool/run"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+
+    let (first, second) = (at("first.exe"), at("second.exe"));
+    let add = format!("{}:/opt/tool", at("tool"));
+    // Enough names for a directory of several blocks.
+    let many = "mkdir /srv/many; cd /srv/many; for i in $(seq 1000); do echo $i > number-$i; done; \
+                ln number-1 same; ln -s number-2 link";
+    run(
+        env!("CARGO_BIN_EXE_pocketbox"),
+        &[
+            "pack",
+            "-o",
+            &first,
+            "--add",
+            &add,
+            "--run",
+            many,
+            "--",
+            "exec",
+            "--",
+            "/opt/tool/run",
+            "one",
+        ],
+    );
+    assert_eq!(run(&first, &["two"]), "tool one two\n");
+    let look = "cd /opt/tool/sub; wc -c a b c | awk '{print $1}' | tr '\\n' ' '; tr -d z < b; \
+                cd /srv/many; ls | wc -l; cat number-1000 same link; stat -c %h same; \
+                id -un; ls -ld /home/user | awk '{print $3}'";
+    let seen = run(&first, &["--pocketbox", "exec", "--", "sh", "-c", look]);
+    assert_eq!(
+        seen,
+        "5 200001 8192 208198 1002\n1000\n1\n2\n2\nuser\nuser\n"
+    );
+
+    let args = [
+        "--pocketbox",
+        "pack",
+        "-o",
+        &second,
+        "--run",
+        "echo 2 > /etc/second",
+    ];
+    run(&first, &args);
+    let look = ["exec", "--", "sh", "-c", "cat /etc/second; /opt/tool/run"];
+    assert_eq!(run(&second, &look), "2\ntool \n");
+}

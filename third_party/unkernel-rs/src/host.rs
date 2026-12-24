@@ -3298,7 +3298,14 @@ impl Vm {
 
         let mut disks = Vec::new();
         if let Some((path, file)) = &artifacts.distro_disk {
-            disks.push(BlockDevice::from_readonly_file(path, file.clone())?);
+            let mut disk = BlockDevice::from_readonly_file(path, file.clone())?;
+            if cfg.distro.as_deref() == Some("alpine")
+                && cfg.distro_file.is_none()
+                && let Some(root) = crate::embedded::root()
+            {
+                disk = disk.with_image(root);
+            }
+            disks.push(disk);
         }
         let expected_data_disk = ram_restore.and_then(|snap| snap.data_disk_identity.as_ref());
         let mut has_data_disk = false;

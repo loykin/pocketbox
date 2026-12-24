@@ -1149,10 +1149,13 @@ name = "pocketbox"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "flate2",
  "libc",
  "pocketbox-cpu",
  "serde",
  "serde_json",
+ "sha2",
+ "tar",
  "tempfile",
  "unkernel-rs",
  "wasmtime",

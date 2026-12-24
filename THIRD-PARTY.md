@@ -8,6 +8,7 @@ Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and w
 
 - `host.rs`, `monitor.rs`, `cache.rs`: calls to `pocketbox-cpu`
 - `embedded.rs`, `cache.rs`: a guest the program carries itself
+- `disk.rs`, `embedded.rs`, `host.rs`: a root disk that is not a file
 - `kwtty.rs`, `host.rs`: command output as it arrives
 - `host.rs`: shutdown without waiting for the guest's init
 - `Cargo.toml`: the dependency, and no profile, which belongs to the workspace
