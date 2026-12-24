@@ -228,6 +228,7 @@ impl Asm<'_> {
 
     /// prefix, REX, the opcode map's escape (0: none, 1: 0F, 2: 0F 38), opcode and ModRM.
     /// `byte`: reg and rm are byte registers.
+    #[allow(clippy::too_many_arguments)] // the fields of an instruction
     fn op(&mut self, prefix: u8, w: bool, map: u8, opc: u8, reg: u8, rm: Rm, byte: bool) {
         if prefix != 0 {
             self.c.push(prefix);
@@ -1008,13 +1009,19 @@ impl Asm<'_> {
                 if kind == 3 || (!sf && by > 31) {
                     return None;
                 }
-                if !sub && !s && kind == LSL && by < 4 && d != 31 && n != 31 && m != 31 {
-                    if let (R(a), R(b)) = (Self::g(n), Self::g(m)) {
-                        let t = Self::dst(d, M(0));
-                        self.lea(sf, t, I(a, b, 1 << by, 0));
-                        self.put(d, t);
-                        return Some(());
-                    }
+                if !sub
+                    && !s
+                    && kind == LSL
+                    && by < 4
+                    && d != 31
+                    && n != 31
+                    && m != 31
+                    && let (R(a), R(b)) = (Self::g(n), Self::g(m))
+                {
+                    let t = Self::dst(d, M(0));
+                    self.lea(sf, t, I(a, b, 1 << by, 0));
+                    self.put(d, t);
+                    return Some(());
                 }
                 let m = self.shifted(sf, m, kind, by, false);
                 self.arith(sf, op, s, (d, false), (n, false), Ok(m));
@@ -2604,7 +2611,7 @@ impl Asm<'_> {
             12 => (imm << 8 | 0xff) * 0x1_0000_0001,
             13 => (imm << 16 | 0xffff) * 0x1_0000_0001,
             14 if !op => imm * 0x0101_0101_0101_0101,
-            14 => (0..8).fold(0, |v, i| v | (imm >> i & 1) * (0xff << (8 * i))),
+            14 => (0..8).fold(0, |v, i| v | ((imm >> i & 1) * (0xff << (8 * i)))),
             _ if !op => fp_imm(imm as u32, false) * 0x1_0000_0001,
             _ if q => fp_imm(imm as u32, true),
             _ => return None,

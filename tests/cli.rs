@@ -1,6 +1,5 @@
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
-use std::time::Duration;
 
 fn pocketbox(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pocketbox"));
@@ -20,21 +19,21 @@ fn exec_passes_output_and_status_on() {
 
 #[test]
 fn exec_shows_output_before_the_command_ends() {
-    let mut child = pocketbox(&["exec", "--", "sh", "-c", "echo first; sleep 20"])
+    let dir = tempfile::tempdir().unwrap();
+    let mount = format!("{}:/work", dir.path().display());
+    // It only ends well if we see the first line while it runs.
+    let script = "echo first; until [ -e /work/seen ]; do sleep 0.1; done; echo second";
+    let mut child = pocketbox(&["exec", "-m", &mount, "--", "sh", "-c", script])
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let mut out = BufReader::new(child.stdout.take().unwrap());
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        out.read_line(&mut line).unwrap();
-        tx.send(line).unwrap();
-    });
-    let line = rx.recv_timeout(Duration::from_secs(15));
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert_eq!(line.unwrap(), "first\n");
+    let mut text = String::new();
+    out.read_line(&mut text).unwrap();
+    std::fs::write(dir.path().join("seen"), "").unwrap();
+    out.read_to_string(&mut text).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(text, "first\nsecond\n");
 }
 
 #[test]

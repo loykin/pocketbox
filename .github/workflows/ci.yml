@@ -60,6 +60,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
       - name: Fetch the guest
+        if: ${{ !cancelled() }}
         run: cargo run --release --locked -- fetch
 
       # Each part runs even if another failed, to see all that is wrong at once.
