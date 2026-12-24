@@ -13,24 +13,43 @@ pocketbox shell
 
 The guest reaches only the folders mounted for it and the hosts allowed to it; by default that is none.
 
-## Packing tools
+## Making your own
 
-`pocketbox pack` makes an executable like itself, with more in its Linux. Neither making nor running it needs anything else.
+pocketbox itself has a plain Linux and no tools. What goes on top is up to you: `pocketbox pack` makes an executable like itself with that inside, from a recipe. Neither making nor running it needs anything else.
+
+`pocketbox.toml`:
+
+```toml
+output = "devbox"
+run = ["apk add git python3"]                # as root in the guest
+add = ["./agent:/usr/local/bin/agent"]       # files of the host, put in after that
+
+[build]                                      # the guest that runs the commands
+mem = 1024
+allow-hosts = ["alpinelinux.org"]
+
+[start]                                      # how the executable starts
+command = ["agent"]
+terminal = true                              # a program for the terminal
+mem = 1024
+allow-hosts = ["api.example.com"]
+work = "/work"                               # where the current directory is in the guest
+state = "devbox.state"                       # keeps changes, in a file beside the executable
+```
 
 ```sh
-pocketbox pack -o devbox --mem 1024 \
-  --allow-host alpinelinux.org --run 'apk add git python3' \
-  --add ./agent:/usr/local/bin/agent \
-  -- exec --disk '{dir}/devbox.state' -m .:/work -w /work -- agent
-
+pocketbox pack                  # or: pocketbox pack -f other.toml
 ./devbox "fix the tests"
 ```
 
-- `--run` commands run as root in the guest, and what they change outside `/data`, `/dev`, `/mnt`, `/proc`, `/run`, `/sys` and `/tmp` is kept. Then `--add` puts in files of the host, which belong to the owner of the directory they go to.
-- The arguments after `--` are those the new executable starts with, before its user's. `{dir}` in them is the directory it is in. `devbox --pocketbox shell` leaves them out.
-- With `--disk`, all changes to the guest's files are kept in that file, so moving both files moves the work along. **Do not pack credentials**: whoever has the executable can read them.
-- A pack can be packed again. `--into FILE` uses the pocketbox executable of another system instead of the running one, except that one for macOS has to be made on macOS, which signs it.
-- `shell -- agent` instead of `exec -- agent` connects a program to the terminal.
+- What the commands led to is kept in the cache and used again until they or the base change, so another agent or setting takes seconds and no downloads. `--refresh` runs them again, for newer packages.
+- `from = "tools"` starts from another packed executable: make one with the tools, and several on top of it.
+- Kept is what the commands change outside `/data`, `/dev`, `/mnt`, `/proc`, `/run`, `/sys` and `/tmp`. Added files belong to the owner of the directory they go to.
+- The state file has all changes to the guest's files. Moving it with the executable moves the work along.
+- **Do not pack credentials**: whoever has the executable can read them. The state file has those entered later.
+- Without `[start]` the executable is a pocketbox to give a command to, and `devbox --pocketbox shell` makes it that. Other options of `exec` and `shell` go into `start.options`; a program without a terminal can have `start.env` and `start.timeout`.
+- `--into FILE` uses the pocketbox executable of another system instead of the running one, except that one for macOS has to be made on macOS, which signs it.
+- Everything can be given on the command line too, see `pocketbox pack --help`.
 
 ## Status
 

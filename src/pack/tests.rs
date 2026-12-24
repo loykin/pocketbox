@@ -94,3 +94,46 @@ fn an_image_has_whole_blocks_and_needs_all_of_a_file() {
     let short = |_: &Content| Ok(std::io::empty().take(0));
     assert!(erofs::write(&tree, "label", short, &mut Vec::new()).is_err());
 }
+
+#[test]
+fn a_recipe_becomes_arguments() {
+    let recipe = super::Recipe::parse(
+        r#"
+        output = "box"
+        [build]
+        allow-hosts = ["example.com"]
+        [start]
+        command = ["agent", "--fast"]
+        mem = 512
+        allow-hosts = ["api.example.com"]
+        work = "/work"
+        state = "box.state"
+        env = { A = "b c" }
+        timeout = 60
+        options = ["--ask-net"]
+        "#,
+    )
+    .unwrap();
+    assert_eq!(recipe.build.allow_hosts, ["example.com"]);
+    assert_eq!(
+        recipe.start.unwrap().args().join("|"),
+        "exec|--mem|512|--allow-host|api.example.com|--mount|.:/work|--cwd|/work|--disk|\
+         {dir}/box.state|--env|A=b c|--timeout-ms|60000|--ask-net|--|agent|--fast"
+    );
+    for wrong in [
+        "output = 'x'\nruns = []",
+        "output = 'x'\n[start]\ncommand = []",
+        "output = 'x'\n[start]\ncommand = ['a']\nstate = '../a'",
+        "output = 'x'\n[start]\ncommand = ['a']\nterminal = true\ntimeout = 1",
+    ] {
+        assert!(super::Recipe::parse(wrong).is_err(), "{wrong}");
+    }
+}
+
+#[test]
+fn the_recipe_of_the_readme_is_one() {
+    let readme = include_str!("../../README.md");
+    let text = readme.split("```toml").nth(1).unwrap();
+    let recipe = super::Recipe::parse(text.split("```").next().unwrap()).unwrap();
+    assert_eq!(recipe.start.unwrap().command, ["agent"]);
+}

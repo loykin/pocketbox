@@ -450,7 +450,19 @@ enum Commands {
 
         /// The executable to write
         #[arg(short = 'o', long)]
-        output: PathBuf,
+        output: Option<PathBuf>,
+
+        /// Read what to make from a file; without -o, it is ./pocketbox.toml
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+
+        /// Start from the Linux of this executable, made by `pack`
+        #[arg(long)]
+        from: Option<PathBuf>,
+
+        /// Run the commands again instead of using what they led to before
+        #[arg(long)]
+        refresh: bool,
 
         /// Put it into this pocketbox executable, made for another system, instead of this one
         #[arg(long)]
@@ -801,18 +813,24 @@ fn run() -> Result<i32> {
             sign,
             timeout_ms,
             args,
-        } => pack::run(
-            vm.to_vm_config()?,
-            pack::Options {
+            file,
+            from,
+            refresh,
+        } => {
+            let options = pack::Options {
+                from,
+                cache: None,
+                refresh,
                 add,
                 run,
-                output,
+                output: output.unwrap_or_default(),
                 into,
                 sign,
                 timeout_ms,
                 args,
-            },
-        ),
+            };
+            cmd_pack(vm, file, options)
+        }
         Commands::EmbedFiles { vm, dir } => {
             Vm::write_embedded_files(&vm.to_vm_config()?, &dir)?;
             Ok(0)
@@ -1242,6 +1260,38 @@ fn cmd_wrap_mcp(
     let code = vm.run_stdio_pipes(&opts)?;
     vm.shutdown();
     Ok(code)
+}
+
+fn cmd_pack(
+    mut vm: CommonVmArgs,
+    file: Option<PathBuf>,
+    mut options: pack::Options,
+) -> Result<i32> {
+    let given = !options.output.as_os_str().is_empty();
+    if file.is_some() || !given {
+        let recipe = pack::Recipe::read(&file.unwrap_or_else(|| "pocketbox.toml".into()))?;
+        vm.mem = recipe.build.mem.unwrap_or(vm.mem);
+        vm.cpus = recipe.build.cpus.unwrap_or(vm.cpus);
+        vm.allow_hosts.extend(recipe.build.allow_hosts);
+        // What the command line has goes on top of the recipe.
+        options.run.splice(0..0, recipe.run);
+        options.add.splice(0..0, recipe.add);
+        options.from = options.from.or(recipe.from);
+        if !given {
+            options.output = recipe.output;
+        }
+        if let Some(start) = recipe.start
+            && options.args.is_empty()
+        {
+            options.args = start.args();
+        }
+    }
+    if options.into.is_none() && cfg!(windows) && options.output.extension().is_none() {
+        options.output.set_extension("exe");
+    }
+    let cache = vm.cache_dir.clone().unwrap_or_else(default_cache_dir);
+    options.cache = Some(cache.join("packs"));
+    pack::run(vm.to_vm_config()?, options)
 }
 
 fn cmd_shell(

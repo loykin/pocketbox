@@ -3,6 +3,9 @@
 mod chunks;
 mod erofs;
 mod exe;
+mod recipe;
+
+pub use recipe::Recipe;
 
 use erofs::{Kind, Node, Tree};
 use sha2::{Digest, Sha256};
@@ -22,8 +25,7 @@ pub fn install(args: Vec<OsString>) -> Result<Vec<OsString>> {
     let Some((file, pack)) = exe::own()? else {
         return Ok(args);
     };
-    let image = chunks::Chunks::new(file, pack.start, pack.size, pack.ends)?;
-    unkernel_rs::embedded::provide_root(Arc::new(image));
+    provide(file, &pack)?;
     let mut args = args.into_iter();
     let mut out: Vec<OsString> = args.next().into_iter().collect();
     let mut args = args.peekable();
@@ -38,7 +40,19 @@ pub fn install(args: Vec<OsString>) -> Result<Vec<OsString>> {
     Ok(out)
 }
 
+fn provide(file: File, pack: &exe::Pack) -> Result<()> {
+    let image = chunks::Chunks::new(file, pack.start, pack.size, pack.ends.clone())?;
+    unkernel_rs::embedded::provide_root(Arc::new(image));
+    Ok(())
+}
+
 pub struct Options {
+    /// The executable whose Linux to start from, instead of that of this one.
+    pub from: Option<PathBuf>,
+    /// Keeps what `run` led to there, and takes it from there.
+    pub cache: Option<PathBuf>,
+    /// Runs the commands even if their result is there.
+    pub refresh: bool,
     pub add: Vec<String>,
     pub run: Vec<String>,
     pub output: PathBuf,
@@ -80,28 +94,27 @@ pub fn run(cfg: VmConfig, opts: Options) -> Result<i32> {
         bail!("an executable for macOS can only be made on macOS, which signs it");
     }
 
-    let vm = Vm::boot(cfg)?;
-    for command in &opts.run {
-        eprintln!("+ {command}");
-        let code = guest(&vm, command, opts.timeout_ms, &mut io::stderr())?;
-        if code != 0 {
-            eprintln!("pocketbox error: {command:?} ended with {code}");
-            vm.shutdown();
-            return Ok(code);
+    let origin = match &opts.from {
+        Some(path) => match exe::of(path)? {
+            Some((file, pack)) => {
+                provide(file, &pack)?;
+                Some(pack)
+            }
+            None => bail!("{} has no Linux of its own to start from", path.display()),
+        },
+        None => exe::own()?.map(|(_, pack)| pack),
+    };
+    let key = cache_key(&cfg, origin.as_ref(), &opts.run);
+    let mut archive = match kept(&opts, &key) {
+        Some(archive) => {
+            eprintln!("The result of the commands is there already (--refresh runs them again).");
+            archive
         }
-    }
-    let mut archive = tempfile::tempfile()?;
-    let skip = SKIPPED.map(|(name, _)| name).join("|");
-    let code = guest(
-        &vm,
-        &format!("cd / && ls -A | grep -vxE '{skip}' | tar -cf - -T -"),
-        opts.timeout_ms,
-        &mut archive,
-    )?;
-    vm.shutdown();
-    if code != 0 {
-        bail!("the guest could not hand over its files");
-    }
+        None => match build(cfg, &opts, &key)? {
+            Ok(archive) => archive,
+            Err(code) => return Ok(code),
+        },
+    };
 
     let mut root = from_archive(&mut archive)?;
     for (host, guest) in &add {
@@ -125,6 +138,7 @@ pub fn run(cfg: VmConfig, opts: Options) -> Result<i32> {
     erofs::write(&root, "kwroot", |c| open(c, &archive), &mut image)?;
     let (size, ends) = image.finish()?;
     let pack = exe::Pack {
+        id,
         args: opts.args,
         base: start,
         start,
@@ -146,6 +160,105 @@ pub fn run(cfg: VmConfig, opts: Options) -> Result<i32> {
         size / 1_000_000
     );
     Ok(0)
+}
+
+/// How many results of commands are kept.
+const KEPT: usize = 8;
+
+/// Names what the commands lead to: the root they start from, and they themselves.
+fn cache_key(cfg: &VmConfig, origin: Option<&exe::Pack>, run: &[String]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(env!("CARGO_PKG_VERSION"));
+    hash.update(&cfg.unkernel_version);
+    hash.update(format!("{:?} {:?}", cfg.distro, cfg.distro_file));
+    if let Some(pack) = origin {
+        hash.update(&pack.id);
+        // A file may have changed while its size and time did not.
+        for end in &pack.ends {
+            hash.update(end.to_le_bytes());
+        }
+    }
+    for command in run {
+        hash.update((command.len() as u64).to_le_bytes());
+        hash.update(command);
+    }
+    hex(&hash.finalize()[..16])
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the same commands led to before.
+fn kept(opts: &Options, key: &str) -> Option<File> {
+    if opts.refresh || opts.run.is_empty() {
+        return None;
+    }
+    let path = opts.cache.as_ref()?.join(format!("{key}.tar"));
+    let file = File::open(&path).ok()?;
+    // The one used longest ago goes first.
+    if let Ok(file) = File::options().append(true).open(&path) {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+    Some(file)
+}
+
+/// Runs the commands in a guest and gives an archive of its files, or a command's exit code.
+fn build(cfg: VmConfig, opts: &Options, key: &str) -> Result<std::result::Result<File, i32>> {
+    // What the commands took from mounted directories may be other files next time.
+    let cache = opts
+        .cache
+        .as_ref()
+        .filter(|_| !opts.run.is_empty() && cfg.mounts.is_empty());
+    let vm = Vm::boot(cfg)?;
+    for command in &opts.run {
+        eprintln!("+ {command}");
+        let code = guest(&vm, command, opts.timeout_ms, &mut io::stderr())?;
+        if code != 0 {
+            eprintln!("pocketbox error: {command:?} ended with {code}");
+            vm.shutdown();
+            return Ok(Err(code));
+        }
+    }
+    let mut archive = match cache {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)?;
+            tempfile::Builder::new().prefix("new-").tempfile_in(dir)?
+        }
+        None => tempfile::NamedTempFile::new()?,
+    };
+    let skip = SKIPPED.map(|(name, _)| name).join("|");
+    let code = guest(
+        &vm,
+        &format!("cd / && ls -A | grep -vxE '{skip}' | tar -cf - -T -"),
+        opts.timeout_ms,
+        &mut archive,
+    )?;
+    vm.shutdown();
+    if code != 0 {
+        bail!("the guest could not hand over its files");
+    }
+    let file = archive.reopen()?;
+    if let Some(dir) = cache {
+        archive.persist(dir.join(format!("{key}.tar")))?;
+        remove_oldest(dir)?;
+    }
+    Ok(Ok(file))
+}
+
+fn remove_oldest(dir: &Path) -> Result<()> {
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "tar") {
+            all.push((std::fs::metadata(&path)?.modified()?, path));
+        }
+    }
+    all.sort();
+    for (_, path) in all.iter().rev().skip(KEPT) {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
 }
 
 /// Runs a shell command as root with its output to `out`.
@@ -357,10 +470,7 @@ fn identity(root: &Root) -> String {
             Kind::Device(..) => {}
         }
     }
-    hash.finalize()[..8]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(&hash.finalize()[..8])
 }
 
 fn open<'a>(content: &'a Content, archive: &'a File) -> io::Result<Box<dyn Read + 'a>> {

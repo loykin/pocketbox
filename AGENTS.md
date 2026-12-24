@@ -4,9 +4,11 @@ One executable with a Linux VM inside, as a work environment for agents. It must
 
 ## Where things are
 
-- `src/`: the command, and the guest files the executable carries (`build.rs`, `embedded.rs`). `pack/` makes an executable with more in its Linux: `erofs.rs` writes the image, `chunks.rs` compresses it, `exe.rs` puts it behind the executable.
+- `src/`: the command, and the guest files the executable carries (`build.rs`, `embedded.rs`). `pack/` makes an executable with more in its Linux: `erofs.rs` writes the image, `chunks.rs` compresses it, `exe.rs` puts it behind the executable. `recipe.rs` is `pocketbox.toml`.
 - `crates/pocketbox-cpu/`: our engine for the guest's user code. `lib.rs` is the contract with the kernel, `patch.rs` hooks one particular kernel build, `arm64.rs` and `x64.rs` translate, `hv.rs` is Hypervisor.framework.
 - `third_party/unkernel-rs/`: vendored, see `THIRD-PARTY.md`. Change it only for hooks that cannot be elsewhere, keep them small, and list them there. Its own command and tests stay as they are.
+
+pocketbox stays plain: no tool, agent or recipe for one belongs in this repository. Support what users need to make their own.
 
 Never commit the kernel (GPL-2.0-only) or images. Hardware acceleration is optional: without it everything has to work on the JIT.
 

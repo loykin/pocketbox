@@ -117,3 +117,55 @@ fn a_pack_has_what_was_added_and_can_be_packed_again() {
     let look = ["exec", "--", "sh", "-c", "cat /etc/second; /opt/tool/run"];
     assert_eq!(run(&second, &look), "2\ntool \n");
 }
+
+#[test]
+fn recipes_share_a_base_and_what_was_built() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let base = "output = 'base.exe'\nrun = ['head -c 16 /dev/urandom | md5sum > /etc/stamp']\n";
+    std::fs::write(path("base.toml"), base).unwrap();
+    std::fs::write(path("tool"), "from the host\n").unwrap();
+    std::fs::write(
+        path("pocketbox.toml"),
+        "output = 'agent.exe'\nfrom = 'base.exe'\nadd = ['tool:/opt/tool']\n\
+         [start]\ncommand = ['cat', '/etc/stamp']\nwork = '/work'\nstate = 'agent.state'\n",
+    )
+    .unwrap();
+    let pack = |args: &[&str]| {
+        let out = pocketbox(&["pack"])
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{args:?}: {err}");
+        err
+    };
+    let run = |exe: &str, args: &[&str]| {
+        let out = Command::new(path(exe))
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{exe} {args:?}: {err}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let packs = cache.path().display().to_string();
+    let base = ["-f", "base.toml", "--cache-dir", &packs];
+    let stamp = |exe| run(exe, &["--pocketbox", "exec", "--", "cat", "/etc/stamp"]);
+
+    assert!(!pack(&base).contains("there already"));
+    let first = stamp("base.exe");
+    assert!(pack(&base).contains("there already"));
+    assert_eq!(stamp("base.exe"), first);
+
+    pack(&["--cache-dir", &packs]);
+    let seen = run("agent.exe", &["/opt/tool", "/work/tool"]);
+    assert_eq!(seen, format!("{first}from the host\nfrom the host\n"));
+    assert!(path("agent.state").exists());
+
+    assert!(!pack(&[&base[..], &["--refresh"]].concat()).contains("there already"));
+    assert_ne!(stamp("base.exe"), first);
+}

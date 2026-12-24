@@ -8,6 +8,7 @@ use super::chunks::read_at;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
+use std::path::Path;
 use wasmtime::{Result, bail};
 
 #[repr(C)]
@@ -33,6 +34,8 @@ fn slot() -> Slot {
 /// What is at the end of a pack, behind the image.
 #[derive(Serialize, Deserialize)]
 pub struct Pack {
+    /// Tells its Linux from others.
+    pub id: String,
     /// Arguments that go before those of the user.
     pub args: Vec<String>,
     /// The length of the executable without the pack.
@@ -69,6 +72,35 @@ pub fn own() -> Result<Option<(File, Pack)>> {
     Ok(load(&file, slot.at, slot.len)?.map(|pack| (file, pack)))
 }
 
+fn find_slot(bytes: &[u8], path: &Path) -> Result<usize> {
+    let magic = slot().magic;
+    let mut found = bytes
+        .windows(magic.len())
+        .enumerate()
+        .filter(|(_, w)| *w == magic)
+        .map(|(i, _)| i);
+    let Some(slot) = found.next() else {
+        bail!("{} is not a pocketbox of this version", path.display());
+    };
+    if found.next().is_some() || slot + size_of::<Slot>() > bytes.len() {
+        bail!("{}: cannot tell where its pack is", path.display());
+    }
+    Ok(slot)
+}
+
+fn pack_at(bytes: &[u8], slot: usize, file: &File) -> Result<Option<Pack>> {
+    let field = |at: usize| bytes[at..at + 8].try_into().unwrap();
+    load(file, field(slot + 16), field(slot + 24))
+}
+
+/// The pack of the executable at `path`.
+pub fn of(path: &Path) -> Result<Option<(File, Pack)>> {
+    let bytes =
+        std::fs::read(path).map_err(|e| wasmtime::format_err!("{}: {e}", path.display()))?;
+    let file = File::open(path)?;
+    Ok(pack_at(&bytes, find_slot(&bytes, path)?, &file)?.map(|pack| (file, pack)))
+}
+
 /// An executable to put a pack behind.
 pub struct Base {
     bytes: Vec<u8>,
@@ -82,22 +114,10 @@ const LC_CODE_SIGNATURE: u32 = 0x1d;
 
 impl Base {
     /// `path` without the pack and the signature it may have.
-    pub fn read(path: &std::path::Path) -> Result<Self> {
+    pub fn read(path: &Path) -> Result<Self> {
         let mut bytes = std::fs::read(path)?;
-        let magic = slot().magic;
-        let mut found = bytes
-            .windows(magic.len())
-            .enumerate()
-            .filter(|(_, w)| *w == magic)
-            .map(|(i, _)| i);
-        let Some(slot) = found.next() else {
-            bail!("{} is not a pocketbox of this version", path.display());
-        };
-        if found.next().is_some() || slot + size_of::<Slot>() > bytes.len() {
-            bail!("{}: cannot tell where a pack goes", path.display());
-        }
-        let field = |at: usize| bytes[at..at + 8].try_into().unwrap();
-        if let Some(pack) = load(&File::open(path)?, field(slot + 16), field(slot + 24))? {
+        let slot = find_slot(&bytes, path)?;
+        if let Some(pack) = pack_at(&bytes, slot, &File::open(path)?)? {
             bytes.truncate(pack.base as usize);
         }
         let mut base = Self { bytes, slot };
@@ -211,7 +231,7 @@ impl Base {
 }
 
 /// Signs a macOS executable: `-` is a signature without an identity.
-pub fn sign(path: &std::path::Path, identity: &str) -> Result<()> {
+pub fn sign(path: &Path, identity: &str) -> Result<()> {
     if !cfg!(target_os = "macos") {
         bail!("an executable for macOS can only be made on macOS, which signs it");
     }
