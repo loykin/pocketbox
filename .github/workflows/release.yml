@@ -1,0 +1,159 @@
+name: Release
+
+# A version tag builds the executables and puts them into a draft release, which is published by
+# hand. Started by hand it builds the same files and leaves them as artifacts of the run.
+on:
+  push:
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+# Nothing here is taken from a cache, which other workflows of the repository can write to.
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest, exe: .exe }
+          # The oldest there is: the executable needs the glibc of the system it is built on, or
+          # a newer one. GitHub ends this one in April 2027.
+          - { name: linux-x64, os: ubuntu-22.04 }
+          - { name: macos-arm64, os: macos-latest }
+    env:
+      POCKETBOX_CACHE_DIR: ${{ github.workspace }}/target/guest
+      UNKERNEL_RS_CACHE_DIR: ${{ github.workspace }}/target/guest
+      FILE: pocketbox-${{ matrix.name }}${{ matrix.exe }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Compare the tag with the version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, Cargo.toml has $version"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Build the self-contained executable
+        run: |
+          scripts/pack.sh
+          mkdir release
+          cp "target/dist/pocketbox$(test "$RUNNER_OS" != Windows || echo .exe)" "release/$FILE"
+      - name: Run it alone, without a cache
+        env:
+          POCKETBOX_CACHE_DIR: ${{ runner.temp }}/alone/cache
+          UNKERNEL_RS_CACHE_DIR: ${{ runner.temp }}/alone/cache
+          POCKETBOX_STATS: "1"
+          # Git Bash would make Windows paths of those in the guest.
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          box=$PWD/release/$FILE
+          mkdir "$RUNNER_TEMP/alone"
+          cd "$RUNNER_TEMP/alone"
+          time "$box" exec -- uname -a
+          test ! -e cache
+          echo hello > note
+          "$box" pack -o packed.exe --add note:/opt/note \
+            --run 'echo made > /etc/made' -- exec -- cat /etc/made /opt/note
+          test "$(./packed.exe | tr '\n' ' ')" = "made hello "
+      - name: Needs no C runtime to be installed
+        if: runner.os == 'Windows'
+        run: |
+          if grep -aqi 'vcruntime140' "release/$FILE"; then
+            echo "::error::it needs the Visual C++ runtime"
+            exit 1
+          fi
+      - name: Needs no glibc newer than 2.35, and has the guest its sources are listed for
+        if: runner.os == 'Linux'
+        run: |
+          newest=$(objdump -T "release/$FILE" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          echo "It needs $newest."
+          test "$(printf '%s\n' GLIBC_2.35 "$newest" | sort -V | tail -1)" = GLIBC_2.35
+          scripts/release/sources.sh compare "release/$FILE"
+      - name: Is signed
+        if: runner.os == 'macOS'
+        run: codesign --verify --strict --verbose=2 "release/$FILE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.name }}
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+
+  sources:
+    name: Sources and notices
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Fetch the source of the guest
+        run: scripts/release/sources.sh fetch target/pocketbox-sources
+      - name: Write the notices
+        run: |
+          mkdir release
+          scripts/release/notices.py --sources target/pocketbox-sources --out release/pocketbox-notices.txt
+          cp release/pocketbox-notices.txt target/pocketbox-sources/
+          tar -C target -cf release/pocketbox-sources.tar pocketbox-sources
+          ls -l release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sources
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Draft the release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [build, sources]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: release
+          merge-multiple: true
+      - name: Draft it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd release
+          files=(*)
+          test ${#files[@]} = 5
+          sha256sum "${files[@]}" | tee ../SHA256SUMS
+          mv ../SHA256SUMS .
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "::error::there is a release $GITHUB_REF_NAME already"
+            exit 1
+          fi
+          cat > ../notes.md <<'EOF'
+          One executable for each system; the README says how to check and start it.
+
+          The executables have a Linux kernel (GPL-2.0-only) and Alpine Linux inside. `pocketbox-sources.tar` has their source, `pocketbox-notices.txt` the licences of everything in the executables. Pass both on with them.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "pocketbox ${GITHUB_REF_NAME#v}" --notes-file ../notes.md -- *

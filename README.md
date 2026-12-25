@@ -13,6 +13,33 @@ pocketbox shell
 
 The guest reaches only the folders mounted for it and the hosts allowed to it; by default that is none.
 
+## Download
+
+A [release](https://github.com/loykin/pocketbox/releases) has one file for each system: `pocketbox-windows-x64.exe`, `pocketbox-linux-x64` (glibc 2.35 or newer) and `pocketbox-macos-arm64`. On macOS and Linux:
+
+```sh
+file=pocketbox-macos-arm64      # or pocketbox-linux-x64
+url=https://github.com/loykin/pocketbox/releases/latest/download
+curl -fL -O "$url/$file" -O "$url/SHA256SUMS"
+shasum -a 256 --ignore-missing -c SHA256SUMS      # on Linux: sha256sum --ignore-missing -c SHA256SUMS
+chmod +x "$file"
+./"$file" exec -- uname -a
+```
+
+In PowerShell on Windows, where the two hashes have to be the same:
+
+```powershell
+$url = "https://github.com/loykin/pocketbox/releases/latest/download"
+curl.exe -fL -O "$url/pocketbox-windows-x64.exe" -O "$url/SHA256SUMS"
+(Get-FileHash pocketbox-windows-x64.exe).Hash
+Select-String windows SHA256SUMS
+.\pocketbox-windows-x64.exe exec -- uname -a
+```
+
+- The hash shows that the file arrived as it is in the release, not who made it.
+- The files are not signed with a certificate. macOS refuses to start one that a browser downloaded until `xattr -d com.apple.quarantine pocketbox-macos-arm64`; with `curl` that is not needed. Windows may warn before the first start.
+- `pocketbox-notices.txt` has the licences of everything inside, `pocketbox-sources.tar` the source of the kernel and of Alpine's packages.
+
 ## Making your own
 
 pocketbox itself has a plain Linux and no tools. What goes on top is up to you: `pocketbox pack` makes an executable like itself with that inside, from a recipe. Neither making nor running it needs anything else.
@@ -48,8 +75,23 @@ pocketbox pack                  # or: pocketbox pack -f other.toml
 - The state file has all changes to the guest's files. Moving it with the executable moves the work along.
 - **Do not pack credentials**: whoever has the executable can read them. The state file has those entered later.
 - Without `[start]` the executable is a pocketbox to give a command to, and `devbox --pocketbox shell` makes it that. Other options of `exec` and `shell` go into `start.options`; a program without a terminal can have `start.env` and `start.timeout`.
-- `--into FILE` uses the pocketbox executable of another system instead of the running one, except that one for macOS has to be made on macOS, which signs it.
+- `--into FILE` puts the result into the pocketbox executable of another system instead of the running one, see below.
 - Everything can be given on the command line too, see `pocketbox pack --help`. Git Bash on Windows changes guest paths there into Windows paths unless `MSYS_NO_PATHCONV=1` is set; a recipe is not affected.
+
+### For other systems
+
+The Linux inside is the same everywhere, so one machine can make the executables for all: get those of the other systems from the same release and name them with `--into`.
+
+```sh
+pocketbox pack                                                      # for this system
+pocketbox pack --into pocketbox-windows-x64.exe -o devbox.exe
+pocketbox pack --into pocketbox-linux-x64 -o devbox-linux
+```
+
+- The commands of the recipe run only the first time; after that their result comes from the cache.
+- One for macOS has to be made on macOS, which signs it. From there all three can be made.
+- One for Linux that was made on Windows needs `chmod +x` where it is used.
+- Whoever passes the results on passes on the kernel and Alpine inside too: see [Licence](#licence).
 
 ## Status
 
@@ -70,14 +112,17 @@ cargo test --release --workspace
 
 The first build downloads the kernel and the image and checks them against pinned SHA-256 digests. On macOS, `SIGN` names the identity to sign with.
 
+A release is a tag: pushing `v` and the version in `Cargo.toml` has `.github/workflows/release.yml` build and try the three executables and put them into a draft release, with their hashes, sources and notices. Started by hand, it makes the same files without a release. When the kernel or the image changes, so does `scripts/release/guest.txt`, which lists what is in them.
+
 ## Layout
 
 - `src/`: the `pocketbox` command, the guest that goes into the executable, and `pack`
 - `crates/pocketbox-cpu/`: the engine that runs guest code fast, with JITs for arm64 and x86-64 and a hypervisor backend
+- `scripts/release/`: the sources and notices that go with a release
 - `third_party/unkernel-rs/`: the VM host library, see [THIRD-PARTY.md](THIRD-PARTY.md)
 
 Environment variables: `POCKETBOX_HV=0` turns the hypervisor off, `POCKETBOX_JIT=0` the JIT, `POCKETBOX_STATS=1` prints counters, `POCKETBOX_CACHE_DIR` moves the download cache.
 
 ## Licence
 
-[MIT](LICENSE). What comes from others keeps its own licence, see [THIRD-PARTY.md](THIRD-PARTY.md). The executable has a Linux kernel inside, which is GPL-2.0-only: whoever passes the executable on has to offer the source of that kernel.
+[MIT](LICENSE). What comes from others keeps its own licence, see [THIRD-PARTY.md](THIRD-PARTY.md). The executable has a Linux kernel inside, which is GPL-2.0-only, and Alpine packages under the GPL: whoever passes it on, or one made with `pack`, has to provide their source too. For what a release has inside that is its `pocketbox-sources.tar`, to be passed on along with `pocketbox-notices.txt`; packages that a recipe adds are not in there.
