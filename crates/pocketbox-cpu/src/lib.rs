@@ -161,8 +161,6 @@ struct State {
 }
 
 struct Offsets {
-    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-    counter: usize,
     exit: usize,
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     fpsr: usize,
@@ -182,7 +180,6 @@ struct Offsets {
 }
 
 const STATE: Offsets = Offsets {
-    counter: offset_of!(State, counter),
     exit: offset_of!(State, exit),
     fpsr: offset_of!(State, fpsr),
     irq: offset_of!(State, irq),

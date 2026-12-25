@@ -35,6 +35,8 @@ const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
 const RBP: u8 = 5;
+/// Has `State::counter` while code runs: every block takes from it.
+const LEFT: u8 = 12;
 const MEM: u8 = 0xff;
 /// The host register of each guest register (31: SP), or MEM.
 const HOME: [u8; 32] = {
@@ -46,7 +48,6 @@ const HOME: [u8; 32] = {
     h[4] = 9;
     h[5] = 10;
     h[6] = 11;
-    h[8] = 12;
     h[19] = 13;
     h[20] = 14;
     h[31] = 15;
@@ -746,7 +747,7 @@ impl Asm<'_> {
                     (self.fl, self.saved) = (fl, saved);
                     self.spill(target);
                     if refund > 0 {
-                        self.alui(true, ADD, field(STATE.counter), refund as i32);
+                        self.alui(true, ADD, R(LEFT), refund as i32);
                     }
                     self.jump(target);
                 }
@@ -1364,7 +1365,7 @@ impl Asm<'_> {
                 self.spill(pc);
                 let refund = self.n - self.k - 1;
                 if refund > 0 {
-                    self.alui(true, ADD, field(STATE.counter), refund as i32);
+                    self.alui(true, ADD, R(LEFT), refund as i32);
                 }
                 self.jump(target);
                 return Some(true);
@@ -2990,7 +2991,7 @@ pub fn translate(
     // Charging and side exits need the length first: try, and shorten to what was taken.
     loop {
         let mut a = asm(pc, n);
-        a.alui(true, SUB, field(STATE.counter), n as i32);
+        a.alui(true, SUB, R(LEFT), n as i32);
         let budget = a.site(Kind::Budget, pc, n as u32, 0);
         a.jcc_cold(S, Cold::Site(budget));
         let mut taken = 0;
@@ -3070,7 +3071,7 @@ pub mod arena {
             "mov r9, [rbp - {bias} + 32]",
             "mov r10, [rbp - {bias} + 40]",
             "mov r11, [rbp - {bias} + 48]",
-            "mov r12, [rbp - {bias} + 64]",
+            "mov r12, [rbp + {left}]",
             "mov r13, [rbp - {bias} + 152]",
             "mov r14, [rbp - {bias} + 160]",
             "mov r15, [rbp - {bias} + 248]",
@@ -3079,6 +3080,7 @@ pub mod arena {
             host = const off(offset_of!(State, mxcsr)) + 4,
             guest = const off(offset_of!(State, mxcsr)),
             ea = const off(offset_of!(State, ea)),
+            left = const off(offset_of!(State, counter)),
         )
     }
 
@@ -3093,7 +3095,7 @@ pub mod arena {
             "mov [rbp - {bias} + 32], r9",
             "mov [rbp - {bias} + 40], r10",
             "mov [rbp - {bias} + 48], r11",
-            "mov [rbp - {bias} + 64], r12",
+            "mov [rbp + {left}], r12",
             "mov [rbp - {bias} + 152], r13",
             "mov [rbp - {bias} + 160], r14",
             "mov [rbp - {bias} + 248], r15",
@@ -3111,6 +3113,7 @@ pub mod arena {
             host = const off(offset_of!(State, mxcsr)) + 4,
             guest = const off(offset_of!(State, mxcsr)),
             ea = const off(offset_of!(State, ea)),
+            left = const off(offset_of!(State, counter)),
         )
     }
 
