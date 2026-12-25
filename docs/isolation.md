@@ -1,0 +1,31 @@
+# Isolation
+
+What keeps a guest in, and what does not. This comes from a review by the project itself in December 2026, not by an outside party. Do not take it as a promise that running hostile code is safe.
+
+## What the guest reaches
+
+The guest has its own Linux kernel, whose memory is a WebAssembly memory in the pocketbox process. Its programs run in an engine of ours (`crates/pocketbox-cpu`) or, elsewhere, in that of unkernel-rs. From there the host is reached through:
+
+- **Folders** given with `--mount`, and nothing else of the host's files. The server follows no links and opens every path from the folder it shares. `:ro` is enforced on the host's side.
+- **Network** only with `--net` or `--allow-host`. Addresses of the host, its local network and other private ranges stay closed without `--allow-lan`. An allowed host needs a current DNS answer and the same name in TLS or HTTP.
+- **Disks**, which are files the guest reads and writes only as blocks.
+- **Output**, which goes to the terminal.
+
+## What stays open
+
+- **What you mount, the guest can change.** Programs of the host that later run files from there (Git hooks, build scripts, editor settings) run what the guest wrote. Look at the changes first, or mount a copy.
+- Guests cannot make links in a folder that lead out of it, but those that were there before stay, and programs of the host follow them.
+- A terminal gets the guest's output as it is, with its control sequences.
+- An allowed host is a way out for data. The names in TLS and HTTP are what the guest claims, so where one address serves many sites, as with a CDN, the others there may be reached as well.
+- The public address of the host itself is not a private one.
+- A guest can use the CPUs and the memory it was given in full, and fill the host's disk through a folder that can be written.
+- An executable made with `pocketbox pack` is a program like any other: whoever made it decides what it does on the host. The isolation holds for what runs in the guest.
+
+## What was not looked at
+
+- Side channels such as Spectre, between the guest and the process around it
+- The options that open or replace TLS (`--mitm-tls`, `--vmi-tls`, secret injection), snapshots, `--publish` and the server for other programs (`mcp`)
+- wasmtime, Hypervisor.framework and the other libraries
+- The guest's kernel: a guest's root user is not kept from anything in the guest
+
+A defect in the engine is the likeliest way out, as it makes machine code from what the guest chooses. All of the guest's memory accesses are checked against its memory, and instructions the engine does not know are never passed to the processor; a test tries every form.

@@ -10,6 +10,8 @@ Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and w
 - `embedded.rs`, `cache.rs`, `host.rs`: a guest the program carries itself, with a kernel for any processor the engine runs on
 - `disk.rs`, `embedded.rs`, `host.rs`: a root disk that is not a file
 - `kwtty.rs`, `host.rs`: command output as it arrives
+- `fs9p.rs`: no links that lead out of a shared folder by another link or by a move
+- `host.rs`: the CPUs are gone before the memory
 - `host.rs`: shutdown without waiting for the guest's init
 - `Cargo.toml`: the dependency, and no profile, which belongs to the workspace
 

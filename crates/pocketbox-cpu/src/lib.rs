@@ -12,6 +12,8 @@ mod arm64;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hv;
 pub mod patch;
+#[cfg(target_arch = "aarch64")]
+mod simd;
 mod soft;
 
 /// Without a hypervisor to use.
@@ -308,7 +310,7 @@ impl Mem {
                     return None;
                 }
                 table = page;
-            } else if page.checked_add(4096)? <= self.len as u64 {
+            } else if page & 0xfff == 0 && page.checked_add(4096)? <= self.len as u64 {
                 return Some((pte, page));
             }
         }
@@ -379,6 +381,9 @@ fn fpsr_of(mxcsr: u32) -> u64 {
 fn tag(vpn: u64) -> u64 {
     vpn << backend::TAG_SHIFT
 }
+
+/// Code pages kept, each of which takes 12 KiB: enough for 32 MiB of code in use.
+const MAX_PAGES: usize = 8192;
 
 /// The direct JIT of one vCPU.
 pub struct Direct {
@@ -767,6 +772,11 @@ impl Direct {
         let add = (mem.base as u64).wrapping_add(page).wrapping_sub(vpn << 12);
         let e = &mut self.st.tlb[vpn as usize & ((1 << TLB_BITS) - 1)];
         if e.read == NONE && e.write == NONE {
+            // Flushing single pages leaves an entry here each time.
+            if self.tlb_used.len() >= 4 << TLB_BITS {
+                self.tlb_used.sort_unstable();
+                self.tlb_used.dedup();
+            }
             self.tlb_used
                 .push((vpn as usize & ((1 << TLB_BITS) - 1)) as u16);
         }
@@ -791,6 +801,10 @@ impl Direct {
                 let now = mem.at(page, 4096).cast::<[u32; 1024]>();
                 // Another vCPU may write here; what counts is the copy, taken once.
                 let now = Box::new(unsafe { now.read_volatile() });
+                // The guest can map one page at any number of addresses.
+                if self.pages.len() >= MAX_PAGES && !self.pages.contains_key(&(vpn, page)) {
+                    self.reset();
+                }
                 match self.pages.entry((vpn, page)) {
                     std::collections::hash_map::Entry::Occupied(mut e) => {
                         if e.get().copy != now {

@@ -40,6 +40,8 @@ fn a_tree_follows_links_and_keeps_replaced_directories() {
     tree.put(b"/y", link("x")).unwrap();
     assert!(tree.put(b"/x/file", made("")).is_err());
     assert!(tree.put(b"/usr/bin/tool/below", made("")).is_err());
+    let tool = tree.get(b"/usr/bin/tool").unwrap();
+    assert!(tree.hard_link(&[b'n'; 256], tool).is_err());
 }
 
 #[test]

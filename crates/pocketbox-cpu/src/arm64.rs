@@ -403,7 +403,11 @@ impl Asm<'_> {
                 self.renamed(w, &[(5, READ | SP), (0, d)]);
             }
             0b100 => {
-                if sf == 0 && bits(w, 22, 22) == 1 {
+                // Neither a longer element than the register nor one of ones only is defined.
+                let (n, ones) = (bits(w, 22, 22), bits(w, 15, 10));
+                let len = (n << 6 | !ones & 63).checked_ilog2().unwrap_or(0);
+                let all = (1 << len) - 1;
+                if (sf == 0 && n == 1) || len == 0 || ones & all == all {
                     return None;
                 }
                 let d = if bits(w, 30, 29) == 3 {
@@ -510,6 +514,9 @@ impl Asm<'_> {
     }
 
     fn simd(&mut self, w: u32) -> Option<()> {
+        if !crate::simd::known(w) {
+            return None;
+        }
         let top = bits(w, 28, 24);
         if top == 0b11110 && bits(w, 30, 29) == 0 {
             let int_form = bits(w, 21, 21) == 1 && bits(w, 15, 10) == 0;
@@ -522,20 +529,11 @@ impl Asm<'_> {
                 return Some(());
             }
         }
-        if w >> 31 == 1 {
-            // SHA-512 and SHA-3 only.
-            // Not SM3 and SM4 beside them, which the host may lack.
-            let known = matches!(w >> 21, 0x670 | 0x671 | 0x674)
-                && (w >> 21 == 0x674 || w >> 15 & 1 == 0)
-                || matches!(
-                    w & 0xffe0_fc00,
-                    0xCE60_8000 | 0xCE60_8400 | 0xCE60_8800 | 0xCE60_8C00
-                )
-                || w & 0xffff_fc00 == 0xCEC0_8000;
-            if !known {
-                return None;
-            }
-        } else if bits(w, 28, 21) == 0b0111_0000 && bits(w, 15, 15) == 0 && bits(w, 10, 10) == 1 {
+        if bits(w, 31, 31) == 0
+            && bits(w, 28, 21) == 0b0111_0000
+            && bits(w, 15, 15) == 0
+            && bits(w, 10, 10) == 1
+        {
             // DUP, INS, SMOV, UMOV.
             if bits(w, 29, 29) == 0 {
                 match bits(w, 14, 11) {
@@ -790,6 +788,10 @@ impl Asm<'_> {
                 0b1000 | 0b1010 => 2,
                 _ => return None,
             };
+            // Only LD1 and ST1 have single elements of 64 bits.
+            if bits(w, 11, 10) == 3 && q == 0 && bits(w, 13, 12) == 0 {
+                return None;
+            }
             regs * (8 << q)
         } else {
             let (op, size) = (bits(w, 15, 13), bits(w, 11, 10));

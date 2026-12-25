@@ -1186,6 +1186,9 @@ struct VmState {
     engine: Engine,
     module: Module,
     instance_pre: OnceLock<InstancePre<TaskStore>>,
+    // At most one task executes guest instructions on each vCPU. Dropped before the memory,
+    // which a hypervisor may have mapped.
+    cpus: Vec<Vcpu>,
     memory: SharedMemory,
     memory_bytes: usize,
     boot_instant: Instant,
@@ -1205,8 +1208,6 @@ struct VmState {
     // Exported linear-memory address of `wasm_host_irqs` (0 until boot instance attaches)
     irq_addr: AtomicUsize,
 
-    // At most one task executes guest instructions on each vCPU.
-    cpus: Vec<Vcpu>,
     switches: AtomicI32,
 
     // Console stdin. CPU 0 waits on the kernel's shared interrupt word.

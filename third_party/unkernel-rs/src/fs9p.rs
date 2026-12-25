@@ -98,6 +98,7 @@ const EBADF: u32 = 9;
 const EACCES: u32 = 13;
 const EBUSY: u32 = 16;
 const EEXIST: u32 = 17;
+const EXDEV: u32 = 18;
 const ENOTDIR: u32 = 20;
 const EISDIR: u32 = 21;
 const EINVAL: u32 = 22;
@@ -264,16 +265,76 @@ fn validate_symlink_target(
             .filter(|seg| !seg.is_empty())
             .count()
     };
+    let mut named = false;
     for seg in target.split(|c| c == '/' || (cfg!(windows) && c == '\\')) {
         match seg {
             "" | "." => {}
             ".." => {
-                if depth == 0 {
+                // What was named before may itself be a link, to a place less deep. The links
+                // of an image are only followed in the guest.
+                if depth == 0 || (named && !allow_absolute) {
                     return Err(EACCES);
                 }
                 depth -= 1;
             }
-            _ => depth += 1,
+            _ => {
+                named = true;
+                depth += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Held while a link is made or an entry moves on the host, so that no link comes to a place
+/// that is being looked at.
+static HOST_LINKS: Mutex<()> = Mutex::new(());
+/// Entries looked at before a directory moves.
+const MAX_MOVED_ENTRIES: usize = 100_000;
+
+/// Refuses to move links to where they lead out of the export: the server does not follow them,
+/// but programs of the host would. As between two file systems, `mv` then copies, which checks
+/// each link. Links that lead out already are not the guest's.
+fn check_moved_links(
+    root: &Arc<Dir>,
+    from_rel: &Path,
+    to_rel: &Path,
+) -> std::result::Result<(), u32> {
+    if to_rel.components().count() >= from_rel.components().count() {
+        return Ok(());
+    }
+    let mut seen = 0;
+    let mut pending = vec![(from_rel.to_path_buf(), to_rel.to_path_buf())];
+    while let Some((from, to)) = pending.pop() {
+        let entry = export_entry(root, &from)?;
+        let meta = entry.metadata().map_err(io_to_errno)?;
+        if meta.is_symlink() {
+            let Ok(target) = entry.root.read_link_contents(&entry.rel) else {
+                continue;
+            };
+            let target = target.to_string_lossy();
+            let inside =
+                |rel: &Path| validate_symlink_target(&norm_rel_key(rel), &target, false).is_ok();
+            if inside(&from) && !inside(&to) {
+                return Err(EXDEV);
+            }
+        } else if meta.is_dir() {
+            let dir = entry
+                .root
+                .open_dir_nofollow(&entry.rel)
+                .map_err(io_to_errno)?;
+            for child in dir.entries().map_err(io_to_errno)? {
+                let child = child.map_err(io_to_errno)?;
+                seen += 1;
+                if seen > MAX_MOVED_ENTRIES {
+                    return Err(EXDEV);
+                }
+                let kind = child.file_type().map_err(io_to_errno)?;
+                if kind.is_dir() || kind.is_symlink() {
+                    let name = child.file_name();
+                    pending.push((from.join(&name), to.join(&name)));
+                }
+            }
         }
     }
     Ok(())
@@ -2846,6 +2907,7 @@ impl P9ConnSession {
                     return Ok(w);
                 }
                 let host_path = export_entry(&exp.root, &new_rel)?;
+                let _links = HOST_LINKS.lock().unwrap();
                 create_symlink(target, &host_path)?;
                 let meta = host_path.metadata().map_err(io_to_errno)?;
                 self.audit_fs_raw(
@@ -2947,6 +3009,8 @@ impl P9ConnSession {
                     let to_host = export_entry(&exp.root, &to_rel)?;
                     let is_dir = from_host.metadata().is_ok_and(|m| m.is_dir());
                     if from_rel != to_rel {
+                        let _links = HOST_LINKS.lock().unwrap();
+                        check_moved_links(&exp.root, &from_rel, &to_rel)?;
                         from_host.rename(&to_host).map_err(io_to_errno)?;
                     }
                     is_dir
@@ -4619,6 +4683,41 @@ mod tests {
             Some(EACCES)
         );
         p9_symlink(&mut session, &server.exports, 1, "safe", "nested/file").unwrap();
+        Ok(())
+    }
+
+    // On Windows the server makes no links.
+    #[cfg(unix)]
+    #[test]
+    fn links_do_not_come_to_lead_out_of_the_export() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        std::fs::create_dir_all(host.path().join("a/b/deep"))?;
+        std::fs::create_dir(host.path().join("c"))?;
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        let server = P9Server::attach(&vsock, None);
+        let export = server.add_export(host.path(), "/work", false)?;
+        let mut session = test_session(None);
+        let exports = &server.exports;
+        p9_attach(&mut session, exports, 1, &export.name).unwrap();
+        p9_walk(&mut session, exports, 1, 2, &["a", "b"]).unwrap();
+        p9_walk(&mut session, exports, 1, 3, &["a", "b", "deep"]).unwrap();
+        p9_walk(&mut session, exports, 1, 4, &["c"]).unwrap();
+        // Another link may be on the way, here one to its own directory.
+        p9_symlink(&mut session, exports, 1, "same", ".").unwrap();
+        let through = p9_symlink(&mut session, exports, 1, "through", "same/../outside");
+        assert_eq!(through.err(), Some(EACCES));
+
+        p9_symlink(&mut session, exports, 2, "up", "../../x").unwrap();
+        p9_symlink(&mut session, exports, 3, "up", "../../../x").unwrap();
+        for (from, name, to) in [(2, "up", 1), (2, "up", 4), (2, "deep", 1), (2, "deep", 4)] {
+            let moved = p9_renameat(&mut session, exports, from, name, to, "moved");
+            assert_eq!(moved.err(), Some(EXDEV), "{name} to {to}");
+        }
+        // Links that stay inside move, and so does one that led out before.
+        p9_symlink(&mut session, exports, 2, "near", "../x").unwrap();
+        p9_renameat(&mut session, exports, 2, "near", 4, "near").unwrap();
+        std::os::unix::fs::symlink("/etc", host.path().join("a/b/hosts"))?;
+        p9_renameat(&mut session, exports, 2, "hosts", 1, "hosts").unwrap();
         Ok(())
     }
 

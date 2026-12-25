@@ -179,6 +179,9 @@ impl<C> Tree<C> {
         let path = normal(path);
         let slash = path.iter().rposition(|&b| b == b'/');
         let slash = slash.ok_or_else(|| invalid(&path, "not a file"))?;
+        if path.len() - slash > 256 {
+            return Err(invalid(&path, "name too long"));
+        }
         let parent = self.make_dir(&path[..slash])?;
         self.link(parent, &path[slash + 1..], target);
         Ok(())

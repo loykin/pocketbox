@@ -589,3 +589,63 @@ fn results_are_those_of_an_a64_processor() {
     }
     assert!(wrong.is_empty(), "{} wrong", wrong.len());
 }
+
+/// Words of the arena that this processor did not know, which the handler skipped.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+static UNDEFINED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+extern "C" fn skip_undefined(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    // SAFETY: what the system hands to a handler with SA_SIGINFO. The signal comes from the
+    // arena, so that this thread is in no call the handler could disturb.
+    unsafe {
+        let state = &mut (*(*context.cast::<libc::ucontext_t>()).uc_mcontext).__ss;
+        UNDEFINED.lock().unwrap().push(*(state.__pc as *const u32));
+        state.__pc += 4;
+    }
+}
+
+/// Runs an eighth of all instructions but branches. Bits 0 to 9 hold registers, mostly.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn copy_and_run(part: u32) {
+    let mut rng = Rng(part as u64);
+    let mut h = Harness::new();
+    for top in (part..1 << 22).step_by(8) {
+        if matches!(top >> 15 & 15, 0..=3 | 10 | 11) {
+            continue;
+        }
+        let w = top << 10 | rng.next() as u32 & 0x3ff;
+        let mut page = [SVC; 1024];
+        page[0] = w;
+        // Most are not translated, which is quicker to find out than to run.
+        if backend::translate(CODE, &page, 0).is_some() {
+            h.run(&[w], &mut rng);
+        }
+    }
+}
+
+/// A guest chooses the instructions. One that is copied although the processor does not define
+/// it would end this process, not the guest's.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn copied_instructions_are_defined() {
+    // SAFETY: the handler has the form that SA_SIGINFO asks for.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = skip_undefined as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO;
+        libc::sigaction(libc::SIGILL, &action, std::ptr::null_mut());
+    }
+    std::thread::scope(|s| {
+        for part in 0..8 {
+            s.spawn(move || copy_and_run(part));
+        }
+    });
+    let found = UNDEFINED.lock().unwrap();
+    assert!(
+        found.is_empty(),
+        "{} undefined, as {:08x}",
+        found.len(),
+        found[0]
+    );
+}
