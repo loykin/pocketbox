@@ -164,6 +164,7 @@ The isolation has had a review by the project itself, and none by anyone else: [
 ```sh
 scripts/pack.sh      # target/dist/pocketbox
 cargo test --release --workspace
+scripts/check.sh     # everything to check before a push
 ```
 
 The first build downloads the kernel and the image and checks them against pinned SHA-256 digests. On macOS, `SIGN` names the identity to sign with.

@@ -22,6 +22,8 @@ defaults:
   run:
     shell: bash
 
+# Not on macOS: GitHub often has no runner for it, and the jobs fail after waiting for one. Run the
+# tests on a Mac instead, once more with POCKETBOX_HV=0 for the JIT.
 jobs:
   lint:
     name: Lint (${{ matrix.name }})
@@ -33,7 +35,6 @@ jobs:
         include:
           - { name: Windows x64, os: windows-latest }
           - { name: Linux x64, os: ubuntu-latest }
-          - { name: macOS arm64, os: macos-latest }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -60,7 +61,6 @@ jobs:
         include:
           - { name: Windows x64, os: windows-latest }
           - { name: Linux x64, os: ubuntu-latest }
-          - { name: macOS arm64, os: macos-latest }
     env:
       # Only the executable we ship needs it, and it takes most of the build.
       CARGO_PROFILE_RELEASE_LTO: "off"
@@ -101,8 +101,7 @@ jobs:
       - name: VM library
         if: ${{ !cancelled() }}
         env:
-          # The library alone does not prefer our engine, the command does. The runners have no
-          # Hypervisor.framework, so macOS tests the JIT.
+          # The library alone does not prefer our engine, the command does.
           POCKETBOX_JIT: "1"
         run: >
           cargo test --release --locked --workspace --no-fail-fast
@@ -126,7 +125,6 @@ jobs:
         include:
           - { name: Windows x64, os: windows-latest }
           - { name: Linux x64, os: ubuntu-latest }
-          - { name: macOS arm64, os: macos-latest }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

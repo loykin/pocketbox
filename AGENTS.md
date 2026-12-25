@@ -18,6 +18,9 @@ Never commit the kernel (GPL-2.0-only) or images. Hardware acceleration is optio
 scripts/pack.sh                      # target/dist/pocketbox, self-contained
 cargo test --release --workspace
 cargo clippy --release --workspace --all-targets
+scripts/check.sh                     # all of these and more, before a push
 ```
+
+The CI has no macOS, so run `scripts/check.sh` on a Mac. By hand, tests there use neither the hypervisor (only signed programs get it) nor, in the VM library, our engine (`POCKETBOX_JIT=1`).
 
 A translator change needs `tests.rs` of the engine: its results are compared with those recorded on an arm64 processor.
