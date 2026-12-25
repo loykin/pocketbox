@@ -266,7 +266,7 @@ fn private_folders_stay_with_the_user_of_the_executable() {
     first.kill().unwrap();
     first.wait().unwrap();
     assert!(!second.status.success());
-    assert!(String::from_utf8_lossy(&second.stderr).contains("running already"));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("in use by another run"));
 
     // The state does not have it, and somebody else's copy does not get it.
     let state = at("box.state");
@@ -285,4 +285,39 @@ fn private_folders_stay_with_the_user_of_the_executable() {
         let mode = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(dir.path().join("data/private")), 0o700);
     }
+}
+
+#[test]
+fn one_run_at_a_time_writes_to_a_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("new/box.state").display().to_string();
+    let with = |more: &[&str], script: &str| {
+        let mut args = vec!["exec", "--disk", disk.as_str()];
+        args.extend(more);
+        args.extend(["--", "sh", "-c", script]);
+        pocketbox(&args)
+    };
+    let mut first = with(&[], "echo kept > ~/note; sync; echo up; sleep 60")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut up = [0; 3];
+    std::io::Read::read_exact(first.stdout.as_mut().unwrap(), &mut up).unwrap();
+    let second = with(&[], "echo no").output().unwrap();
+    // One that keeps its changes to itself can start meanwhile.
+    let aside = with(&["--disk-snapshot"], "echo yes").output().unwrap();
+    // Even a run that was killed gives it back.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let third = with(&[], "cat ~/note").output().unwrap();
+
+    assert!(!second.status.success() && second.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("in use by another run"));
+    assert_eq!(aside.stdout, b"yes\n");
+    assert_eq!(third.stdout, b"kept\n");
+
+    let lab = pocketbox(&["lab", "--nodes", "2", "--disk", &disk])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&lab.stderr).contains("cannot all write"));
 }

@@ -5,9 +5,7 @@
 //! logins, and those need shared memory and locks that a shared folder does not have.
 
 use sha2::{Digest, Sha256};
-use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use unkernel_rs::{ExecOptions, PRIVATE_LABEL, Vm};
 use wasmtime::{Result, bail, format_err};
 
@@ -25,8 +23,6 @@ pub fn check(guest: &str) -> Result<()> {
     }
     Ok(())
 }
-
-static LOCKS: Mutex<Vec<File>> = Mutex::new(Vec::new());
 
 /// Where the user's data goes: `$POCKETBOX_DATA_DIR`, else `pocketbox` where the system has it.
 fn data_dir() -> Result<PathBuf> {
@@ -70,8 +66,7 @@ fn file_name(text: &str) -> String {
     out
 }
 
-/// Where the disk for these folders is or is to be made. It is this process's until it ends: two
-/// systems that write to one disk destroy it.
+/// Where the disk for these folders is or is to be made. It is locked.
 pub fn disk(guests: &[String]) -> Result<PathBuf> {
     guests.iter().try_for_each(|guest| check(guest))?;
     let dir = data_dir()?.join("private");
@@ -83,15 +78,7 @@ pub fn disk(guests: &[String]) -> Result<PathBuf> {
         .create(&dir)
         .map_err(|e| format_err!("{}: {e}", dir.display()))?;
     let disk = dir.join(disk_of(&std::env::current_exe()?.canonicalize()?));
-    // Not the disk itself: on Windows a lock keeps out other handles of the same process too.
-    let lock = File::create(disk.with_extension("lock"))?;
-    match lock.try_lock() {
-        Ok(()) => LOCKS.lock().unwrap().push(lock),
-        Err(TryLockError::WouldBlock) => {
-            bail!("the private folders are in use: this executable is running already")
-        }
-        Err(TryLockError::Error(e)) => return Err(e.into()),
-    }
+    crate::lock::disk(&disk, "the private folders are")?;
     Ok(disk)
 }
 

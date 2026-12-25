@@ -57,7 +57,7 @@ $("form").onsubmit=async e=>{e.preventDefault();
   else if(it?.type==="agent_message"&&ev.type==="item.completed")msg.parts.push(it.phase==="commentary"?{note:it.text}:{text:it.text});
   else if(ev.type==="turn.completed")ok=true;
   else if(ev.type==="turn.failed"||ev.type==="error")msg.parts.push({bad:ev.error?.message||ev.message||"Failed"});
-  else if(ev.type==="exit"&&ev.code!==0&&!busy.stopped)msg.parts.push({bad:ev.error.includes("running already")?"codexbox is running somewhere else. End it there and send this again.":ev.error||"Exit code "+ev.code})};
+  else if(ev.type==="exit"&&ev.code!==0&&!busy.stopped)msg.parts.push({bad:ev.error.includes("in use by another run")?"codexbox is running somewhere else. End it there and send this again.":ev.error||"Exit code "+ev.code})};
  try{const r=await fetch("/run",{method:"POST",body:JSON.stringify({prompt,session:chat.session,readOnly:!$("rw").checked})});
   if(r.status===409)throw Error("Another window is waiting for an answer. Send this again after it.");if(!r.ok)throw Error("Request failed: "+r.status);
   const rd=r.body.pipeThrough(new TextDecoderStream()).getReader();let buf="";

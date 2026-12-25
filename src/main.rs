@@ -1,6 +1,7 @@
 mod embedded;
 mod licenses;
 mod pack;
+mod lock;
 mod private;
 
 use clap::{Args, Parser, Subcommand};
@@ -291,6 +292,12 @@ impl CommonVmArgs {
         serve_out: Option<Arc<Mutex<io::Stdout>>>,
         ready_gate: Option<Arc<AtomicBool>>,
     ) -> Result<VmConfig> {
+        if let Some(disk) = &self.data_disk
+            && !self.disk_ro
+            && !self.disk_snapshot
+        {
+            lock::disk(disk, &format!("{} is", disk.display()))?;
+        }
         let mut mounts = Vec::with_capacity(self.mounts.len());
         for spec in &self.mounts {
             mounts.push(MountSpec::parse(spec)?);
@@ -2171,6 +2178,11 @@ fn cmd_lab(
             "lab supports at most 32 nodes per switch (requested {})",
             names.len()
         );
+    }
+
+    if names.len() > 1 && vm_args.data_disk.is_some() && !vm_args.disk_ro && !vm_args.disk_snapshot
+    {
+        bail!("the nodes cannot all write to one --disk: add --disk-snapshot or --disk-ro");
     }
 
     // Deduplicate & validate node names
