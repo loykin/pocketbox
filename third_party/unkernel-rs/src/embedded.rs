@@ -7,7 +7,7 @@ use crate::cache::{
 use crate::disk::Image;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use wasmtime::{Engine, Result, bail};
+use wasmtime::{Config, Engine, Result, bail};
 
 /// The contents of what [`crate::Vm::write_embedded_files`] wrote for this very program.
 pub struct Files {
@@ -43,10 +43,27 @@ pub(crate) fn get() -> Option<&'static Files> {
 }
 
 /// Writes to `dir` the files of [`Files`].
-pub(crate) fn write(engine: &Engine, cache_root: &Path, offline: bool, dir: &Path) -> Result<()> {
+pub(crate) fn write(
+    mut config: Config,
+    cache_root: &Path,
+    offline: bool,
+    dir: &Path,
+) -> Result<()> {
     if !pocketbox_cpu::enabled() {
-        bail!("the kernel has to be compiled for the JIT");
+        bail!("the kernel has to be compiled for the JIT, which is off or not for this processor");
     }
+    // With a target named, only the processor features named are used, not all this one has.
+    let system = match std::env::consts::OS {
+        "macos" => "apple-darwin",
+        "windows" => "pc-windows-msvc",
+        _ => "unknown-linux-gnu",
+    };
+    config.target(&format!("{}-{system}", std::env::consts::ARCH))?;
+    for feature in pocketbox_cpu::KERNEL_FEATURES {
+        // SAFETY: wasmtime checks them against the processor before it runs the code.
+        unsafe { config.cranelift_flag_enable(feature) };
+    }
+    let engine = &Engine::new(&config)?;
     let art = prepare_artifacts_for_cpus(
         engine,
         None,
@@ -56,7 +73,8 @@ pub(crate) fn write(engine: &Engine, cache_root: &Path, offline: bool, dir: &Pat
         DEFAULT_UNKERNEL_VERSION,
         offline,
         true,
-        KernelCacheMode::Reuse,
+        // What is in the cache was compiled for this very processor.
+        KernelCacheMode::MemoryOnly,
         1,
     )?;
     let bundle = resolve_bundle_path(None, cache_root, DEFAULT_UNKERNEL_VERSION, offline)?;

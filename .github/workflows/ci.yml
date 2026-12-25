@@ -15,9 +15,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Our engine is off by default where it has not been tried enough: test it, not the
-  # emulator of the kernel. The runners have no Hypervisor.framework, so macOS tests the JIT.
-  POCKETBOX_JIT: "1"
   POCKETBOX_CACHE_DIR: ${{ github.workspace }}/target/guest
   UNKERNEL_RS_CACHE_DIR: ${{ github.workspace }}/target/guest
 
@@ -98,6 +95,10 @@ jobs:
         run: cargo test --release --locked --workspace --test cli
       - name: VM library
         if: ${{ !cancelled() }}
+        env:
+          # The library alone does not prefer our engine, the command does. The runners have no
+          # Hypervisor.framework, so macOS tests the JIT.
+          POCKETBOX_JIT: "1"
         run: >
           cargo test --release --locked --workspace --no-fail-fast
           --test integration --test lab_switch --test custom_net_device --

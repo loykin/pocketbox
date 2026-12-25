@@ -3101,17 +3101,20 @@ pub mod arena {
         pub used: usize,
     }
 
+    /// Whether the host has the instructions `translate` relies on.
+    pub fn supported() -> bool {
+        is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("lzcnt")
+            && is_x86_feature_detected!("sse4.2")
+            && is_x86_feature_detected!("aes")
+            && is_x86_feature_detected!("pclmulqdq")
+    }
+
     impl Arena {
-        /// None on a host without the instructions `translate` relies on.
         pub fn new() -> Option<Self> {
-            let able = is_x86_feature_detected!("avx2")
-                && is_x86_feature_detected!("fma")
-                && is_x86_feature_detected!("bmi2")
-                && is_x86_feature_detected!("lzcnt")
-                && is_x86_feature_detected!("sse4.2")
-                && is_x86_feature_detected!("aes")
-                && is_x86_feature_detected!("pclmulqdq");
-            if !able {
+            if !supported() {
                 return None;
             }
             let base = unsafe { map() };

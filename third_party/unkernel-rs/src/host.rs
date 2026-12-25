@@ -3078,14 +3078,18 @@ fn shared_engine() -> Result<Engine> {
     if let Some(eng) = ENGINE.get() {
         return Ok(eng.clone());
     }
+    let eng = Engine::new(&engine_config())?;
+    Ok(ENGINE.get_or_init(|| eng).clone())
+}
+
+fn engine_config() -> Config {
     let mut wt_cfg = Config::new();
     wt_cfg.wasm_threads(true);
     wt_cfg.shared_memory(true);
     wt_cfg.wasm_multi_memory(false);
     wt_cfg.wasm_simd(true);
     wt_cfg.epoch_interruption(true);
-    let eng = Engine::new(&wt_cfg)?;
-    Ok(ENGINE.get_or_init(|| eng).clone())
+    wt_cfg
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -3192,7 +3196,7 @@ impl Vm {
     /// Write the files to `dir` for [`crate::embedded::Files`].
     pub fn write_embedded_files(cfg: &VmConfig, dir: &std::path::Path) -> Result<()> {
         let cache_dir = cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
-        crate::embedded::write(&shared_engine()?, &cache_dir, cfg.offline, dir)
+        crate::embedded::write(engine_config(), &cache_dir, cfg.offline, dir)
     }
 
     /// Fetch and compile the kernel and boot payloads into the process cache for later boots.

@@ -169,3 +169,19 @@ fn recipes_share_a_base_and_what_was_built() {
     assert!(!pack(&[&base[..], &["--refresh"]].concat()).contains("there already"));
     assert_ne!(stamp("base.exe"), first);
 }
+
+#[test]
+fn our_engine_runs_the_guest_where_the_host_allows() {
+    let out = pocketbox(&["exec", "--", "true"])
+        .env_remove("POCKETBOX_JIT")
+        .env("POCKETBOX_STATS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        err.contains("direct JIT: "),
+        pocketbox_cpu::supported(),
+        "{err}"
+    );
+}

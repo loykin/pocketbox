@@ -1,8 +1,8 @@
 //! Experimental direct JIT: runs the guest's A64 user code as host code, with the kernel's own
 //! emulator for whatever is not translated. `arm64` translates for macOS on Apple silicon, `x64`
-//! for x86-64 hosts with AVX2, FMA and BMI2 (elsewhere the emulator runs everything).
+//! for x86-64 hosts with AVX2, FMA and BMI2.
 //!
-//! Turned on by `POCKETBOX_JIT=1` or [`prefer`]. `patch` makes the kernel call [`Direct::run`] before its
+//! Turned on by `POCKETBOX_JIT=1` or [`prefer`], where it is [`supported`]. `patch` makes the kernel call [`Direct::run`] before its
 //! emulator and [`Direct::after`] behind it. The contract followed is that of `kw_run`: registers
 //! are in `kw_regs` at every return, the budget is never exceeded, and the kernel flushes after it
 //! takes a mapping away.
@@ -70,19 +70,49 @@ use std::sync::{Arc, OnceLock};
 /// Whether this process uses the direct JIT.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var_os("POCKETBOX_JIT") {
-        Some(v) => v == "1",
-        None => PREFERRED.load(Ordering::Relaxed),
+    *ON.get_or_init(|| {
+        let wanted = match std::env::var_os("POCKETBOX_JIT") {
+            Some(v) => v == "1",
+            None => PREFERRED.load(Ordering::Relaxed),
+        };
+        wanted && supported()
     })
 }
 
 static PREFERRED: AtomicBool = AtomicBool::new(false);
 
-/// Makes it the default of this process, before the first VM, where it has been tried enough.
+/// Makes it the default of this process, before the first VM.
 pub fn prefer() {
-    let tried = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-    PREFERRED.store(tried, Ordering::Relaxed);
+    PREFERRED.store(true, Ordering::Relaxed);
 }
+
+/// Whether this host can run it.
+pub fn supported() -> bool {
+    arena::supported()
+}
+
+/// The names Cranelift has for what a kernel compiled for others may use of the processor: no more
+/// than the JIT needs anyway, or on a Mac what the first one with Apple silicon had.
+pub const KERNEL_FEATURES: &[&str] = if cfg!(target_arch = "x86_64") {
+    &[
+        "has_cmpxchg16b",
+        "has_sse3",
+        "has_ssse3",
+        "has_sse41",
+        "has_sse42",
+        "has_popcnt",
+        "has_avx",
+        "has_avx2",
+        "has_fma",
+        "has_bmi1",
+        "has_bmi2",
+        "has_lzcnt",
+    ]
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    &["has_lse", "has_fp16", "has_dotprod"]
+} else {
+    &[]
+};
 
 const TLB_BITS: u32 = 13;
 const JUMP_BITS: u32 = 15;
@@ -998,6 +1028,10 @@ mod arena {
         pocketbox_direct_exit as *const () as usize
     }
 
+    pub fn supported() -> bool {
+        true
+    }
+
     /// Lets this thread write the arena, or run it.
     pub fn writable(on: bool) {
         unsafe { pthread_jit_write_protect_np(!on as i32) }
@@ -1077,6 +1111,9 @@ mod arena {
     use super::State;
     pub struct Arena {
         pub used: usize,
+    }
+    pub fn supported() -> bool {
+        false
     }
     impl Arena {
         pub fn new() -> Option<Self> {

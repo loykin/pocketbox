@@ -10,9 +10,6 @@ exe=
 case $(uname) in MINGW* | MSYS*) exe=.exe ;; esac
 mkdir -p "$out"
 
-# The kernel is compiled for our engine, which is not yet the default everywhere.
-export POCKETBOX_JIT=1
-
 POCKETBOX_EMBED= cargo build --release
 "target/release/pocketbox$exe" embed-files ${OFFLINE:+--offline} target/embed
 POCKETBOX_EMBED="$PWD/target/embed" cargo build --release
