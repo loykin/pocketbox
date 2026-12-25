@@ -18,7 +18,7 @@ git unkernel 3ef745b6d1bbe3c0af1f96cb0ed5591bf7ea2d56 https://github.com/pithing
 
 # /lib/apk/db/installed of the image. busybox-static, from which the kernel's initramfs has its
 # busybox (guest/base/pins.sh), is of the same version and recipe as busybox here.
-git aports - https://gitlab.alpinelinux.org/alpine/aports.git
+git aports - https://github.com/alpinelinux/aports.git
 apk alpine-baselayout 3.7.2-r1 alpine-baselayout 60a7585bbab2fa0f762504eb617dbca90216e31f GPL-2.0-only
 apk alpine-baselayout-data 3.7.2-r1 alpine-baselayout 60a7585bbab2fa0f762504eb617dbca90216e31f GPL-2.0-only
 apk alpine-keys 2.6-r0 alpine-keys b9f23becced4d7b3ccc0fa0f28530243ccd314a0 MIT
