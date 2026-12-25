@@ -11,8 +11,9 @@
 //! A virtual CPU belongs to the thread that made it, and every guest task is a thread, so each
 //! has its own. A guest CPU's tables have an ASID of their own, so any of them can walk them.
 
+use super::clock;
 use super::{Mem, PTE_R, PTE_W, PTE_X};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering, fence};
@@ -497,107 +498,12 @@ thread_local! {
     static VCPU: RefCell<Option<Vcpu>> = const { RefCell::new(None) };
 }
 
-/// Time as the counter has it.
-pub fn ticks_ns() -> u64 {
-    unsafe { mach_absolute_time() }.wrapping_mul(125) / 3
-}
-
-/// What a task knows of a clock of its: the VM's clock less a constant, which can differ between
-/// time namespaces. It is learned from the kernel's own answers, and trusted once two agree.
-#[derive(Clone, Copy)]
-struct Clock {
-    seen: Option<u64>,
-    base: Option<u64>,
-}
-/// A question on its way through the kernel.
-#[derive(Clone, Copy)]
-struct Asked {
-    clock: usize,
-    /// Where the kernel is about to put the time.
-    at: u64,
-    /// The VM's clock when the kernel first read it after that.
-    read: u64,
-}
-const UNKNOWN: [Clock; 2] = [Clock {
-    seen: None,
-    base: None,
-}; 2];
-thread_local! {
-    static CLOCKS: Cell<[Clock; 2]> = const { Cell::new(UNKNOWN) };
-    static LEARNED_IN: Cell<u64> = const { Cell::new(0) };
-    static ASKED: Cell<Option<Asked>> = const { Cell::new(None) };
-}
-/// The kernel's clocks were set or are being adjusted, so they are no longer a constant away.
-static ADJUSTED: AtomicBool = AtomicBool::new(false);
-/// Counts the times a kernel may have set its clock by the host's.
-static SETS: AtomicU64 = AtomicU64::new(0);
 static KICKS: Mutex<Vec<Weak<Kick>>> = Mutex::new(Vec::new());
 
-/// The kernel read the host's time of day: at boot and after a snapshot, to set its own, when no
-/// task is in user mode.
-pub fn time_of_day_read() {
-    SETS.fetch_add(1, Ordering::SeqCst);
-}
-
-/// The kernel read the VM's clock on this thread.
-pub fn clock_read(ns: u64) {
-    if let Some(mut a) = ASKED.get()
-        && a.read == 0
-    {
-        a.read = ns;
-        ASKED.set(Some(a));
-    }
-}
-
-/// What this task has to subtract from the VM's clock.
-fn clock_bases(mem: &Mem) -> [Option<u64>; 2] {
-    let sets = SETS.load(Ordering::SeqCst);
-    if LEARNED_IN.replace(sets) != sets {
-        CLOCKS.set(UNKNOWN);
-        ASKED.set(None);
-    }
-    if let Some(a) = ASKED.take()
-        && a.read != 0
-        && a.at & 0xfff <= 0xff0
-        && let Some(page) = mem.walk(a.at, PTE_R)
-    {
-        let at = page + (a.at & 0xfff);
-        let told = mem
-            .r64(at)
-            .wrapping_mul(1_000_000_000)
-            .wrapping_add(mem.r64(at + 8));
-        let base = Some(a.read.wrapping_sub(told));
-        let mut clocks = CLOCKS.get();
-        let c = &mut clocks[a.clock];
-        if c.seen == base {
-            c.base = base;
-        }
-        c.seen = base;
-        CLOCKS.set(clocks);
-    }
-    if ADJUSTED.load(Ordering::SeqCst) {
-        return [None; 2];
-    }
-    CLOCKS.get().map(|c| c.base)
-}
-
-/// The guest is about to make a system call.
-fn system_call(x: &[u64; 31]) {
-    match x[8] {
-        113 if x[0] <= 1 && CLOCKS.get()[x[0] as usize].base.is_none() => ASKED.set(Some(Asked {
-            clock: x[0] as usize,
-            at: super::untag(x[1]),
-            read: 0,
-        })),
-        // clock_settime, settimeofday, adjtimex, clock_adjtime
-        112 | 170 | 171 | 266 if !ADJUSTED.swap(true, Ordering::SeqCst) => {
-            for kick in KICKS.lock().unwrap().iter().filter_map(Weak::upgrade) {
-                kick.stop();
-            }
-        }
-        // unshare, execve, setns, execveat: may enter a time namespace
-        97 | 221 | 268 | 281 => CLOCKS.set(UNKNOWN),
-        _ => {}
+/// Gets every guest CPU out of user mode.
+pub fn stop_all() {
+    for kick in KICKS.lock().unwrap().iter().filter_map(Weak::upgrade) {
+        kick.stop();
     }
 }
 
@@ -828,14 +734,14 @@ impl Guest {
         mem: &Mem,
         irq: *const u32,
         kick: &Kick,
-        clock: Option<u64>,
+        ahead: Option<u64>,
         left: &mut u64,
     ) -> Option<Stopped> {
         let memory = self.memory(mem)?;
-        let bases = clock_bases(mem);
+        let bases = clock::bases(mem);
         let c = self.context();
-        c.clock = bases.map(|base| match (clock, base) {
-            (Some(clock), Some(base)) => [clock.wrapping_sub(base), 1],
+        c.clock = bases.map(|base| match (ahead, base) {
+            (Some(ahead), Some(base)) => [ahead.wrapping_sub(base), 1],
             _ => [0; 2],
         });
         c.told = 0;
@@ -850,7 +756,7 @@ impl Guest {
             let stopped = self.run_on(vcpu, mem, memory, irq, kick, left);
             let c = self.context();
             if c.told != 0 {
-                c.told = c.told.wrapping_add(clock.unwrap_or(0));
+                c.told = c.told.wrapping_add(ahead.unwrap_or(0));
             }
             kick.running.store(0, Ordering::SeqCst);
             Some(stopped)
@@ -889,7 +795,7 @@ impl Guest {
                 0x15 => {
                     // SVC: the emulator takes it, from the instruction itself.
                     c.pc -= 4;
-                    system_call(&c.x);
+                    clock::system_call(&c.x);
                     break Stopped::One;
                 }
                 0x20 | 0x24 => {

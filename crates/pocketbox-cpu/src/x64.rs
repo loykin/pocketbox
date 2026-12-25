@@ -111,6 +111,8 @@ enum Cold {
         fl: Fl,
         saved: bool,
     },
+    /// The slot at rdx + 4 * rcx is not of the pc in rax: try the second place.
+    Second,
     /// Leave for the pc in rax.
     Lookup,
     /// Leave for this pc.
@@ -627,12 +629,19 @@ impl Asm<'_> {
 
     /// Jumps to the pc in rax through the jump cache.
     fn dispatch(&mut self) {
-        self.mov(false, RCX, R(RAX));
+        // As jump_slot
+        self.mov(true, RCX, R(RAX));
+        self.shift(true, LSR, R(RCX), super::JUMP_MIX);
+        self.alu(false, XOR, RCX, R(RAX));
         self.alui(false, AND, R(RCX), ((1 << super::JUMP_BITS) - 1) << 2);
         self.mov(true, RDX, field(STATE.jumps));
-        self.alu(true, CMP, RAX, I(RDX, RCX, 4, 0));
-        self.jcc_cold(NE, Cold::Lookup);
-        self.lea(true, RCX, I(RDX, RCX, 4, 0));
+        self.slot(0, Cold::Second);
+    }
+    /// Goes to the code in this place of the slot at rdx + 4 * rcx if it is of the pc in rax.
+    fn slot(&mut self, place: i32, other: Cold) {
+        self.alu(true, CMP, RAX, I(RDX, RCX, 4, 16 * place));
+        self.jcc_cold(NE, other);
+        self.lea(true, RCX, I(RDX, RCX, 4, 16 * place));
         self.irq(Cold::Lookup);
         self.op(0, false, 0, 0xff, 4, Self::at(RCX, 8), false);
     }
@@ -699,6 +708,7 @@ impl Asm<'_> {
                     self.mov_const(RAX, pc);
                     self.lookup();
                 }
+                Cold::Second => self.slot(1, Cold::Lookup),
                 Cold::Lookup => self.lookup(),
             }
             i += 1;
@@ -3052,6 +3062,9 @@ pub mod arena {
     pub unsafe fn enter(st: *mut State, code: usize) {
         unsafe { enter_code(st, code) }
     }
+    // MXCSR has what FPSR would.
+    pub fn fpsr_in(_: &State) {}
+    pub fn fpsr_out(_: &mut State) {}
     pub fn exit_address() -> usize {
         exit as *const () as usize
     }

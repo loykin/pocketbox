@@ -1443,17 +1443,7 @@ impl VmState {
         if self.time_warp {
             return None;
         }
-        // Both are the same clock, so once is enough.
-        static SAME: std::sync::OnceLock<(Instant, u64)> = std::sync::OnceLock::new();
-        let (then, ticks) = *SAME.get_or_init(|| {
-            loop {
-                let ticks = pocketbox_cpu::ticks_ns();
-                let now = Instant::now();
-                if pocketbox_cpu::ticks_ns() == ticks {
-                    return (now, ticks);
-                }
-            }
-        });
+        let (then, ticks) = pocketbox_cpu::same_moment();
         let last = self.last_monotonic_ns.load(Ordering::Relaxed);
         let ahead = self
             .monotonic_base_ns

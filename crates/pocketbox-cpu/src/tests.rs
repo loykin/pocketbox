@@ -242,7 +242,6 @@ const MEMORY: &[Template] = &[
 const CODE: u64 = 0x10_0000;
 const BUF: u64 = 0x40_0000;
 const BUF_LEN: usize = 4 * 4096;
-const SVC: u32 = 0xd400_0001;
 
 struct Rng(u64);
 impl Rng {
@@ -377,7 +376,7 @@ fn allowed(w: u32) -> bool {
 
 struct Harness {
     st: Box<State>,
-    _jumps: Box<[[u64; 2]]>,
+    jumps: Box<[[u64; 2]]>,
     arena: Arena,
     zero: Box<u32>,
     memory: Box<[u8]>,
@@ -385,10 +384,10 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let jumps = vec![[NONE, 0]; 1 << JUMP_BITS].into_boxed_slice();
+        let jumps = no_jumps();
         Self {
-            st: Box::new(State::new(jumps.as_ptr())),
-            _jumps: jumps,
+            st: State::new(jumps.as_ptr()),
+            jumps,
             arena: Arena::new().expect("this host cannot run the JIT"),
             zero: Box::new(0),
             memory: vec![0; BUF_LEN].into_boxed_slice(),
@@ -438,6 +437,7 @@ impl Harness {
         let mut base = self.arena.place(&block.code);
         arena::writable(false);
         let mut at = base;
+        arena::fpsr_in(&self.st);
         let end = loop {
             // SAFETY: the code was made for this state, and the TLB only names the buffer.
             unsafe { arena::enter(&mut *self.st, at) };
@@ -476,6 +476,7 @@ impl Harness {
                 Kind::Fallback | Kind::Budget => return None,
             }
         };
+        arena::fpsr_out(&mut self.st);
         let st = &self.st;
         Some(format!(
             "{end:x} {} {:x} x {:x?} v {:x?} tp {:x} res {:x?} mem {:x} fpsr {:x}",
@@ -648,4 +649,46 @@ fn copied_instructions_are_defined() {
         found.len(),
         found[0]
     );
+}
+
+#[test]
+fn a_jump_looks_in_both_places_of_its_slot() {
+    const RET: u32 = 0xd65f_03c0;
+    const THERE: usize = 100;
+    let mut h = Harness::new();
+    let page = |w| std::array::from_fn(|_| w);
+    let from = backend::translate(CODE, &page(RET), 0).unwrap();
+    let from = h.arena.place(&from.code);
+    let mut rng = Rng(1);
+    let some = (0..200).map(|_| rng.next() & 0xffff_ffff_fffc);
+    // The last is of the last slot.
+    for to in some.chain([4, (1 << (JUMP_BITS + 2)) - 4]) {
+        let block = backend::translate(to, &page(RET), THERE).unwrap();
+        let code = h.arena.place(&block.code) as u64;
+        arena::writable(false);
+        let slot = jump_slot(to);
+        let other = [to ^ 1 << 40, 0];
+        for (places, found) in [
+            ([[to, code], other], true),
+            ([other, [to, code]], true),
+            ([other, other], false),
+        ] {
+            h.jumps[slot..slot + 2].copy_from_slice(&places);
+            h.st.jumps = h.jumps.as_ptr();
+            h.st.irq = &*h.zero;
+            h.st.counter = 1000;
+            h.st.x[30] = to;
+            // The one jumped to finds nothing at the address it returns to, which is its own.
+            if found {
+                h.st.counter = 1;
+            }
+            // SAFETY: the code was made for this state and reads no memory of the guest.
+            unsafe { arena::enter(&mut *h.st, from) };
+            assert_eq!(h.st.site as usize >= THERE, found, "{to:x}");
+            if !found {
+                assert_eq!(h.st.pc, to);
+            }
+        }
+        h.jumps[slot..slot + 2].fill([NONE, 0]);
+    }
 }

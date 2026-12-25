@@ -87,9 +87,9 @@ struct CommonVmArgs {
     #[arg(long, default_value_t = 128)]
     mem: u32,
 
-    /// Guest virtual CPUs (1..=16)
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=i64::from(unkernel_rs::host::MAX_VCPUS)))]
-    cpus: u32,
+    /// Guest virtual CPUs (1..=16) [default: 4]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(unkernel_rs::host::MAX_VCPUS)))]
+    cpus: Option<u32>,
 
     /// Distro image name to boot (e.g. "alpine", "debian", or "none")
     #[arg(long, default_value = "alpine")]
@@ -249,6 +249,12 @@ struct CommonVmArgs {
 }
 
 impl CommonVmArgs {
+    /// The same number on every host, so that what one saves can be loaded on another.
+    fn cpus(&self) -> u32 {
+        let only_one = self.distro == "freebsd";
+        self.cpus.unwrap_or(if only_one { 1 } else { 4 })
+    }
+
     fn to_vm_config(&self) -> Result<VmConfig> {
         self.to_vm_config_with_serve_out(None, None)
     }
@@ -348,7 +354,7 @@ impl CommonVmArgs {
 
         Ok(VmConfig {
             memory_mib: self.mem,
-            cpus: self.cpus,
+            cpus: self.cpus(),
             distro: if self.distro == "none" {
                 None
             } else {
@@ -918,7 +924,7 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
         args.offline,
         true,
         KernelCacheMode::from_options(args.rebuild_cache, args.no_disk_cache),
-        args.cpus,
+        args.cpus(),
     )?;
 
     println!(
@@ -1279,7 +1285,7 @@ fn cmd_pack(
     if file.is_some() || !given {
         let recipe = pack::Recipe::read(&file.unwrap_or_else(|| "pocketbox.toml".into()))?;
         vm.mem = recipe.build.mem.unwrap_or(vm.mem);
-        vm.cpus = recipe.build.cpus.unwrap_or(vm.cpus);
+        vm.cpus = recipe.build.cpus.or(vm.cpus);
         vm.allow_hosts.extend(recipe.build.allow_hosts);
         // What the command line has goes on top of the recipe.
         options.run.splice(0..0, recipe.run);

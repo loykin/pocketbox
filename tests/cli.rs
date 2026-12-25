@@ -18,6 +18,16 @@ fn exec_passes_output_and_status_on() {
 }
 
 #[test]
+fn the_guest_has_as_many_cpus_on_every_host() {
+    let out = pocketbox(&["exec", "--", "nproc"]).output().unwrap();
+    assert_eq!(out.stdout, b"4\n");
+    let out = pocketbox(&["exec", "--cpus", "1", "--", "nproc"])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"1\n");
+}
+
+#[test]
 fn exec_shows_output_before_the_command_ends() {
     let dir = tempfile::tempdir().unwrap();
     let mount = format!("{}:/work", dir.path().display());

@@ -33,14 +33,12 @@ mod hv {
         pub fn flush_all(&mut self) {}
         pub fn flush_page(&mut self, _: u64) {}
     }
-    pub fn ticks_ns() -> u64 {
-        0
-    }
-    pub fn clock_read(_: u64) {}
-    pub fn time_of_day_read() {}
+    pub fn stop_all() {}
     pub fn rest() {}
 }
-pub use hv::{Kick, clock_read, rest, ticks_ns, time_of_day_read};
+mod clock;
+pub use clock::{clock_read, same_moment, ticks_ns, time_of_day_read};
+pub use hv::{Kick, rest};
 #[cfg(test)]
 mod tests;
 #[cfg(target_arch = "x86_64")]
@@ -116,8 +114,9 @@ pub const KERNEL_FEATURES: &[&str] = if cfg!(target_arch = "x86_64") {
     &[]
 };
 
-const TLB_BITS: u32 = 13;
-const JUMP_BITS: u32 = 15;
+const TLB_BITS: u32 = 15;
+const JUMP_BITS: u32 = 16;
+const JUMP_MIX: u32 = 15;
 const NONE: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
@@ -335,6 +334,8 @@ const REGS_FPSR: u64 = 272;
 const REGS_TPIDR: u64 = 280;
 const REGS_V: u64 = 288;
 const EV_BUDGET: i32 = 0;
+/// The system call instruction, `SVC #0`.
+const SVC: u32 = 0xd400_0001;
 
 enum Stop {
     /// The emulator runs one instruction, then translated code goes on.
@@ -344,27 +345,15 @@ enum Stop {
 }
 
 impl State {
-    fn new(jumps: *const [u64; 2]) -> Self {
-        State {
-            x: [0; 32],
-            v: [[0; 2]; 32],
-            counter: 0,
-            jumps,
-            irq: std::ptr::null(),
-            exit: arena::exit_address(),
-            pc: 0,
-            site: 0,
-            ea: 0,
-            nzcv: 0,
-            fpcr: 0,
-            fpsr: 0,
-            tpidr: 0,
-            reserved: [NONE, 0],
-            host_sp: 0,
-            host_fpcr: 0,
-            mxcsr: [MXCSR, 0],
-            tlb: [EMPTY; 1 << TLB_BITS],
-        }
+    fn new(jumps: *const [u64; 2]) -> Box<Self> {
+        // SAFETY: zero is a value of every field. It is too large to be made on the stack.
+        let mut st = unsafe { Box::<Self>::new_zeroed().assume_init() };
+        st.jumps = jumps;
+        st.exit = arena::exit_address();
+        st.reserved = [NONE, 0];
+        st.mxcsr = [MXCSR, 0];
+        st.tlb.fill(EMPTY);
+        st
     }
 }
 
@@ -375,6 +364,17 @@ const MXCSR: u32 = 0x1f80;
 fn fpsr_of(mxcsr: u32) -> u64 {
     // IE, ZE, OE, UE, PE to IOC, DZC, OFC, UFC, IXC
     (mxcsr & 1 | mxcsr >> 1 & 0x1e) as u64
+}
+
+/// Where the jump cache keeps pc. The higher bits are mixed in, or programs and libraries whose
+/// addresses differ by a multiple of its size would push each other out at every call.
+fn jump_slot(pc: u64) -> usize {
+    ((pc ^ pc >> JUMP_MIX) as usize >> 2) & ((1 << JUMP_BITS) - 1)
+}
+
+/// An empty jump cache. The last slot has a second place too.
+fn no_jumps() -> Box<[[u64; 2]]> {
+    vec![[NONE, 0]; (1 << JUMP_BITS) + 1].into_boxed_slice()
 }
 
 /// How a TLB entry names a virtual page.
@@ -398,13 +398,15 @@ pub struct Direct {
     rest: u64,
     /// Instructions the emulator still runs one by one, see `run`.
     steps: u32,
+    /// The kernel's registers of the task if the emulator may meet a system call by itself, or 0.
+    unseen: u64,
     pgd: u64,
     epoch: u64,
     zero: Box<u32>,
     /// Entries of the TLB and the jump cache written since they were last emptied: a guest
     /// flushes at every switch of address space, mostly after using few of them.
     tlb_used: Vec<u16>,
-    jumps_used: Vec<u16>,
+    jumps_used: Vec<u32>,
     stats: Stats,
     /// With POCKETBOX_STATS: how often the emulator ran each kind of instruction.
     left: Option<HashMap<u32, u64>>,
@@ -419,8 +421,8 @@ unsafe impl Send for Direct {}
 impl Direct {
     pub fn new() -> Option<Self> {
         let arena = Arena::new()?;
-        let jumps = vec![[NONE, 0]; 1 << JUMP_BITS].into_boxed_slice();
-        let st = Box::new(State::new(jumps.as_ptr()));
+        let jumps = no_jumps();
+        let st = State::new(jumps.as_ptr());
         let kick = Arc::default();
         Some(Self {
             st,
@@ -431,6 +433,7 @@ impl Direct {
             checked: HashMap::new(),
             rest: 0,
             steps: 0,
+            unseen: 0,
             pgd: NONE,
             epoch: 0,
             zero: Box::new(0),
@@ -521,6 +524,7 @@ impl Direct {
             self.epoch = epoch;
             self.flush(0, NONE);
         }
+        self.unseen = regs;
         let start = mem.r64(cpu + CPU_BUDGET);
         if self.rest == 0 {
             // Entering user mode closes the exclusive monitor.
@@ -538,8 +542,6 @@ impl Direct {
         if start == 0 || pending(&self.st) {
             return 0;
         }
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let _ = clock;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(told) = self.run_hv(&mem, cpu, regs, start, clock) {
             return told;
@@ -566,10 +568,13 @@ impl Direct {
         self.st.fpsr = mem.r32(regs + REGS_FPSR) as u64;
         self.st.tpidr = mem.r64(regs + REGS_TPIDR);
         let mut pc = untag(mem.r64(regs + REGS_PC));
+        let bases = clock::bases(&mem);
+        let mut told = 0;
 
         arena::writable(false);
         let mut left = start;
         let mut resume = None;
+        arena::fpsr_in(&self.st);
         let stop = loop {
             if pending(&self.st) && resume.is_none() {
                 break Stop::Rest;
@@ -626,6 +631,22 @@ impl Direct {
                 Kind::Fallback => {
                     left = left.wrapping_add(site.refund as u64);
                     pc = site.pc;
+                    if self.word(&mem, pc) == Some(SVC) {
+                        let x = &mut self.st.x;
+                        if x[8] == clock::CLOCK_GETTIME
+                            && left > 0
+                            && let Some(ahead) = clock
+                            && let Some(now) = clock::gettime(&mem, x, ahead, &bases)
+                        {
+                            x[0] = 0;
+                            told = now;
+                            left -= 1;
+                            pc += 4;
+                            continue;
+                        }
+                        clock::system_call(x);
+                    }
+                    self.unseen = 0;
                     break Stop::One;
                 }
                 Kind::Lookup => {
@@ -639,6 +660,8 @@ impl Direct {
                 }
             }
         };
+
+        arena::fpsr_out(&mut self.st);
 
         // SAFETY: as above.
         unsafe {
@@ -659,18 +682,33 @@ impl Direct {
         );
         if matches!(stop, Stop::One) && left > 0 {
             self.stats.fallbacks += 1;
-            if let Some(count) = &mut self.left
-                && let Some(page) = mem.walk(pc, PTE_X)
+            if self.left.is_some()
+                && let Some(w) = self.word(&mem, pc)
+                && let Some(count) = &mut self.left
             {
-                // Without the register numbers
-                let w = mem.r32(page + (pc & 0xffc)) & 0xffe0_fc00;
+                let w = match w {
+                    // By system call
+                    SVC => 0xffff_0000 | self.st.x[8] as u32,
+                    // Without the register numbers
+                    w => w & 0xffe0_fc00,
+                };
                 *count.entry(w).or_default() += 1;
             }
             self.rest = left - 1;
             left = 1;
         }
         mem.w64(cpu + CPU_BUDGET, left);
-        0
+        told
+    }
+
+    /// The instruction at pc as it was translated.
+    fn word(&self, mem: &Mem, pc: u64) -> Option<u32> {
+        let vpn = pc >> 12;
+        let index = (pc as usize >> 2) & 1023;
+        match self.checked.get(&vpn) {
+            Some(&page) => Some(self.pages.get(&(vpn, page))?.copy[index]),
+            None => Some(mem.r32(mem.walk(pc, PTE_X)? + (pc & 0xffc))),
+        }
     }
 
     /// Runs on the hypervisor. None: it cannot be had, and nothing ran. Instructions are not
@@ -700,6 +738,9 @@ impl Direct {
             hv.context().fpcr &= 0x07c8_0000;
             let stop = hv.run(mem, self.st.irq, &self.kick, clock, &mut left)?;
             told = hv.told();
+            if !matches!(stop, hv::Stopped::Rest) {
+                self.unseen = 0;
+            }
             let c = hv.context();
             c.spsr &= 0xf000_0000;
             c.pc = untag(c.pc);
@@ -742,15 +783,18 @@ impl Direct {
     /// # Safety
     /// As for [`Direct::run`].
     pub unsafe fn after(&mut self, base: *mut u8, len: usize, cpu: u64, event: i32) -> bool {
-        if self.rest == 0 {
-            return false;
-        }
         let mem = Mem {
             base,
             len,
             phys_base: 0,
             pgd: 0,
         };
+        if event != EV_BUDGET && self.unseen != 0 {
+            clock::system_call_passed(mem.r64(self.unseen + 64));
+        }
+        if self.rest == 0 {
+            return false;
+        }
         let budget = mem.r64(cpu + CPU_BUDGET) + self.rest;
         mem.w64(cpu + CPU_BUDGET, budget);
         let go_on = event == EV_BUDGET;
@@ -792,6 +836,10 @@ impl Direct {
     fn lookup(&mut self, mem: &Mem, pc: u64) -> Option<usize> {
         if pc & 3 != 0 {
             return None;
+        }
+        let slot = jump_slot(pc);
+        if self.jumps[slot][0] == pc {
+            return Some(self.jumps[slot][1] as usize);
         }
         let vpn = pc >> 12;
         let page = match self.checked.get(&vpn) {
@@ -851,11 +899,16 @@ impl Direct {
         if at == 1 {
             return None;
         }
-        let slot = (pc as usize >> 2) & ((1 << JUMP_BITS) - 1);
-        if self.jumps[slot][0] == NONE {
-            self.jumps_used.push(slot as u16);
+        // What was here moves to the second place, where `dispatch` looks next.
+        let old = std::mem::replace(&mut self.jumps[slot], [pc, at as u64]);
+        if old[0] == NONE {
+            self.jumps_used.push(slot as u32);
+        } else if old[0] != pc {
+            if self.jumps[slot + 1][0] == NONE {
+                self.jumps_used.push(slot as u32 + 1);
+            }
+            self.jumps[slot + 1] = old;
         }
-        self.jumps[slot] = [pc, at as u64];
         Some(at)
     }
 
@@ -946,10 +999,12 @@ mod arena {
         "str x9, [x25, #{host_sp}]",
         "str x10, [x25, #{host_fpcr}]",
         "ldr x9, [x25, #{fpcr}]",
-        "ldr x10, [x25, #{fpsr}]",
         "ldr x11, [x25, #{nzcv}]",
+        // Writing it is slow, and mostly both are the default.
+        "cmp x9, x10",
+        "b.eq 1f",
         "msr fpcr, x9",
-        "msr fpsr, x10",
+        "1:",
         "msr nzcv, x11",
         "add x9, x25, #{v}",
         "ld1 {{v0.2d, v1.2d, v2.2d, v3.2d}}, [x9], #64",
@@ -995,9 +1050,7 @@ mod arena {
         "str x30, [x25, #240]",
         "str x27, [x25, #248]",
         "str x26, [x25, #{counter}]",
-        "mrs x9, fpsr",
         "mrs x10, nzcv",
-        "str x9, [x25, #{fpsr}]",
         "str x10, [x25, #{nzcv}]",
         "add x9, x25, #{v}",
         "st1 {{v0.2d, v1.2d, v2.2d, v3.2d}}, [x9], #64",
@@ -1009,8 +1062,12 @@ mod arena {
         "st1 {{v24.2d, v25.2d, v26.2d, v27.2d}}, [x9], #64",
         "st1 {{v28.2d, v29.2d, v30.2d, v31.2d}}, [x9]",
         "ldr x10, [x25, #{host_fpcr}]",
+        "ldr x11, [x25, #{fpcr}]",
         "ldr x9, [x25, #{host_sp}]",
+        "cmp x11, x10",
+        "b.eq 1f",
         "msr fpcr, x10",
+        "1:",
         "mov sp, x9",
         "ldp x19, x20, [sp, #16]",
         "ldp x21, x22, [sp, #32]",
@@ -1026,7 +1083,6 @@ mod arena {
         host_sp = const offset_of!(State, host_sp),
         host_fpcr = const offset_of!(State, host_fpcr),
         fpcr = const offset_of!(State, fpcr),
-        fpsr = const offset_of!(State, fpsr),
         nzcv = const offset_of!(State, nzcv),
         v = const offset_of!(State, v),
         counter = const offset_of!(State, counter),
@@ -1034,8 +1090,18 @@ mod arena {
         site = const offset_of!(State, site),
     );
 
+    /// FPSR must hold the guest's, see `fpsr_in`.
     pub unsafe fn enter(st: *mut State, code: usize) {
         unsafe { pocketbox_direct_enter(st, code) }
+    }
+
+    /// Moving FPSR is slow, so it stays in the processor from the first `enter` of a run to the
+    /// last: what runs between them computes nothing in floating point.
+    pub fn fpsr_in(st: &State) {
+        unsafe { std::arch::asm!("msr fpsr, {}", in(reg) st.fpsr, options(nomem, nostack)) }
+    }
+    pub fn fpsr_out(st: &mut State) {
+        unsafe { std::arch::asm!("mrs {}, fpsr", out(reg) st.fpsr, options(nomem, nostack)) }
     }
 
     pub fn exit_address() -> usize {
@@ -1143,6 +1209,8 @@ mod arena {
             unreachable!()
         }
     }
+    pub fn fpsr_in(_: &State) {}
+    pub fn fpsr_out(_: &mut State) {}
     pub unsafe fn enter(_: *mut State, _: usize) {
         unreachable!()
     }

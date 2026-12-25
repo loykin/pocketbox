@@ -44,6 +44,8 @@ enum Cold {
         target: u64,
         refund: u32,
     },
+    /// The slot at x16 is not of the pc in x17: try the second place.
+    Second,
     /// Leave for the pc in x17.
     Lookup,
     /// Leave for this pc.
@@ -290,13 +292,20 @@ impl Asm<'_> {
 
     /// Jumps to the pc in x17 through the jump cache.
     fn dispatch(&mut self) {
-        self.e(0xD340_0000 | 2 << 16 | (2 + super::JUMP_BITS - 1) << 10 | T1 << 5 | T0);
+        // As jump_slot: eor x16, x17, x17, lsr #JUMP_MIX; ubfx x16, x16, #2, #JUMP_BITS
+        self.e(0xCA40_0000 | T1 << 16 | super::JUMP_MIX << 10 | T1 << 5 | T0);
+        self.e(0xD340_0000 | 2 << 16 | (2 + super::JUMP_BITS - 1) << 10 | T0 << 5 | T0);
         self.ldr_state(T2, STATE.jumps);
         self.e(0x8B00_0000 | T0 << 16 | 4 << 10 | T2 << 5 | T0);
-        self.e(0xA940_0000 | T3 << 10 | T0 << 5 | T2); // ldp x23, x24, [x16]
+        self.slot(0, Cold::Second);
+    }
+
+    /// Goes to the code in this place of the slot at x16 if it is of the pc in x17.
+    fn slot(&mut self, place: u32, other: Cold) {
+        self.e(0xA940_0000 | (2 * place) << 15 | T3 << 10 | T0 << 5 | T2); // ldp x23, x24, [x16]
         self.e(0xCA00_0000 | T1 << 16 | T2 << 5 | T2);
         self.e(0xB500_0000 | T2);
-        self.cold(Cold::Lookup);
+        self.cold(other);
         self.irq(Cold::Lookup);
         self.e(0xD61F_0000 | T3 << 5);
     }
@@ -353,6 +362,7 @@ impl Asm<'_> {
                     self.mov_const(T1, pc);
                     self.lookup();
                 }
+                Cold::Second => self.slot(1, Cold::Lookup),
                 Cold::Lookup => self.lookup(),
             }
             i += 1;
