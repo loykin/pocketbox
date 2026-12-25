@@ -104,7 +104,11 @@ const RTO_INITIAL: Duration = Duration::from_millis(800);
 const RTO_MAX: Duration = Duration::from_secs(8);
 const MAX_RETRIES: u32 = 8;
 const MIN_DNS_CACHE_TTL_SECS: u32 = 5;
-const INBOUND_FORWARD_LIMIT: usize = 64;
+const INBOUND_FORWARD_LIMIT: usize = 256;
+// The guest is next door: a segment without an answer was dropped by a full queue there, not lost
+// on a long way, and whoever connected is waiting.
+const RTO_INBOUND: Duration = Duration::from_millis(200);
+const SYN_INBOUND_RETRY: Duration = Duration::from_millis(100);
 const INBOUND_FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const SINKHOLE_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 const SINKHOLE_MAX_CAPTURE: usize = 65_536;
@@ -410,6 +414,32 @@ pub(crate) fn bind_port_forwards(forwards: &[PortForward]) -> std::io::Result<Ve
             })
         })
         .collect()
+}
+
+/// Until somebody connects, but not longer than so many milliseconds.
+#[cfg(unix)]
+fn wait_for_connection(listener: &TcpListener, millis: i32) {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid entry, and the listener is open for the whole call.
+    unsafe { libc::poll(&mut fd, 1, millis) };
+}
+
+#[cfg(windows)]
+fn wait_for_connection(listener: &TcpListener, millis: i32) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
+    let mut fd = WSAPOLLFD {
+        fd: listener.as_raw_socket() as usize,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    // SAFETY: one valid entry, and the listener is open for the whole call.
+    unsafe { WSAPoll(&mut fd, 1, millis) };
 }
 
 impl PortForward {
@@ -743,22 +773,26 @@ impl NetStack {
                         if stack.stop.load(Ordering::Relaxed) {
                             break;
                         }
+                        // Without room for one more, it waits with the host.
+                        let Some(permit) = stack.inbound_connections.acquire(INBOUND_FORWARD_LIMIT)
+                        else {
+                            drop(stack);
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        };
                         match listener.accept() {
                             Ok((stream, _peer)) => {
                                 let _ = stream.set_nonblocking(false);
                                 let _ = stream.set_nodelay(true);
-                                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                                stack.open_inbound_tcp(guest_port, stream);
+                                stack.open_inbound_tcp(guest_port, stream, permit);
                             }
                             Err(error) => {
-                                drop(stack);
-                                let wait = if error.kind() == std::io::ErrorKind::WouldBlock {
-                                    15
+                                drop((stack, permit));
+                                if error.kind() == std::io::ErrorKind::WouldBlock {
+                                    wait_for_connection(&listener, 100);
                                 } else {
-                                    50
-                                };
-                                std::thread::sleep(Duration::from_millis(wait));
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
                             }
                         }
                     }
@@ -2010,10 +2044,12 @@ impl NetStack {
         }
     }
 
-    fn open_inbound_tcp(self: &Arc<Self>, guest_port: u16, stream: TcpStream) {
-        let Some(permit) = self.inbound_connections.acquire(INBOUND_FORWARD_LIMIT) else {
-            return;
-        };
+    fn open_inbound_tcp(
+        self: &Arc<Self>,
+        guest_port: u16,
+        stream: TcpStream,
+        permit: WorkerPermit,
+    ) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         let mut src_port = self.next_fwd_port.fetch_add(1, Ordering::Relaxed);
@@ -2066,7 +2102,7 @@ impl NetStack {
             remote_eof: false,
             fin_sent: false,
             guest_fin: false,
-            rto: RTO_INITIAL,
+            rto: RTO_INBOUND,
             retries: 0,
             deadline: None,
             stream: Some(stream),
@@ -2098,7 +2134,7 @@ impl NetStack {
             &[],
         );
         c.snd_nxt = c.iss.wrapping_add(1);
-        c.deadline = Some(Instant::now() + c.rto);
+        c.deadline = Some(Instant::now() + SYN_INBOUND_RETRY);
     }
 
     fn drive_tcp_inbound_rx(self: Arc<Self>, conn: Arc<Mutex<TcpConn>>, mut reader: TcpStream) {
@@ -2301,7 +2337,7 @@ impl NetStack {
                     c.state = TcpState::Established;
                     c.connected_ok = true;
                     c.retries = 0;
-                    c.rto = RTO_INITIAL;
+                    c.rto = RTO_INBOUND;
                     c.deadline = None;
                     let wnd = c.rcv_wnd();
                     self.send_tcp_raw(
@@ -2321,6 +2357,20 @@ impl NetStack {
                 if c.state == TcpState::SynRcvd {
                     c.snd_nxt = c.iss;
                     self.send_syn_ack_locked(&mut c);
+                } else if c.is_inbound {
+                    // Its answer came again: our acknowledgement of it was dropped.
+                    let wnd = c.rcv_wnd();
+                    self.send_tcp_raw(
+                        c.key.dst_ip,
+                        c.key.dst_port,
+                        c.key.gport,
+                        c.snd_nxt,
+                        c.rcv_nxt,
+                        TCP_ACK,
+                        wnd,
+                        &[],
+                        &[],
+                    );
                 }
             } else if (flags & TCP_ACK) != 0 && c.state != TcpState::Connecting {
                 if seq_lt(c.snd_una, ack) && seq_le(ack, c.snd_nxt) {
@@ -2338,7 +2388,11 @@ impl NetStack {
                     }
                     c.snd_una = ack;
                     c.retries = 0;
-                    c.rto = RTO_INITIAL;
+                    c.rto = if c.is_inbound {
+                        RTO_INBOUND
+                    } else {
+                        RTO_INITIAL
+                    };
                     c.deadline = if c.snd_una != c.snd_nxt {
                         Some(Instant::now() + c.rto)
                     } else {
@@ -2877,7 +2931,8 @@ impl NetStack {
                     self.reject_conn(&conn);
                     continue;
                 }
-                if ((c.preface.pending() || c.state == TcpState::Connecting)
+                if ((c.preface.pending()
+                    || matches!(c.state, TcpState::Connecting | TcpState::SynSent))
                     && c.opened_at.elapsed() > Duration::from_secs(30))
                     || (!c.is_inbound
                         && c.state == TcpState::Established
@@ -2893,6 +2948,10 @@ impl NetStack {
                     continue;
                 }
                 c.deadline = None;
+                if c.state == TcpState::SynSent {
+                    self.send_syn_locked(&mut c);
+                    continue;
+                }
                 c.retries += 1;
                 if c.retries > MAX_RETRIES {
                     self.send_tcp_raw(
@@ -2909,10 +2968,7 @@ impl NetStack {
                     should_close = true;
                 } else {
                     c.rto = (c.rto * 2).min(RTO_MAX);
-                    if c.state == TcpState::SynSent {
-                        c.snd_nxt = c.iss;
-                        self.send_syn_locked(&mut c);
-                    } else if c.state == TcpState::SynRcvd {
+                    if c.state == TcpState::SynRcvd {
                         c.snd_nxt = c.iss;
                         self.send_syn_ack_locked(&mut c);
                     } else if seq_diff(c.snd_nxt, c.snd_una) > 0 {
@@ -3730,6 +3786,69 @@ mod tests {
         assert!(outbound.is_some());
         drop(outbound);
         drop(held);
+        stack.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn a_connection_the_guest_dropped_is_asked_for_again_soon() -> std::io::Result<()> {
+        let forwards = bind_port_forwards(&[PortForward {
+            host_ip: Ipv4Addr::LOCALHOST,
+            host_port: 0,
+            guest_port: 80,
+        }])?;
+        let port = forwards[0].host_port;
+        let (sent, frames) = std::sync::mpsc::channel::<Vec<u8>>();
+        let stack = NetStack::with_bound_forwards(
+            NetConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            vec![],
+            None,
+            None,
+            None,
+            [2, 0, 0, 0, 0, 1],
+            GUEST_IP,
+            false,
+            Some(Arc::new(move |frame| {
+                let _ = sent.send(frame);
+            })),
+            Arc::new(|| {}),
+            forwards,
+        )?;
+        let next = |millis| {
+            frames
+                .recv_timeout(Duration::from_millis(millis))
+                .expect("a segment for the guest")
+        };
+        let _client = TcpStream::connect(("127.0.0.1", port))?;
+        // A guest that does not answer hears of it again and again, without longer and longer waits.
+        let mut syn = next(2000);
+        for _ in 0..8 {
+            syn = next(700);
+            assert_eq!(syn[47], TCP_SYN);
+        }
+        // Its answer comes twice, as it does when what we said to the first was dropped.
+        let mut answer = stack.build_ip_frame(GUEST_IP, GW_IP, PROTO_TCP, 20, Some(GW_MAC));
+        answer[34..36].copy_from_slice(&80u16.to_be_bytes());
+        let from: [u8; 2] = syn[34..36].try_into().unwrap();
+        answer[36..38].copy_from_slice(&from);
+        answer[38..42].copy_from_slice(&7u32.to_be_bytes());
+        let seq = u32::from_be_bytes(syn[38..42].try_into().unwrap());
+        answer[42..46].copy_from_slice(&seq.wrapping_add(1).to_be_bytes());
+        answer[46] = 5 << 4;
+        answer[47] = TCP_SYN | TCP_ACK;
+        answer[48..50].copy_from_slice(&1000u16.to_be_bytes());
+        for _ in 0..2 {
+            stack.send_frame(&answer);
+            let mut ack = next(700);
+            while ack[47] == TCP_SYN {
+                ack = next(700);
+            }
+            assert_eq!(ack[47], TCP_ACK);
+            assert_eq!(ack[42..46], 8u32.to_be_bytes());
+        }
         stack.shutdown();
         Ok(())
     }
