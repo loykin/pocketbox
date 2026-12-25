@@ -57,7 +57,10 @@ struct Asm<'a> {
     sites: Vec<Site>,
     site_base: usize,
     cold: Vec<(usize, Cold)>,
+    /// As all of them here, less the address of the page.
     pc: u64,
+    /// That address, if the code only has to run there.
+    only: Option<u64>,
     n: u32,
     k: u32,
     code: &'a [u32],
@@ -163,6 +166,41 @@ impl Asm<'_> {
         if g != 31 {
             let d = Self::dst(g, T0);
             self.mov_const(d, v);
+            self.put(g, T0);
+        }
+    }
+
+    /// rd = the address of the page + pc. Clobbers x17, or x16 if rd is x17, for a pc beyond 16 MiB.
+    fn mov_pc(&mut self, rd: u32, pc: u64) {
+        if let Some(page) = self.only {
+            self.mov_const(rd, page.wrapping_add(pc));
+            return;
+        }
+        self.ldr_state(rd, STATE.page);
+        let abs = (pc as i64).unsigned_abs();
+        let op = if (pc as i64) < 0 {
+            0xD100_0000
+        } else {
+            0x9100_0000
+        };
+        if abs >> 24 == 0 {
+            let (high, low) = ((abs >> 12) as u32, abs as u32 & 0xfff);
+            if high != 0 {
+                self.e(op | 1 << 22 | high << 10 | rd << 5 | rd);
+            }
+            if low != 0 {
+                self.e(op | low << 10 | rd << 5 | rd);
+            }
+        } else {
+            let tmp = if rd == T1 { T0 } else { T1 };
+            self.mov_const(tmp, pc);
+            self.e(0x8B00_0000 | tmp << 16 | rd << 5 | rd);
+        }
+    }
+    /// g = the address of the page + pc.
+    fn set_pc(&mut self, g: u32, pc: u64) {
+        if g != 31 {
+            self.mov_pc(Self::dst(g, T0), pc);
             self.put(g, T0);
         }
     }
@@ -307,6 +345,8 @@ impl Asm<'_> {
         self.e(0xB500_0000 | T2);
         self.cold(other);
         self.irq(Cold::Lookup);
+        self.e(0x9274_CC00 | T1 << 5 | T1); // and x17, x17, #~0xfff
+        self.str_state(T1, STATE.page);
         self.e(0xD61F_0000 | T3 << 5);
     }
 
@@ -319,7 +359,7 @@ impl Asm<'_> {
 
     fn jump(&mut self, target: u64) {
         if target >> 12 != self.pc >> 12 {
-            self.mov_const(T1, target);
+            self.mov_pc(T1, target);
             self.dispatch();
             return;
         }
@@ -359,7 +399,7 @@ impl Asm<'_> {
                     self.jump(target);
                 }
                 Cold::LookupAt(pc) => {
-                    self.mov_const(T1, pc);
+                    self.mov_pc(T1, pc);
                     self.lookup();
                 }
                 Cold::Second => self.slot(1, Cold::Lookup),
@@ -398,11 +438,11 @@ impl Asm<'_> {
             0b000 | 0b001 => {
                 let imm = sext(bits(w, 23, 5) << 2 | bits(w, 30, 29), 21);
                 let v = if sf == 1 {
-                    (self.insn_pc() & !0xfff).wrapping_add((imm as u64) << 12)
+                    (imm as u64) << 12
                 } else {
                     self.insn_pc().wrapping_add(imm as u64)
                 };
-                self.set_const(w & 31, v);
+                self.set_pc(w & 31, v);
             }
             0b010 => {
                 let d = if bits(w, 29, 29) == 1 {
@@ -567,7 +607,7 @@ impl Asm<'_> {
         let pc = self.insn_pc();
         if bits(w, 30, 26) == 0b00101 {
             if w >> 31 == 1 {
-                self.set_const(30, pc + 4);
+                self.set_pc(30, pc + 4);
             }
             self.jump(pc.wrapping_add((sext(bits(w, 25, 0), 26) << 2) as u64));
             return Some(true);
@@ -597,7 +637,7 @@ impl Asm<'_> {
                 self.mov(T1, r);
             }
             if w & 0xffff_fc1f == 0xD63F_0000 {
-                self.set_const(30, pc + 4);
+                self.set_pc(30, pc + 4);
             }
             self.dispatch();
             return Some(true);
@@ -657,7 +697,7 @@ impl Asm<'_> {
                     (_, 2) => (16, 0x3CE0_0800),
                     _ => return None,
                 };
-                self.mov_const(T0, at);
+                self.mov_pc(T0, at);
                 self.translate(false, size);
                 self.transfer(op, v, rt, true);
                 Some(())
@@ -945,10 +985,16 @@ impl Asm<'_> {
     }
 }
 
-/// Translates the code at pc, which is in the given page. None: the emulator runs the first
+/// Translates the code at pc, counted from the start of the given page. `only` is the
+/// address of that if the code need not run at others. None: the emulator runs the first
 /// instruction. `site_base` is the number the block's first site gets.
-pub fn translate(pc: u64, page: &[u32; 1024], site_base: usize) -> Option<Block> {
-    let code = &page[(pc as usize >> 2) & 1023..];
+pub fn translate(
+    pc: u64,
+    only: Option<u64>,
+    page: &[u32; 1024],
+    site_base: usize,
+) -> Option<Block> {
+    let code = &page[pc as usize >> 2..];
     let mut n = code.len().min(MAX_BLOCK);
     // Charging and side exits need the length first: try, and shorten to what was taken.
     loop {
@@ -958,6 +1004,7 @@ pub fn translate(pc: u64, page: &[u32; 1024], site_base: usize) -> Option<Block>
             site_base,
             cold: Vec::new(),
             pc,
+            only,
             n: n as u32,
             k: 0,
             code: &code[..n],
@@ -1016,6 +1063,7 @@ fn is_unknown(pc: u64, w: u32) -> bool {
         site_base: 0,
         cold: Vec::new(),
         pc,
+        only: None,
         n: 1,
         k: 0,
         code: &[],

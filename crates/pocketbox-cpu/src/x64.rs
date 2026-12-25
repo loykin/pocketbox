@@ -102,6 +102,13 @@ enum Fl {
     Borrow,
 }
 
+#[derive(Clone, Copy)]
+enum Known {
+    Value(u64),
+    /// Plus the address of the page.
+    InPage(u64),
+}
+
 enum Cold {
     Site(usize),
     /// A conditional branch taken: give back the charge of what it skips and go on at the pc.
@@ -125,14 +132,17 @@ struct Asm<'a> {
     site_base: usize,
     /// Ends of the rel32 fields to point at cold code.
     cold: Vec<(usize, Cold)>,
+    /// As all of them here, less the address of the page.
     pc: u64,
+    /// That address, if the code only has to run there.
+    only: Option<u64>,
     n: u32,
     k: u32,
     page: &'a [u32; 1024],
     fl: Fl,
     saved: bool,
     /// Guest registers whose value is known.
-    known: [Option<u64>; 32],
+    known: [Option<Known>; 32],
 }
 
 fn bits(w: u32, hi: u32, lo: u32) -> u32 {
@@ -407,7 +417,34 @@ impl Asm<'_> {
                 self.mov_to(true, m, RAX);
             }
         }
-        self.known[g as usize] = Some(v);
+        self.known[g as usize] = Some(Known::Value(v));
+    }
+    /// reg = the address of the page + pc. Never changes EFLAGS. Clobbers rcx if pc is far.
+    fn mov_pc(&mut self, reg: u8, pc: u64) {
+        if let Some(page) = self.only {
+            self.mov_const(reg, page.wrapping_add(pc));
+            return;
+        }
+        self.mov(true, reg, field(STATE.page));
+        if let Ok(d) = i32::try_from(pc as i64) {
+            if d != 0 {
+                self.lea(true, reg, Self::at(reg, d));
+            }
+        } else {
+            self.mov_const(RCX, pc);
+            self.lea(true, reg, I(reg, RCX, 1, 0));
+        }
+    }
+    /// g = the address of the page + pc.
+    fn set_pc(&mut self, g: u32, pc: u64) {
+        if let Some(page) = self.only {
+            self.set_const(g, page.wrapping_add(pc));
+        } else if g != 31 {
+            let t = Self::dst(g, M(0));
+            self.mov_pc(t, pc);
+            self.put_sp(g, t);
+            self.known[g as usize] = Some(Known::InPage(pc));
+        }
     }
 
     // --- flags ---
@@ -475,7 +512,7 @@ impl Asm<'_> {
         }
     }
     fn live_at(&self, pc: u64) -> bool {
-        self.live((pc as i64 >> 2) - (self.pc as i64 >> 12 << 10), &mut 32)
+        self.live(pc as i64 >> 2, &mut 32)
     }
 
     /// Clobbers rax, and leaves the flags in EFLAGS.
@@ -608,9 +645,16 @@ impl Asm<'_> {
         }
     }
     fn address(&mut self, rn: u32, imm: i64) {
-        if let Some(v) = self.known[rn as usize] {
-            self.mov_const(RAX, v.wrapping_add(imm as u64));
-            return;
+        match self.known[rn as usize] {
+            Some(Known::Value(v)) => {
+                self.mov_const(RAX, v.wrapping_add(imm as u64));
+                return;
+            }
+            Some(Known::InPage(pc)) => {
+                self.mov_pc(RAX, pc.wrapping_add(imm as u64));
+                return;
+            }
+            None => {}
         }
         match Self::g(rn) {
             R(r) if imm != 0 => self.lea(true, RAX, Self::at(r, imm as i32)),
@@ -629,6 +673,7 @@ impl Asm<'_> {
 
     /// Jumps to the pc in rax through the jump cache.
     fn dispatch(&mut self) {
+        self.irq(Cold::Lookup);
         // As jump_slot
         self.mov(true, RCX, R(RAX));
         self.shift(true, LSR, R(RCX), super::JUMP_MIX);
@@ -641,9 +686,10 @@ impl Asm<'_> {
     fn slot(&mut self, place: i32, other: Cold) {
         self.alu(true, CMP, RAX, I(RDX, RCX, 4, 16 * place));
         self.jcc_cold(NE, other);
-        self.lea(true, RCX, I(RDX, RCX, 4, 16 * place));
-        self.irq(Cold::Lookup);
-        self.op(0, false, 0, 0xff, 4, Self::at(RCX, 8), false);
+        self.alui(true, AND, R(RAX), -4096);
+        self.mov_to(true, field(STATE.page), RAX);
+        let to = I(RDX, RCX, 4, 16 * place + 8);
+        self.op(0, false, 0, 0xff, 4, to, false);
     }
     fn irq(&mut self, c: Cold) {
         self.mov(true, RDX, field(STATE.irq));
@@ -652,7 +698,7 @@ impl Asm<'_> {
     }
     fn jump(&mut self, target: u64) {
         if target >> 12 != self.pc >> 12 {
-            self.mov_const(RAX, target);
+            self.mov_pc(RAX, target);
             self.dispatch();
             return;
         }
@@ -705,7 +751,7 @@ impl Asm<'_> {
                     self.jump(target);
                 }
                 Cold::LookupAt(pc) => {
-                    self.mov_const(RAX, pc);
+                    self.mov_pc(RAX, pc);
                     self.lookup();
                 }
                 Cold::Second => self.slot(1, Cold::Lookup),
@@ -822,11 +868,11 @@ impl Asm<'_> {
             0b000 | 0b001 => {
                 let imm = sext(bits(w, 23, 5) << 2 | bits(w, 30, 29), 21);
                 let v = if sf {
-                    (self.insn_pc() & !0xfff).wrapping_add((imm as u64) << 12)
+                    (imm as u64) << 12
                 } else {
                     self.insn_pc().wrapping_add(imm as u64)
                 };
-                self.set_const(d, v);
+                self.set_pc(d, v);
             }
             0b010 => {
                 let imm = (bits(w, 21, 10) << (12 * bits(w, 22, 22))) as i32;
@@ -836,9 +882,11 @@ impl Asm<'_> {
                     && sf
                 {
                     let imm = if sub { -(imm as i64) } else { imm as i64 };
-                    let v = v.wrapping_add(imm as u64);
                     if d != 31 {
-                        self.set_const(d, v);
+                        match v {
+                            Known::Value(v) => self.set_const(d, v.wrapping_add(imm as u64)),
+                            Known::InPage(pc) => self.set_pc(d, pc.wrapping_add(imm as u64)),
+                        }
                         return Some(());
                     }
                 }
@@ -877,7 +925,7 @@ impl Asm<'_> {
                     self.set_const(d, cut(if opc == 0 { !imm } else { imm }));
                 } else if d != 31 {
                     let hole = !(0xffff << (16 * hw));
-                    if let Some(v) = self.known[d as usize] {
+                    if let Some(Known::Value(v)) = self.known[d as usize] {
                         self.set_const(d, cut(v & hole | imm));
                         return Some(());
                     }
@@ -1279,7 +1327,7 @@ impl Asm<'_> {
         let rt = w & 31;
         if bits(w, 30, 26) == 0b00101 {
             if w >> 31 == 1 {
-                self.set_const(30, pc + 4);
+                self.set_pc(30, pc + 4);
             }
             self.jump(to(sext(bits(w, 25, 0), 26)));
             return Some(true);
@@ -1333,7 +1381,7 @@ impl Asm<'_> {
                 return None;
             }
             if link {
-                self.set_const(30, pc + 4);
+                self.set_pc(30, pc + 4);
             }
             self.get(true, RAX, g);
             self.dispatch();
@@ -1395,7 +1443,7 @@ impl Asm<'_> {
                     (false, 2) => 4,
                     _ => 4 << opc,
                 };
-                self.mov_const(RAX, at);
+                self.mov_pc(RAX, at);
                 self.translate(false, size);
                 self.transfer(size, v, rt, true, !v && opc == 2, true, 0);
                 Some(())
@@ -2914,10 +2962,16 @@ fn fp_imm(imm: u32, double: bool) -> u64 {
     }
 }
 
-/// Translates the code at pc, which is in the given page. None: the emulator runs the first
+/// Translates the code at pc, counted from the start of the given page. `only` is the
+/// address of that if the code need not run at others. None: the emulator runs the first
 /// instruction. `site_base` is the number the block's first site gets.
-pub fn translate(pc: u64, page: &[u32; 1024], site_base: usize) -> Option<Block> {
-    let code = &page[(pc as usize >> 2) & 1023..];
+pub fn translate(
+    pc: u64,
+    only: Option<u64>,
+    page: &[u32; 1024],
+    site_base: usize,
+) -> Option<Block> {
+    let code = &page[pc as usize >> 2..];
     let mut n = code.len().min(MAX_BLOCK);
     let asm = |pc: u64, n: usize| Asm {
         c: Vec::with_capacity(2048),
@@ -2925,6 +2979,7 @@ pub fn translate(pc: u64, page: &[u32; 1024], site_base: usize) -> Option<Block>
         site_base,
         cold: Vec::new(),
         pc,
+        only,
         n: n as u32,
         k: 0,
         page,

@@ -120,6 +120,11 @@ pub fn bases(mem: &Mem) -> [Option<u64>; 2] {
     CLOCKS.get().map(|c| c.base)
 }
 
+#[cfg(test)]
+pub fn adjusted() -> bool {
+    ADJUSTED.load(Ordering::SeqCst)
+}
+
 /// The guest is about to make a system call.
 pub fn system_call(x: &[u64]) {
     match x[8] {
@@ -134,8 +139,7 @@ pub fn system_call(x: &[u64]) {
     }
 }
 
-/// As `system_call` for one that was only noticed later. `call` may also be what x8 happened to
-/// be when something else took the task to the kernel; then this costs time, but is not wrong.
+/// As `system_call` for one that was only noticed later.
 pub fn system_call_passed(call: u64) {
     match call {
         // clock_settime, settimeofday, adjtimex, clock_adjtime

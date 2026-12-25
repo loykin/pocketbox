@@ -380,6 +380,8 @@ struct Harness {
     arena: Arena,
     zero: Box<u32>,
     memory: Box<[u8]>,
+    /// Every other case runs as code for one address only.
+    only: bool,
 }
 
 impl Harness {
@@ -391,6 +393,7 @@ impl Harness {
             arena: Arena::new().expect("this host cannot run the JIT"),
             zero: Box::new(0),
             memory: vec![0; BUF_LEN].into_boxed_slice(),
+            only: false,
         }
     }
 
@@ -428,9 +431,12 @@ impl Harness {
         }
         let mut page = [SVC; 1024];
         page[256..256 + code.len()].copy_from_slice(code);
-        let start = CODE + 1024;
+        let start = 1024;
+        self.st.page = CODE;
         let past = start + 4 * code.len() as u64;
-        let mut block = backend::translate(start, &page, 0)?;
+        self.only = !self.only;
+        let only = self.only.then_some(CODE);
+        let mut block = backend::translate(start, only, &page, 0)?;
         if self.arena.used > 100 << 20 {
             self.arena.used = 0;
         }
@@ -465,14 +471,14 @@ impl Harness {
                 // A branch to one of the instructions goes on there, so that flags which only the
                 // skipped ones would need are not looked at.
                 Kind::Link if (start..past).contains(&site.pc) => {
-                    block = backend::translate(site.pc, &page, 0)?;
+                    block = backend::translate(site.pc, only, &page, 0)?;
                     base = self.arena.place(&block.code);
                     arena::writable(false);
                     at = base;
                 }
-                Kind::Link => break site.pc,
+                Kind::Link => break CODE.wrapping_add(site.pc),
                 Kind::Lookup => break self.st.pc,
-                Kind::Fallback if site.pc == past => break site.pc,
+                Kind::Fallback if site.pc == past => break CODE + site.pc,
                 Kind::Fallback | Kind::Budget => return None,
             }
         };
@@ -619,7 +625,7 @@ fn copy_and_run(part: u32) {
         let mut page = [SVC; 1024];
         page[0] = w;
         // Most are not translated, which is quicker to find out than to run.
-        if backend::translate(CODE, &page, 0).is_some() {
+        if backend::translate(0, None, &page, 0).is_some() {
             h.run(&[w], &mut rng);
         }
     }
@@ -657,13 +663,13 @@ fn a_jump_looks_in_both_places_of_its_slot() {
     const THERE: usize = 100;
     let mut h = Harness::new();
     let page = |w| std::array::from_fn(|_| w);
-    let from = backend::translate(CODE, &page(RET), 0).unwrap();
+    let from = backend::translate(0, None, &page(RET), 0).unwrap();
     let from = h.arena.place(&from.code);
     let mut rng = Rng(1);
     let some = (0..200).map(|_| rng.next() & 0xffff_ffff_fffc);
     // The last is of the last slot.
     for to in some.chain([4, (1 << (JUMP_BITS + 2)) - 4]) {
-        let block = backend::translate(to, &page(RET), THERE).unwrap();
+        let block = backend::translate(to & 0xfff, None, &page(RET), THERE).unwrap();
         let code = h.arena.place(&block.code) as u64;
         arena::writable(false);
         let slot = jump_slot(to);
@@ -685,10 +691,155 @@ fn a_jump_looks_in_both_places_of_its_slot() {
             // SAFETY: the code was made for this state and reads no memory of the guest.
             unsafe { arena::enter(&mut *h.st, from) };
             assert_eq!(h.st.site as usize >= THERE, found, "{to:x}");
-            if !found {
+            if found {
+                assert_eq!(h.st.page, to & !0xfff);
+            } else {
                 assert_eq!(h.st.pc, to);
             }
         }
         h.jumps[slot..slot + 2].fill([NONE, 0]);
+    }
+}
+
+/// The guest's memory with one task: what `Direct::run` reads and writes.
+struct Task {
+    direct: Direct,
+    memory: Vec<u64>,
+}
+
+impl Task {
+    const CPU: u64 = 0x1000;
+    const REGS: u64 = 0x2000;
+    const TABLES: u64 = 0x10_0000;
+    const PAGE: u64 = 0x20_0000;
+
+    fn new(code: &[u32]) -> Self {
+        let mut direct = Direct::new().expect("this host cannot run the JIT");
+        direct.hv = None;
+        let len = patch::CODE_EPOCH + 4096;
+        let mut t = Self {
+            direct,
+            memory: vec![0; len.div_ceil(8)],
+        };
+        t.mem().w64(Self::CPU + CPU_PGD, Self::TABLES);
+        for (i, &w) in code.iter().enumerate() {
+            t.mem().w32(Self::PAGE + 4 * i as u64, w);
+        }
+        t
+    }
+
+    fn mem(&mut self) -> Mem {
+        Mem {
+            base: self.memory.as_mut_ptr().cast(),
+            len: 8 * self.memory.len(),
+            phys_base: 0,
+            pgd: Self::TABLES,
+        }
+    }
+
+    /// Maps the page of the code at va, and nothing else.
+    fn map(&mut self, va: u64) {
+        let mem = self.mem();
+        for i in 0..4 * 512 {
+            mem.w64(Self::TABLES + 8 * i, 0);
+        }
+        for level in 0..4 {
+            let at = Self::TABLES + 4096 * level + (va >> (39 - 9 * level) & 511) * 8;
+            let (to, bits) = if level < 3 {
+                (Self::TABLES + 4096 * (level + 1), 1)
+            } else {
+                (Self::PAGE, 1 | PTE_R | PTE_X)
+            };
+            mem.w64(at, to >> 12 << 10 | bits);
+        }
+        self.direct.flush(0, NONE);
+    }
+
+    /// Runs from pc to the first instruction for the emulator, and returns the registers.
+    fn run(&mut self, pc: u64) -> ([u64; 32], u64) {
+        let mem = self.mem();
+        mem.w64(Self::CPU + CPU_BUDGET, 1000);
+        mem.w64(Self::REGS + REGS_PC, pc);
+        // SAFETY: the memory is this task's, and stays.
+        unsafe {
+            self.direct
+                .run(mem.base, mem.len, Self::CPU, Self::REGS, None)
+        };
+        self.direct.rest = 0;
+        (
+            std::array::from_fn(|i| mem.r64(Self::REGS + 8 * i as u64)),
+            mem.r64(Self::REGS + REGS_PC),
+        )
+    }
+}
+
+#[test]
+fn code_runs_at_all_its_addresses() {
+    let mut t = Task::new(&[
+        0x1000_0000, // adr x0, .
+        0xb0ff_ffe1, // adrp x1, .-0x3000
+        0x9100_4022, // add x2, x1, #16
+        0xd07f_ffe3, // adrp x3, .+0xffffe000
+        0x5800_00c4, // ldr x4, .+24
+        0x9400_0002, // bl .+8
+        SVC,         //
+        0xaa1e_03e5, // mov x5, x30
+        0xd65f_03c0, // ret
+        0,           //
+        0x89ab_cdef, // the literal
+        0x0123_4567, //
+    ]);
+    let (a, b, c) = (0x5555_5555_6000, 0x7fff_0000_0000, 0x1_2345_6000);
+    let mut blocks = Vec::new();
+    // After c was busy once more than it takes, so that it gets code of its own.
+    for (va, busy) in [
+        (a, 0),
+        (b, 0),
+        (c, 0),
+        (a, 0),
+        (c, BUSY + 1),
+        (b, 0),
+        (a, 0),
+    ] {
+        t.map(va);
+        for _ in 0..busy {
+            t.run(va);
+            t.direct.time_up(va);
+        }
+        let (x, pc) = t.run(va);
+        assert_eq!(pc, va + 24);
+        assert_eq!(x[0], va);
+        assert_eq!(x[1], va.wrapping_sub(0x3000));
+        assert_eq!(x[2], va.wrapping_sub(0x3000) + 16);
+        assert_eq!(x[3], va.wrapping_add(0xffff_e000));
+        assert_eq!(x[4], 0x0123_4567_89ab_cdef);
+        assert_eq!((x[5], x[30]), (va + 24, va + 24));
+        blocks.push(t.direct.stats.blocks);
+    }
+    // Once for the first address, once for all others, and once for the busy one.
+    let n = blocks[0];
+    assert_eq!(blocks, [1, 2, 2, 2, 3, 3, 3].map(|i| i * n));
+    // Other code there is not taken for what was.
+    t.mem().w32(Task::PAGE, 0xd280_00e0); // mov x0, #7
+    t.map(0x5555_5555_6000);
+    assert_eq!(t.run(0x5555_5555_6000).0[0], 7);
+}
+
+#[test]
+fn only_system_calls_set_the_clock() {
+    let mut t = Task::new(&[]);
+    t.mem().w64(Task::REGS + 64, 112); // clock_settime
+    let mem = t.mem();
+    // Budget, a fault, an interrupt; then the system call.
+    for (event, adjusted) in [
+        (EV_BUDGET, false),
+        (2, false),
+        (6, false),
+        (EV_SYSCALL, true),
+    ] {
+        t.direct.unseen = Task::REGS;
+        // SAFETY: as in `Task::run`.
+        unsafe { t.direct.after(mem.base, mem.len, Task::CPU, event) };
+        assert_eq!(clock::adjusted(), adjusted, "event {event}");
     }
 }

@@ -51,7 +51,7 @@ use x64 as backend;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod backend {
     pub const TAG_SHIFT: u32 = 0;
-    pub fn translate(_: u64, _: &[u32; 1024], _: usize) -> Option<super::Block> {
+    pub fn translate(_: u64, _: Option<u64>, _: &[u32; 1024], _: usize) -> Option<super::Block> {
         None
     }
     pub fn flags_in(nzcv: u32) -> u64 {
@@ -145,6 +145,8 @@ struct State {
     irq: *const u32,
     exit: usize,
     pc: u64,
+    /// The address of the page whose code runs. The code itself does not know it.
+    page: u64,
     site: u64,
     ea: u64,
     nzcv: u64, // as the backend keeps it, see flags_in
@@ -168,6 +170,7 @@ struct Offsets {
     jumps: usize,
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     nzcv: usize,
+    page: usize,
     pc: usize,
     reserved: usize,
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -185,6 +188,7 @@ const STATE: Offsets = Offsets {
     irq: offset_of!(State, irq),
     jumps: offset_of!(State, jumps),
     nzcv: offset_of!(State, nzcv),
+    page: offset_of!(State, page),
     pc: offset_of!(State, pc),
     reserved: offset_of!(State, reserved),
     site: offset_of!(State, site),
@@ -214,6 +218,7 @@ enum Kind {
 #[derive(Clone, Copy)]
 struct Site {
     kind: Kind,
+    /// Less `State::page`.
     pc: u64,
     /// Instructions charged but not run.
     refund: u32,
@@ -239,11 +244,64 @@ struct Stats {
     resets: u64,
 }
 
-/// The code translated from one physical page as seen at one virtual page.
+/// Host address of the block at each instruction of a page; 0: none, 1: the emulator's.
+type Blocks = Box<[usize; 1024]>;
+
+/// The code translated from one physical page. Programs and libraries mostly get other addresses
+/// each time they are started, so there is code for any address, which has to look its own up.
+/// Code for one address does not, and is a little faster.
 struct CodePage {
     copy: Box<[u32; 1024]>,
-    /// Host address of the block at each instruction; 0: none, 1: the emulator's.
-    blocks: Box<[usize; 1024]>,
+    /// The address `own` is for: the first the page was seen at, then where it is much used.
+    only: u64,
+    own: Blocks,
+    any: Option<Blocks>,
+    /// Where else the page was running when time was up, and how often in a row.
+    busy: (u64, u32),
+}
+
+/// How often that is until it gets code for that address: a short program does not get there.
+const BUSY: u32 = 4;
+
+impl CodePage {
+    fn new(copy: Box<[u32; 1024]>, only: u64) -> Self {
+        Self {
+            copy,
+            only,
+            own: Box::new([0; 1024]),
+            any: None,
+            busy: (NONE, 0),
+        }
+    }
+
+    /// The blocks to run at an address of the page.
+    fn blocks(&mut self, here: u64) -> &mut [usize; 1024] {
+        if here == self.only {
+            &mut self.own
+        } else {
+            self.any.get_or_insert_with(|| Box::new([0; 1024]))
+        }
+    }
+
+    /// Time was up while it ran at this address. Says whether that has other code from now on.
+    fn time_up(&mut self, here: u64) -> bool {
+        if here == self.only {
+            return false;
+        }
+        if self.busy.0 != here {
+            self.busy = (here, 0);
+        }
+        self.busy.1 += 1;
+        if self.busy.1 < BUSY {
+            return false;
+        }
+        // What is replaced stays in the arena, where jumps from its address may lead.
+        *self = Self {
+            any: self.any.take(),
+            ..Self::new(self.copy.clone(), here)
+        };
+        true
+    }
 }
 
 /// The guest's memory during one call.
@@ -334,6 +392,7 @@ const REGS_FPSR: u64 = 272;
 const REGS_TPIDR: u64 = 280;
 const REGS_V: u64 = 288;
 const EV_BUDGET: i32 = 0;
+const EV_SYSCALL: i32 = 1;
 /// The system call instruction, `SVC #0`.
 const SVC: u32 = 0xd400_0001;
 
@@ -382,7 +441,7 @@ fn tag(vpn: u64) -> u64 {
     vpn << backend::TAG_SHIFT
 }
 
-/// Code pages kept, each of which takes 12 KiB: enough for 32 MiB of code in use.
+/// Code pages kept, each of which takes 12 or 20 KiB: enough for 32 MiB of code in use.
 const MAX_PAGES: usize = 8192;
 
 /// The direct JIT of one vCPU.
@@ -391,7 +450,7 @@ pub struct Direct {
     jumps: Box<[[u64; 2]]>,
     arena: Arena,
     sites: Vec<Site>,
-    pages: HashMap<(u64, u64), CodePage>,
+    pages: HashMap<u64, CodePage>,
     /// Virtual pages whose code was compared with memory since the last flush.
     checked: HashMap<u64, u64>,
     /// Budget held back while the emulator runs one instruction.
@@ -586,7 +645,10 @@ impl Direct {
                     break Stop::One;
                 }
                 None => match self.lookup(&mem, pc) {
-                    Some(at) => at,
+                    Some(at) => {
+                        self.st.page = pc & !0xfff;
+                        at
+                    }
                     None => break Stop::One,
                 },
             };
@@ -594,6 +656,7 @@ impl Direct {
             // SAFETY: code is an address in the arena that translate made for this state.
             unsafe { arena::enter(&mut *self.st, code) };
             let site = self.sites[self.st.site as usize];
+            let site_pc = self.st.page.wrapping_add(site.pc);
             left = self.st.counter as u64;
             match site.kind {
                 Kind::Miss { write, size } => {
@@ -609,13 +672,13 @@ impl Direct {
                             self.steps = 32;
                         }
                         left = left.wrapping_add(site.refund as u64);
-                        pc = site.pc;
+                        pc = site_pc;
                         break Stop::One;
                     }
                 }
                 Kind::Link => {
                     self.stats.links += 1;
-                    pc = site.pc;
+                    pc = site_pc;
                     let resets = self.stats.resets;
                     if let Some(target) = self.lookup(&mem, pc)
                         && resets == self.stats.resets
@@ -625,12 +688,12 @@ impl Direct {
                 }
                 Kind::Budget => {
                     left = left.wrapping_add(site.refund as u64);
-                    pc = site.pc;
+                    pc = site_pc;
                     break Stop::Rest;
                 }
                 Kind::Fallback => {
                     left = left.wrapping_add(site.refund as u64);
-                    pc = site.pc;
+                    pc = site_pc;
                     if self.word(&mem, pc) == Some(SVC) {
                         let x = &mut self.st.x;
                         if x[8] == clock::CLOCK_GETTIME
@@ -662,6 +725,9 @@ impl Direct {
         };
 
         arena::fpsr_out(&mut self.st);
+        if matches!(stop, Stop::Rest) {
+            self.time_up(pc);
+        }
 
         // SAFETY: as above.
         unsafe {
@@ -701,12 +767,22 @@ impl Direct {
         told
     }
 
+    /// The task goes back to the kernel at pc for no reason of its own.
+    fn time_up(&mut self, pc: u64) {
+        if let Some(page) = self.checked.get(&(pc >> 12))
+            && let Some(code) = self.pages.get_mut(page)
+            && code.time_up(pc & !0xfff)
+        {
+            self.forget_jumps();
+        }
+    }
+
     /// The instruction at pc as it was translated.
     fn word(&self, mem: &Mem, pc: u64) -> Option<u32> {
         let vpn = pc >> 12;
         let index = (pc as usize >> 2) & 1023;
         match self.checked.get(&vpn) {
-            Some(&page) => Some(self.pages.get(&(vpn, page))?.copy[index]),
+            Some(&page) => Some(self.pages.get(&page)?.copy[index]),
             None => Some(mem.r32(mem.walk(pc, PTE_X)? + (pc & 0xffc))),
         }
     }
@@ -789,7 +865,7 @@ impl Direct {
             phys_base: 0,
             pgd: 0,
         };
-        if event != EV_BUDGET && self.unseen != 0 {
+        if event == EV_SYSCALL && self.unseen != 0 {
             clock::system_call_passed(mem.r64(self.unseen + 64));
         }
         if self.rest == 0 {
@@ -841,7 +917,7 @@ impl Direct {
         if self.jumps[slot][0] == pc {
             return Some(self.jumps[slot][1] as usize);
         }
-        let vpn = pc >> 12;
+        let (vpn, here) = (pc >> 12, pc & !0xfff);
         let page = match self.checked.get(&vpn) {
             Some(&page) => page,
             None => {
@@ -849,35 +925,22 @@ impl Direct {
                 let now = mem.at(page, 4096).cast::<[u32; 1024]>();
                 // Another vCPU may write here; what counts is the copy, taken once.
                 let now = Box::new(unsafe { now.read_volatile() });
-                // The guest can map one page at any number of addresses.
-                if self.pages.len() >= MAX_PAGES && !self.pages.contains_key(&(vpn, page)) {
+                if self.pages.len() >= MAX_PAGES && !self.pages.contains_key(&page) {
                     self.reset();
                 }
-                match self.pages.entry((vpn, page)) {
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        if e.get().copy != now {
-                            e.insert(CodePage {
-                                copy: now,
-                                blocks: Box::new([0; 1024]),
-                            });
-                        }
-                    }
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(CodePage {
-                            copy: now,
-                            blocks: Box::new([0; 1024]),
-                        });
-                    }
+                if self.pages.get(&page).is_none_or(|p| p.copy != now) {
+                    self.pages.insert(page, CodePage::new(now, here));
                 }
                 self.checked.insert(vpn, page);
                 page
             }
         };
         let index = (pc as usize >> 2) & 1023;
-        let mut at = self.pages[&(vpn, page)].blocks[index];
+        let code = self.pages.get_mut(&page).unwrap();
+        let mut at = code.blocks(here)[index];
         if at == 0 {
-            let code = &self.pages[&(vpn, page)].copy;
-            at = match backend::translate(pc, code, self.sites.len()) {
+            let only = (code.only == here).then_some(here);
+            at = match backend::translate(pc & 0xfff, only, &code.copy, self.sites.len()) {
                 None => 1,
                 Some(block) => {
                     if !self.arena.fits(block.code.len()) {
@@ -894,7 +957,7 @@ impl Direct {
                     at
                 }
             };
-            self.pages.get_mut(&(vpn, page)).unwrap().blocks[index] = at;
+            self.pages.get_mut(&page).unwrap().blocks(here)[index] = at;
         }
         if at == 1 {
             return None;
