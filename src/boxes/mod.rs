@@ -7,7 +7,7 @@ mod qcow2;
 pub use qcow2::is_one;
 
 use parts::{MARGIN, Part};
-use qcow2::Qcow2;
+use qcow2::{Qcow2, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Read, Write};
@@ -34,6 +34,9 @@ pub struct Settings {
     #[serde(default)]
     pub publish: Vec<String>,
 }
+
+/// What a box was before it was last made what it had been.
+pub const BEFORE_RESTORE: &str = "before-restore";
 
 /// Among the hosts: all of them.
 pub const ALL_HOSTS: &str = "*";
@@ -201,6 +204,49 @@ impl Open {
             );
         }
         grant(&self.id, wanted)
+    }
+
+    /// The snapshots, the oldest first.
+    pub fn snapshots(&self) -> Vec<Snapshot> {
+        self.disk.snapshots()
+    }
+
+    pub fn snapshot(&self, name: &str) -> Result<()> {
+        if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
+            bail!("a snapshot needs a name of up to 100 letters");
+        }
+        if self.snapshots().iter().any(|s| s.name == name) {
+            bail!("there is a snapshot {name} already");
+        }
+        self.disk.snapshot(name)?;
+        Ok(())
+    }
+
+    fn find(&self, name: &str) -> Result<String> {
+        match self.snapshots().into_iter().rfind(|s| s.name == name) {
+            Some(snapshot) => Ok(snapshot.id),
+            None => bail!("there is no snapshot {name:?}"),
+        }
+    }
+
+    pub fn delete_snapshot(&self, name: &str) -> Result<()> {
+        self.disk.delete(&self.find(name)?)
+    }
+
+    /// Makes the box what it was, but for its settings: what it may do now is not for its past to
+    /// say. What it is now becomes the snapshot `BEFORE_RESTORE`, in place of the last one.
+    pub fn restore(&self, name: &str) -> Result<()> {
+        let id = self.find(name)?;
+        // More than one if this was killed before.
+        let mut old = self.snapshots();
+        old.retain(|s| s.name == BEFORE_RESTORE);
+        self.disk.snapshot(BEFORE_RESTORE)?;
+        self.disk.restore(&id)?;
+        write_settings(&self.disk, self.settings_at, &self.settings)?;
+        for old in old {
+            self.disk.delete(&old.id)?;
+        }
+        Ok(())
     }
 
     pub fn close(&self) -> Result<()> {

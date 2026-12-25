@@ -82,6 +82,8 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
         pocketbox new tools.qcow2 --allow-host alpinelinux.org\n  \
         pocketbox tools.qcow2                      a shell in it, with this folder at /work\n  \
         pocketbox tools.qcow2 sudo apk add git     a command in it; what it changes stays\n  \
+        pocketbox snapshot tools.qcow2 good        keep it as it is now, in the file\n  \
+        pocketbox restore tools.qcow2 good         back to that\n  \
         cp tools.qcow2 copy.qcow2                  a copy of all of it, when it is not running"
 )]
 struct Cli {
@@ -537,6 +539,19 @@ enum Commands {
         #[arg(trailing_var_arg = true)]
         cmd: Vec<String>,
     },
+
+    /// Keep a box as it is now under a name, inside its file, or list what was kept
+    Snapshot {
+        file: PathBuf,
+        /// Without a name, those there are are listed
+        name: Option<String>,
+        /// Delete the one with this name; the box stays as it is
+        #[arg(long, requires = "name")]
+        delete: bool,
+    },
+
+    /// Make a box what it was at a snapshot; `before-restore` brings back what it is now
+    Restore { file: PathBuf, name: String },
 
     /// Show how a box starts, or change it
     Set {
@@ -1045,6 +1060,32 @@ fn run() -> Result<i32> {
             };
             open.close()?;
             code
+        }
+        Commands::Snapshot { file, name, delete } => {
+            let open = boxes::Open::new(&file)?;
+            match name {
+                Some(name) if delete => open.delete_snapshot(&name)?,
+                Some(name) => open.snapshot(&name)?,
+                None => {
+                    for snapshot in open.snapshots() {
+                        // A name from elsewhere could move the cursor.
+                        let name = snapshot.name.escape_debug().to_string();
+                        println!("{name:<30} {}", ago(snapshot.made));
+                    }
+                }
+            }
+            open.close()?;
+            Ok(0)
+        }
+        Commands::Restore { file, name } => {
+            let open = boxes::Open::new(&file)?;
+            open.restore(&name)?;
+            open.close()?;
+            eprintln!(
+                "What it was until now is the snapshot {}.",
+                boxes::BEFORE_RESTORE
+            );
+            Ok(0)
         }
         Commands::Set {
             file,
@@ -1567,6 +1608,18 @@ fn cmd_pack(
     let cache = vm.cache_dir.clone().unwrap_or_else(default_cache_dir);
     options.cache = Some(cache.join("packs"));
     pack::run(vm.to_vm_config()?, options)
+}
+
+/// How long ago that was, in the largest unit that fits.
+fn ago(time: std::time::SystemTime) -> String {
+    let seconds = time.elapsed().map_or(0, |t| t.as_secs());
+    for (unit, name) in [(86400, "day"), (3600, "hour"), (60, "minute")] {
+        let count = seconds / unit;
+        if count > 0 {
+            return format!("{count} {name}{} ago", if count == 1 { "" } else { "s" });
+        }
+    }
+    "just now".into()
 }
 
 /// These options as `exec` would understand them.

@@ -484,3 +484,61 @@ fn a_box_can_be_a_server() {
     server.wait().unwrap();
     assert!(all_well);
 }
+
+#[test]
+fn a_box_goes_back_to_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.qcow2").display().to_string();
+    let run = |args: &[&str]| {
+        let out = pocketbox(args)
+            .env("POCKETBOX_DATA_DIR", dir.path().join("data"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    let ok = |args: &[&str]| {
+        let (ok, said) = run(args);
+        assert!(ok, "{args:?}: {said}");
+        said
+    };
+    let sh = |script: &str| ok(&[&file, "--no-work", "sh", "-c", script]);
+    ok(&["new", &file, "--allow-host", "example.com"]);
+    sh(
+        "echo first > ~/note; dd if=/dev/urandom of=$HOME/big bs=1M count=20 2>&1; md5sum ~/big > ~/sum",
+    );
+    ok(&["snapshot", &file, "good"]);
+    assert!(!run(&["snapshot", &file, "good"]).0);
+    ok(&["set", &file, "--no-hosts"]);
+    sh(
+        "echo second > ~/note; echo x | dd of=$HOME/big seek=9 conv=notrunc 2>&1; sudo rm /usr/bin/env",
+    );
+
+    ok(&["restore", &file, "good"]);
+    assert_eq!(
+        sh("cat ~/note; md5sum -c ~/sum"),
+        "first\n/home/user/big: OK\n"
+    );
+    // What was forbidden since then stays forbidden.
+    assert!(!ok(&["set", &file]).contains("example.com"));
+    ok(&["restore", &file, "before-restore"]);
+    assert_eq!(
+        sh("cat ~/note; ls /usr/bin/env 2>/dev/null; true"),
+        "second\n"
+    );
+
+    ok(&["snapshot", &file, "before-restore", "--delete"]);
+    let list = ok(&["snapshot", &file]);
+    assert!(
+        list.starts_with("good ") && list.lines().count() == 1,
+        "{list}"
+    );
+    let (went, said) = run(&["restore", &file, "nothing"]);
+    assert!(!went && said.contains("no snapshot"), "{said}");
+    ok(&["snapshot", &file, "good", "--delete"]);
+    assert_eq!(sh("cat ~/note"), "second\n");
+}
