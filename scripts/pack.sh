@@ -7,7 +7,13 @@ set -eu
 cd "$(dirname "$0")/.."
 out=target/dist
 exe=
-case $(uname) in MINGW* | MSYS*) exe=.exe ;; esac
+case $(uname) in
+MINGW* | MSYS*)
+	exe=.exe
+	# Without it the file needs the Visual C++ runtime, which not every Windows has.
+	export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C target-feature=+crt-static"
+	;;
+esac
 mkdir -p "$out"
 
 POCKETBOX_EMBED= cargo build --release
