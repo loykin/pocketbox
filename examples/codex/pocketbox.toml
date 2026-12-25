@@ -1,0 +1,30 @@
+# Codex CLI, with a login that stays on this computer: see ../README.md
+output = "codexbox"
+run = ['''
+set -e
+cd /tmp
+get() {
+    wget -q -O $1.tar.gz https://github.com/openai/codex/releases/download/rust-v0.180.0/$1-aarch64-unknown-linux-musl.tar.gz
+    echo "$2  $1.tar.gz" | sha256sum -c
+    tar -xzf $1.tar.gz
+    install -m 755 $1-aarch64-unknown-linux-musl /usr/local/bin/$1
+    rm $1*
+}
+get codex 4ed8e88d543f90fb5d695303f739f3ec50a515cf1d8cf04f6c24e3d5c9b7409c
+# Codex runs commands with this one.
+get codex-code-mode-host e8bf862489d767f387807ddfd3b1c2c5fd51ecfba38d9fc432a35c83b92590e8
+''']
+add = ["./config.toml:/home/user/.codex/config.toml"]
+
+[build]
+mem = 2048
+allow-hosts = ["github.com", "githubusercontent.com"]
+
+[start]
+command = ["codex", "--no-daemon"]           # the server in the background needs an installed Codex
+terminal = true
+mem = 2048
+allow-hosts = ["openai.com", "chatgpt.com"]
+work = "/work"
+state = "codexbox.state"
+private = ["/home/user/.codex"]              # the login and the conversations

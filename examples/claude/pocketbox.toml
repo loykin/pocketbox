@@ -1,0 +1,25 @@
+# Claude Code, with a login that stays on this computer: see ../README.md
+output = "claudebox"
+run = ["apk add libstdc++ libgcc", '''
+set -e
+cd /tmp
+wget -q -O claude.tgz https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64-musl/-/claude-code-linux-arm64-musl-2.1.358.tgz
+echo "1fe6c0b251bc834289a1db5587472c407608579ea6b44c299daae9c1f6d4ba33  claude.tgz" | sha256sum -c
+tar -xzf claude.tgz package/claude
+install -m 755 package/claude /usr/local/bin/claude
+rm -r claude.tgz package
+''']
+
+[build]
+mem = 2048
+allow-hosts = ["alpinelinux.org", "registry.npmjs.org"]
+
+[start]
+# CLAUDE_CONFIG_DIR: without it a part of the settings is beside the folder, not in it.
+command = ["env", "CLAUDE_CONFIG_DIR=/home/user/.claude", "DISABLE_AUTOUPDATER=1", "claude"]
+terminal = true
+mem = 2048
+allow-hosts = ["anthropic.com", "claude.ai", "claude.com"]
+work = "/work"
+state = "claudebox.state"
+private = ["/home/user/.claude"]             # the login and the conversations

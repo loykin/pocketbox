@@ -1,0 +1,5 @@
+# The VM is the sandbox: Codex does what it wants in there and in the folder it was started in.
+sandbox_mode = "danger-full-access"
+approval_policy = "never"
+# There is no keychain in the VM.
+cli_auth_credentials_store = "file"

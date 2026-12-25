@@ -70,6 +70,8 @@ pocketbox pack                  # or: pocketbox pack -f other.toml
 ./devbox "fix the tests"
 ```
 
+[examples/](examples/README.md) has recipes for two coding agents that log in with a subscription, and a chat page on top of one.
+
 - What the commands led to is kept in the cache and used again until they or the base change, so another agent or setting takes seconds and no downloads. `--refresh` runs them again, for newer packages.
 - `from = "tools"` starts from another packed executable: make one with the tools, and several on top of it.
 - Kept is what the commands change outside `/data`, `/dev`, `/mnt`, `/proc`, `/run`, `/sys` and `/tmp`. Added files belong to the owner of the directory they go to.

@@ -1,0 +1,6 @@
+# What the examples make.
+*box
+*.exe
+*.state
+__pycache__/
+/chat-ui/work/

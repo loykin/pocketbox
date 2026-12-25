@@ -1,0 +1,70 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Agent chat</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#191a1d);--line:light-dark(#dfe2e7,#36393f);--soft:light-dark(#f3f4f6,#25272c);--dim:light-dark(#5d636e,#a2a8b3);--go:light-dark(#1557c0,#2b62bd)}
+*{box-sizing:border-box}body{font:15px/1.65 system-ui;margin:0;height:100dvh;display:grid;grid-template-columns:230px 1fr;background:var(--bg)}
+nav{border-right:1px solid var(--line);background:var(--soft);padding:12px;overflow:auto}
+nav button{display:block;width:100%;text-align:left;border:0;background:none;color:inherit;font:inherit;padding:7px 10px;border-radius:7px;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+nav button:hover,nav button.on{background:light-dark(#e3e6eb,#35383e)}nav #fresh{border:1px solid var(--line);background:var(--bg);margin-bottom:12px}
+main{display:flex;flex-direction:column;min-width:0;min-height:0}#log{flex:1;overflow:auto;padding:24px 20px}#log>*{max-width:760px;margin:0 auto 18px}
+.me{display:flex;justify-content:flex-end}.me div{background:var(--soft);border-radius:14px;padding:8px 14px;max-width:85%;white-space:pre-wrap;overflow-wrap:anywhere}
+.text{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0}.dim{color:var(--dim);font-size:13px}.bad{color:light-dark(#b3261e,#ff9b93)}
+details{margin:6px 0;background:var(--soft);border-radius:7px;padding:3px 10px}summary{font:12.5px/1.7 ui-monospace,monospace;cursor:pointer;overflow-wrap:anywhere}
+pre{font:12.5px/1.5 ui-monospace,monospace;overflow:auto;max-height:300px;margin:6px 0;padding:8px 10px;background:var(--soft);border-radius:7px;white-space:pre-wrap}details pre{padding:0}
+.empty{color:var(--dim);text-align:center;margin-top:28vh!important}
+form{padding:0 20px 18px}form>div{max-width:760px;margin:auto;border:1px solid var(--line);border-radius:14px;padding:10px 12px}
+textarea{display:block;width:100%;border:0;outline:0;resize:none;font:inherit;color:inherit;background:none;max-height:200px}form>div:focus-within{border-color:var(--go)}
+.row{display:flex;align-items:center;justify-content:space-between;margin-top:6px}#go{border:0;border-radius:9px;background:var(--go);color:#fff;font:inherit;padding:5px 16px;cursor:pointer}
+@media(max-width:640px){body{grid-template-columns:1fr;grid-template-rows:auto 1fr}nav{display:flex;gap:6px;border-right:0;border-bottom:1px solid var(--line)}nav #fresh{margin:0}nav button{width:auto;flex:none;max-width:160px}#list{display:flex}}
+</style>
+<nav><button id="fresh">+ New chat</button><div id="list"></div></nav>
+<main><div id="log" aria-live="polite"></div>
+<form id="form"><div><textarea id="prompt" rows="1" aria-label="Message" placeholder="Write a message" autofocus></textarea>
+<div class="row"><label class="dim"><input type="checkbox" id="rw"> Let it change files</label><button id="go">Send</button></div></div></form></main>
+<script>
+const $=id=>document.getElementById(id),KEY="agent-chats";
+let chats=[];try{chats=JSON.parse(localStorage.getItem(KEY))||[]}catch{}
+let cur=chats[0]||null,busy=null;
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(chats.slice(0,50)))}catch{}};
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+function rich(text){const e=el("div","text");text.split(/^```.*$/m).forEach((part,i)=>{if(i%2)return e.append(el("pre","",part.replace(/^\n|\n$/g,"")));
+ part.trim().replace(/^#+ (.*)$/gm,"**$1**").split(/(`[^`\n]+`|\*\*[^\n]+?\*\*)/).forEach(s=>{if(/^`.+`$/.test(s))e.append(el("code","",s.slice(1,-1)));else if(/^\*\*.+\*\*$/.test(s))e.append(el("strong","",s.slice(2,-2).replace(/`/g,"")));else e.append(s)})});return e}
+function bubble(m){if(m.me!=null){const e=el("div","me");e.append(el("div","",m.me));return e}
+ const e=el("div");for(const p of m.parts){if(p.cmd){const d=el("details");d.append(el("summary","",(p.run?"⏳ ":p.ok?"✓ ":"✗ ")+p.cmd),el("pre","",p.out||"(no output)"));e.append(d)}
+  else if(p.bad)e.append(el("div","text bad",p.bad));else if(p.note)e.append(el("div","dim",p.note));else e.append(rich(p.text))}
+ e.append(el("div","dim",m.state));return e}
+function draw(){$("list").replaceChildren(...chats.map(c=>{const b=el("button",c===cur?"on":"",c.title);b.title=c.title;b.onclick=()=>{cur=c;draw()};return b}));
+ $("log").replaceChildren(...(cur?cur.msgs.map(bubble):[el("div","empty","What can I do for you?")]));$("log").scrollTop=1e9;$("go").textContent=busy?"Stop":"Send"}
+function last(){const l=$("log"),low=l.scrollHeight-l.scrollTop-l.clientHeight<80;if(cur===busy?.chat){l.lastChild.replaceWith(bubble(busy.msg));if(low)l.scrollTop=1e9}}
+$("form").firstChild.onclick=e=>{if(!e.target.closest("label,button"))$("prompt").focus()};
+$("fresh").onclick=()=>{cur=null;draw();$("prompt").focus()};
+const grow=()=>{const p=$("prompt");p.style.height="auto";p.style.height=p.scrollHeight+"px"};$("prompt").oninput=grow;
+// Enter that ends a Korean syllable is not one that sends.
+$("prompt").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();if(!busy)$("form").requestSubmit()}};
+$("form").onsubmit=async e=>{e.preventDefault();
+ if(busy){busy.stopped=true;return void fetch("/stop",{method:"POST"})}
+ const prompt=$("prompt").value.trim();if(!prompt)return;
+ if(!cur){cur={title:prompt.slice(0,60),session:"",msgs:[]};chats.unshift(cur)}
+ const chat=cur,msg={parts:[],state:""},t0=Date.now(),cmds={};let phase="Starting the VM",ok=false;
+ chat.msgs.push({me:prompt},msg);busy={chat,msg};$("prompt").value="";grow();draw();
+ const secs=()=>Math.round((Date.now()-t0)/1000),show=()=>{msg.state=`${phase}… ${secs()} s`;last()};show();
+ const tick=setInterval(()=>{if(cur===chat){msg.state=`${phase}… ${secs()} s`;$("log").lastChild.lastChild.textContent=msg.state}},1000);
+ const on=ev=>{const it=ev.item;
+  if(ev.type==="thread.started"){chat.session=ev.thread_id;phase="Thinking"}
+  else if(it?.type==="command_execution"){let p=cmds[it.id];if(!p)msg.parts.push(p=cmds[it.id]={});
+   p.cmd=it.command.replace(/^\/bin\/\w+ -lc /,"");p.run=it.status==="in_progress";p.ok=it.exit_code===0;p.out=(it.aggregated_output||"").slice(-20000);phase=p.run?"Running a command":"Thinking"}
+  else if(it?.type==="file_change"&&ev.type==="item.completed")for(const c of it.changes||[])msg.parts.push({note:`File ${c.kind}: ${c.path}`});
+  else if(it?.type==="agent_message"&&ev.type==="item.completed")msg.parts.push(it.phase==="commentary"?{note:it.text}:{text:it.text});
+  else if(ev.type==="turn.completed")ok=true;
+  else if(ev.type==="turn.failed"||ev.type==="error")msg.parts.push({bad:ev.error?.message||ev.message||"Failed"});
+  else if(ev.type==="exit"&&ev.code!==0&&!busy.stopped)msg.parts.push({bad:ev.error.includes("running already")?"codexbox is running somewhere else. End it there and send this again.":ev.error||"Exit code "+ev.code})};
+ try{const r=await fetch("/run",{method:"POST",body:JSON.stringify({prompt,session:chat.session,readOnly:!$("rw").checked})});
+  if(r.status===409)throw Error("Another window is waiting for an answer. Send this again after it.");if(!r.ok)throw Error("Request failed: "+r.status);
+  const rd=r.body.pipeThrough(new TextDecoderStream()).getReader();let buf="";
+  for(;;){const{value,done}=await rd.read();if(done)break;buf+=value;const lines=buf.split("\n");buf=lines.pop();for(const l of lines){let ev;try{ev=JSON.parse(l)}catch{continue}on(ev)}show();save()}
+ }catch(x){msg.parts.push({bad:x instanceof TypeError?"No connection to server.py. Is it running?":x.message})}
+ clearInterval(tick);for(const p of msg.parts)if(p.run)p.run=false;
+ msg.state=`${busy.stopped?"Stopped":ok?"Done":"Failed"} · ${secs()} s`;last();busy=null;save();$("go").textContent="Send"};
+for(const c of chats)for(const m of c.msgs)if(m.state?.includes("…"))m.state="Interrupted";
+draw();
+</script></html>

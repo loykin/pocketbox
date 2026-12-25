@@ -141,3 +141,14 @@ fn the_recipe_of_the_readme_is_one() {
     let recipe = super::Recipe::parse(text.split("```").next().unwrap()).unwrap();
     assert_eq!(recipe.start.unwrap().command, ["agent"]);
 }
+
+#[test]
+fn the_recipes_of_the_examples_are_some() {
+    for text in [
+        include_str!("../../examples/claude/pocketbox.toml"),
+        include_str!("../../examples/codex/pocketbox.toml"),
+    ] {
+        let start = super::Recipe::parse(text).unwrap().start.unwrap();
+        assert!(!start.private.is_empty(), "{text}");
+    }
+}
