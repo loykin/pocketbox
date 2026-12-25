@@ -24,6 +24,8 @@ defaults:
 jobs:
   build:
     name: Build (${{ matrix.name }})
+    # The executables print the notices.
+    needs: sources
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -52,7 +54,13 @@ jobs:
             exit 1
           fi
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: notices
+          path: target/notices
       - name: Build the self-contained executable
+        env:
+          POCKETBOX_NOTICES: target/notices/pocketbox-notices.txt
         run: |
           scripts/pack.sh
           mkdir release
@@ -69,6 +77,9 @@ jobs:
           mkdir "$RUNNER_TEMP/alone"
           cd "$RUNNER_TEMP/alone"
           time "$box" exec -- uname -a
+          "$box" licenses > notices
+          grep -q 'pocketbox-sources.tar of' notices
+          grep -q 'GNU GENERAL PUBLIC LICENSE' notices
           test ! -e cache
           echo hello > note
           "$box" pack -o packed.exe --add note:/opt/note \
@@ -119,9 +130,14 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sources
-          path: release/*
+          path: release/pocketbox-sources.tar
           if-no-files-found: error
           compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: notices
+          path: release/pocketbox-notices.txt
+          if-no-files-found: error
 
   release:
     name: Draft the release

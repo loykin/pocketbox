@@ -19,7 +19,7 @@ Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and w
 
 ## In the executable, not in this repository
 
-A release has the licences of all of this in `pocketbox-notices.txt`, and the source of the guest in `pocketbox-sources.tar`. `scripts/release/` makes both; its `guest.txt` lists the guest's parts with version, licence and place of the source, and [SOURCES.md](scripts/release/SOURCES.md) says how they belong together.
+A release has the licences of all of this in `pocketbox-notices.txt` and prints them with `pocketbox licenses`, and the source of the guest in `pocketbox-sources.tar`. `scripts/release/` makes both; its `guest.txt` lists the guest's parts with version, licence and place of the source, and [SOURCES.md](scripts/release/SOURCES.md) says how they belong together.
 
 - The kernel of [unkernel](https://github.com/pithings/unkernel) 0.3.0-261130-3ef745b, commit `3ef745b6d1bbe3c0af1f96cb0ed5591bf7ea2d56`: Linux 7.3.4 with unkernel's patches, GPL-2.0-only, with its processor emulator, GPL-2.0-or-later. In its initramfs are BusyBox, GPL-2.0-only, and unkernel's init, tools and drivers, GPL-2.0-or-later. `crates/pocketbox-cpu/src/patch.rs` changes this kernel when the executable is built.
 - The Alpine Linux 3.24.4 image of the same release: 18 packages, among them BusyBox, apk-tools and scanelf under GPL-2.0-only, and files of unkernel, GPL-2.0-or-later.

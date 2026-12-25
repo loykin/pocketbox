@@ -185,3 +185,11 @@ fn our_engine_runs_the_guest_where_the_host_allows() {
         "{err}"
     );
 }
+
+#[test]
+fn licenses_are_told_by_the_executable_itself() {
+    let out = pocketbox(&["licenses"]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("MIT License") && text.contains("GPL-2.0-only"));
+}

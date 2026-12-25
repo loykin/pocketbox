@@ -40,6 +40,11 @@ pub fn install(args: Vec<OsString>) -> Result<Vec<OsString>> {
     Ok(out)
 }
 
+/// Whether this executable has a Linux that [`run`] made.
+pub fn is_packed() -> Result<bool> {
+    Ok(exe::own()?.is_some())
+}
+
 fn provide(file: File, pack: &exe::Pack) -> Result<()> {
     let image = chunks::Chunks::new(file, pack.start, pack.size, pack.ends.clone())?;
     unkernel_rs::embedded::provide_root(Arc::new(image));

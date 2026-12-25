@@ -38,7 +38,7 @@ Select-String windows SHA256SUMS
 
 - The hash shows that the file arrived as it is in the release, not who made it.
 - The files are not signed with a certificate. macOS refuses to start one that a browser downloaded until `xattr -d com.apple.quarantine pocketbox-macos-arm64`; with `curl` that is not needed. Windows may warn before the first start.
-- `pocketbox-notices.txt` has the licences of everything inside, `pocketbox-sources.tar` the source of the kernel and of Alpine's packages.
+- `pocketbox-notices.txt` has the licences of everything inside, `pocketbox-sources.tar` the source of the kernel and of Alpine's packages. `pocketbox licenses` prints the same notices and where the source is.
 
 ## Making your own
 
@@ -125,4 +125,4 @@ Environment variables: `POCKETBOX_HV=0` turns the hypervisor off, `POCKETBOX_JIT
 
 ## Licence
 
-[MIT](LICENSE). What comes from others keeps its own licence, see [THIRD-PARTY.md](THIRD-PARTY.md). The executable has a Linux kernel inside, which is GPL-2.0-only, and Alpine packages under the GPL: whoever passes it on, or one made with `pack`, has to provide their source too. For what a release has inside that is its `pocketbox-sources.tar`, to be passed on along with `pocketbox-notices.txt`; packages that a recipe adds are not in there.
+[MIT](LICENSE). What comes from others keeps its own licence, see [THIRD-PARTY.md](THIRD-PARTY.md). The executable has a Linux kernel inside, which is GPL-2.0-only, and Alpine packages under the GPL: whoever passes it on, or one made with `pack`, has to provide their source too. For what a release has inside that is its `pocketbox-sources.tar`, to be passed on along with `pocketbox-notices.txt`; packages that a recipe adds are not in there. `pocketbox licenses` tells whoever has only the executable, `devbox --pocketbox licenses` if it has a `[start]`. An executable you built yourself has only a short list there, unless `POCKETBOX_NOTICES` named the text of `scripts/release/notices.py` when it was built.

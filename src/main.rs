@@ -1,4 +1,5 @@
 mod embedded;
+mod licenses;
 mod pack;
 
 use clap::{Args, Parser, Subcommand};
@@ -419,6 +420,9 @@ enum Commands {
         vm: CommonVmArgs,
     },
 
+    /// Print the licences of everything in this executable, and where its source is
+    Licenses,
+
     /// List locally cached distro images
     Images {
         /// Override the pocketbox artifact cache directory
@@ -833,6 +837,10 @@ fn run() -> Result<i32> {
         }
         Commands::EmbedFiles { vm, dir } => {
             Vm::write_embedded_files(&vm.to_vm_config()?, &dir)?;
+            Ok(0)
+        }
+        Commands::Licenses => {
+            licenses::print(pack::is_packed()?)?;
             Ok(0)
         }
         Commands::Fetch { vm } => cmd_fetch(vm),
