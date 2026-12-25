@@ -1,6 +1,7 @@
 mod embedded;
 mod licenses;
 mod pack;
+mod private;
 
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,10 @@ struct CommonVmArgs {
     #[arg(short = 'm', long = "mount")]
     mounts: Vec<String>,
 
+    /// Keep this folder of the guest with this user on this computer, apart from --disk: for logins (repeatable)
+    #[arg(long, value_name = "GUEST_PATH")]
+    private: Vec<String>,
+
     /// Attach a persistent ext4 data/overlay disk (/dev/wdb; auto-created sparse 4 GiB if missing)
     #[arg(long = "disk", alias = "data")]
     data_disk: Option<PathBuf>,
@@ -255,11 +260,33 @@ impl CommonVmArgs {
         self.cpus.unwrap_or(if only_one { 1 } else { 4 })
     }
 
+    fn boot(&self) -> Result<Vm> {
+        let mut cfg = self.vm_config(None, None)?;
+        if self.private.is_empty() {
+            return Vm::boot(cfg);
+        }
+        cfg.private_disk = Some(private::disk(&self.private)?);
+        let vm = Vm::boot(cfg)?;
+        private::mount(&vm, &self.private)?;
+        Ok(vm)
+    }
+
     fn to_vm_config(&self) -> Result<VmConfig> {
         self.to_vm_config_with_serve_out(None, None)
     }
 
     fn to_vm_config_with_serve_out(
+        &self,
+        serve_out: Option<Arc<Mutex<io::Stdout>>>,
+        ready_gate: Option<Arc<AtomicBool>>,
+    ) -> Result<VmConfig> {
+        if !self.private.is_empty() {
+            bail!("--private works with exec, shell and wrap-mcp");
+        }
+        self.vm_config(serve_out, ready_gate)
+    }
+
+    fn vm_config(
         &self,
         serve_out: Option<Arc<Mutex<io::Stdout>>>,
         ready_gate: Option<Arc<AtomicBool>>,
@@ -374,6 +401,7 @@ impl CommonVmArgs {
             data_disk_ro: self.disk_ro,
             data_disk_snapshot: self.disk_snapshot,
             data_disk_snapshot_state: None,
+            private_disk: None,
             workspace_snapshots: Vec::new(),
             net: NetConfig {
                 enabled: net_enabled,
@@ -1007,8 +1035,7 @@ fn cmd_exec(
         None
     };
 
-    let cfg = vm_args.to_vm_config()?;
-    let vm = Vm::boot(cfg)?;
+    let vm = vm_args.boot()?;
 
     let mut exec_opts = ExecOptions::new(&cmd[0], &cmd[1..]);
     exec_opts.user = user;
@@ -1237,8 +1264,7 @@ fn cmd_wrap_mcp(
     env: Vec<String>,
     cmd: Vec<String>,
 ) -> Result<i32> {
-    let cfg = vm_args.to_vm_config()?;
-    let vm = Vm::boot(cfg)?;
+    let vm = vm_args.boot()?;
 
     if let Some(setup_cmd) = setup {
         let mut s_opts = ExecOptions::shell(setup_cmd);
@@ -1281,6 +1307,9 @@ fn cmd_pack(
     file: Option<PathBuf>,
     mut options: pack::Options,
 ) -> Result<i32> {
+    if !vm.private.is_empty() {
+        bail!("--private is for how the executable starts: give it after `--`, or start.private");
+    }
     let given = !options.output.as_os_str().is_empty();
     if file.is_some() || !given {
         let recipe = pack::Recipe::read(&file.unwrap_or_else(|| "pocketbox.toml".into()))?;
@@ -1314,8 +1343,7 @@ fn cmd_shell(
     cwd: Option<String>,
     cmd: Vec<String>,
 ) -> Result<i32> {
-    let cfg = vm_args.to_vm_config()?;
-    let vm = Vm::boot(cfg)?;
+    let vm = vm_args.boot()?;
     let (cols, rows) = terminal_size();
 
     #[cfg(any(unix, windows))]

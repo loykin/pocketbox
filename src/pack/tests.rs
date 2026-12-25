@@ -110,6 +110,7 @@ fn a_recipe_becomes_arguments() {
         allow-hosts = ["api.example.com"]
         work = "/work"
         state = "box.state"
+        private = ["/home/user/.agent"]
         env = { A = "b c" }
         timeout = 60
         options = ["--ask-net"]
@@ -120,12 +121,13 @@ fn a_recipe_becomes_arguments() {
     assert_eq!(
         recipe.start.unwrap().args().join("|"),
         "exec|--mem|512|--allow-host|api.example.com|--mount|.:/work|--cwd|/work|--disk|\
-         {dir}/box.state|--env|A=b c|--timeout-ms|60000|--ask-net|--|agent|--fast"
+         {dir}/box.state|--private|/home/user/.agent|--env|A=b c|--timeout-ms|60000|--ask-net|--|agent|--fast"
     );
     for wrong in [
         "output = 'x'\nruns = []",
         "output = 'x'\n[start]\ncommand = []",
         "output = 'x'\n[start]\ncommand = ['a']\nstate = '../a'",
+        "output = 'x'\n[start]\ncommand = ['a']\nprivate = ['../a']",
         "output = 'x'\n[start]\ncommand = ['a']\nterminal = true\ntimeout = 1",
     ] {
         assert!(super::Recipe::parse(wrong).is_err(), "{wrong}");

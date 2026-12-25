@@ -18,6 +18,7 @@ The guest has its own Linux kernel, whose memory is a WebAssembly memory in the 
 - A terminal gets the guest's output as it is, with its control sequences.
 - An allowed host is a way out for data. The names in TLS and HTTP are what the guest claims, so where one address serves many sites, as with a CDN, the others there may be reached as well.
 - The public address of the host itself is not a private one.
+- `--private` keeps logins out of the state file, not from the guest: every program in it can read them, and send them to an allowed host. On the host they are in a file that only its user can read, not encrypted.
 - A guest can use the CPUs and the memory it was given in full, and fill the host's disk through a folder that can be written.
 - An executable made with `pocketbox pack` is a program like any other: whoever made it decides what it does on the host. The isolation holds for what runs in the guest.
 

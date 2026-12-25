@@ -143,6 +143,39 @@ pub fn create_disk_from_kwsparse(dest: &Path, raw_or_gz: &[u8]) -> Result<u64> {
     }
 }
 
+/// The label of [`crate::VmConfig::private_disk`]: the guest's init takes one with the label of the
+/// template as its data disk.
+pub const PRIVATE_LABEL: &str = "kwprivate";
+
+/// Gives the ext4 file system at `path` this label, if it has another.
+pub(crate) fn label_disk(path: &Path, label: &str) -> Result<()> {
+    const AT: u64 = 1024;
+    const SUM: usize = 0x3fc;
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut sb = [0; 1024];
+    file_read_exact_at(&file, &mut sb, AT)?;
+    if sb[0x38..0x3a] != [0x53, 0xef] {
+        bail!("{} is not an ext4 disk", path.display());
+    }
+    let mut name = [0; 16];
+    name[..label.len()].copy_from_slice(label.as_bytes());
+    if sb[0x78..0x88] == name {
+        return Ok(());
+    }
+    sb[0x78..0x88].copy_from_slice(&name);
+    // With metadata_csum the superblock ends in the CRC-32C of the rest.
+    if sb[0x65] & 4 != 0 {
+        let crc = sb[..SUM].iter().fold(!0u32, |crc, &byte| {
+            (0..8).fold(crc ^ byte as u32, |crc, _| {
+                (crc >> 1) ^ (0x82f6_3b78 & (crc & 1).wrapping_neg())
+            })
+        });
+        sb[SUM..].copy_from_slice(&crc.to_le_bytes());
+    }
+    file_write_all_at(&file, &sb, AT)?;
+    Ok(file.sync_all()?)
+}
+
 fn unpack_sparse(dest: &Path, reader: &mut impl Read) -> Result<(tempfile::NamedTempFile, u64)> {
     let mut header = [0; KWSPARSE_HEADER];
     reader.read_exact(&mut header)?;

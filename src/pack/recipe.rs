@@ -49,6 +49,9 @@ pub struct Start {
     pub work: Option<String>,
     /// The file beside the executable that keeps the changes to the guest's files.
     pub state: Option<String>,
+    /// Folders of the guest that each user keeps on their computer, apart from the state.
+    #[serde(default)]
+    pub private: Vec<String>,
     /// Environment, for a program without a terminal.
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
@@ -89,6 +92,9 @@ impl Recipe {
             {
                 bail!("start.state is the name of a file beside the executable");
             }
+            for guest in &start.private {
+                crate::private::check(guest)?;
+            }
         }
         Ok(recipe)
     }
@@ -114,6 +120,9 @@ impl Start {
         }
         if let Some(state) = &self.state {
             option("--disk", format!("{{dir}}/{state}"));
+        }
+        for guest in &self.private {
+            option("--private", guest.clone());
         }
         for (key, value) in &self.env {
             option("--env", format!("{key}={value}"));

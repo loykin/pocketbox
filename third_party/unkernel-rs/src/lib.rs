@@ -29,7 +29,7 @@ pub use cache::{
     DEFAULT_ALPINE_SHA256, DEFAULT_BUNDLE_SHA256, DEFAULT_DEBIAN_SHA256, DEFAULT_SMP_SHA256,
     DEFAULT_UNKERNEL_VERSION, default_cache_dir,
 };
-pub use disk::DiskSnapshot;
+pub use disk::{DiskSnapshot, PRIVATE_LABEL};
 pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
 pub use host::{
     BootTimings, MountSpec, RamSnapshot, RestoreOptions, Vm, VmConfig, VmPool, VmSnapshot,

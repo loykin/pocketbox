@@ -9,6 +9,7 @@ Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and w
 - `host.rs`, `monitor.rs`, `cache.rs`: calls to `pocketbox-cpu`
 - `embedded.rs`, `cache.rs`, `host.rs`: a guest the program carries itself, with a kernel for any processor the engine runs on
 - `disk.rs`, `embedded.rs`, `host.rs`: a root disk that is not a file
+- `disk.rs`, `host.rs`, `lib.rs`: a second writable disk, with a label of its own
 - `kwtty.rs`, `host.rs`: command output as it arrives
 - `fs9p.rs`: no links that lead out of a shared folder by another link or by a move
 - `host.rs`: the CPUs are gone before the memory

@@ -203,3 +203,86 @@ fn licenses_are_told_by_the_executable_itself() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("MIT License") && text.contains("GPL-2.0-only"));
 }
+
+#[test]
+fn private_folders_stay_with_the_user_of_the_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).display().to_string();
+    std::fs::create_dir_all(dir.path().join("other")).unwrap();
+    let (box_, moved) = (at("box.exe"), at("other/box.exe"));
+    let start = [
+        "exec",
+        "--disk",
+        "{dir}/box.state",
+        "--private",
+        "/home/user/.config/agent",
+        "--",
+        "sh",
+        "-c",
+    ];
+    let out = pocketbox(&["pack", "-o", &box_, "--"])
+        .args(start)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = |exe: &str, script: &str| {
+        let out = Command::new(exe)
+            .arg(script)
+            .env("POCKETBOX_DATA_DIR", dir.path().join("data"))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{script}: {err}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // As programs replace such a file, and next to it something of the state.
+    run(
+        &box_,
+        "cd ~/.config && echo work > note && cd agent && umask 077 && echo hunter2 > new && \
+         mv new login && sync",
+    );
+    let look = "cd ~/.config; cat note agent/login 2>/dev/null; true";
+    assert_eq!(run(&box_, look), "work\nhunter2\n");
+
+    // Databases need what only a disk has, and a disk one system at a time.
+    run(&box_, "grep ' /home/user/.config/agent ext4 ' /proc/mounts");
+    let mut first = Command::new(&box_)
+        .arg("echo up; sleep 60")
+        .env("POCKETBOX_DATA_DIR", dir.path().join("data"))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut up = [0; 3];
+    std::io::Read::read_exact(first.stdout.as_mut().unwrap(), &mut up).unwrap();
+    let second = Command::new(&box_)
+        .arg("true")
+        .env("POCKETBOX_DATA_DIR", dir.path().join("data"))
+        .output()
+        .unwrap();
+    first.kill().unwrap();
+    first.wait().unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("running already"));
+
+    // The state does not have it, and somebody else's copy does not get it.
+    let state = at("box.state");
+    let under = "ls -A /home/user/.config/agent; cat /home/user/.config/note";
+    let out = pocketbox(&["exec", "--disk", &state, "--", "sh", "-c", under])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"work\n");
+    std::fs::rename(&box_, &moved).unwrap();
+    std::fs::rename(at("box.state"), at("other/box.state")).unwrap();
+    assert_eq!(run(&moved, look), "work\n");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir.path().join("data/private")), 0o700);
+    }
+}

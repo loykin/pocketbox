@@ -5,7 +5,9 @@
 use crate::cache::{
     DEFAULT_UNKERNEL_VERSION, KernelCacheMode, default_cache_dir, prepare_artifacts_for_cpus,
 };
-use crate::disk::{BlockDevice, DiskIdentity, DiskSnapshot, create_disk_from_kwsparse};
+use crate::disk::{
+    BlockDevice, DiskIdentity, DiskSnapshot, PRIVATE_LABEL, create_disk_from_kwsparse, label_disk,
+};
 use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
 use crate::kwtty::{
@@ -187,6 +189,9 @@ pub struct VmConfig {
     pub data_disk: Option<PathBuf>,
     /// Attach `data_disk` read-only.
     pub data_disk_ro: bool,
+    /// Another ext4 disk, made if missing, that the guest finds by [`PRIVATE_LABEL`] and does not
+    /// mount itself. Snapshots leave it out.
+    pub private_disk: Option<PathBuf>,
     /// Keep writes to `data_disk` in an in-memory 4 KiB COW overlay (never mutates host file).
     pub data_disk_snapshot: bool,
     /// Optional pre-populated [`DiskSnapshot`] used to branch a VM from an existing ext4 COW state.
@@ -235,6 +240,7 @@ impl Default for VmConfig {
             mounts: Vec::new(),
             data_disk: None,
             data_disk_ro: false,
+            private_disk: None,
             data_disk_snapshot: false,
             data_disk_snapshot_state: None,
             workspace_snapshots: Vec::new(),
@@ -3253,6 +3259,7 @@ impl Vm {
         // network device factory so snapshots never retain its closure.
         let mut boot_config = cfg.clone();
         boot_config.data_disk_snapshot_state = None;
+        boot_config.private_disk = None;
         boot_config.workspace_snapshots.clear();
         boot_config.net_device = None;
 
@@ -3301,6 +3308,14 @@ impl Vm {
                 disk = disk.with_image(root);
             }
             disks.push(disk);
+        }
+        // Before the data disk, which is always the last one.
+        if let Some(path) = &cfg.private_disk {
+            if !path.exists() {
+                create_disk_from_kwsparse(path, &artifacts.datadisk_template)?;
+            }
+            label_disk(path, PRIVATE_LABEL)?;
+            disks.push(BlockDevice::open_data_disk(path, false, false)?);
         }
         let expected_data_disk = ram_restore.and_then(|snap| snap.data_disk_identity.as_ref());
         let mut has_data_disk = false;
