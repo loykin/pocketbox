@@ -7,13 +7,13 @@
 Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and without its `Cargo.lock`:
 
 - `host.rs`, `monitor.rs`, `cache.rs`: calls to `pocketbox-cpu`
-- `embedded.rs`, `cache.rs`: a guest the program carries itself
+- `embedded.rs`, `cache.rs`, `host.rs`: a guest the program carries itself, with a kernel for any processor the engine runs on
 - `disk.rs`, `embedded.rs`, `host.rs`: a root disk that is not a file
 - `kwtty.rs`, `host.rs`: command output as it arrives
 - `host.rs`: shutdown without waiting for the guest's init
 - `Cargo.toml`: the dependency, and no profile, which belongs to the workspace
 
-`src/main.rs` of pocketbox began as its command line, under the same licence.
+`src/main.rs` of pocketbox began as its command line, used under its MIT licence.
 
 ## In the executable, not in this repository
 

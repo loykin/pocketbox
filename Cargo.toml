@@ -8,6 +8,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A Linux work environment for agents in one executable"
+license = "MIT"
 publish = false
 
 [dependencies]

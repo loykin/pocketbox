@@ -56,8 +56,8 @@ pocketbox pack                  # or: pocketbox pack -f other.toml
 | Host | State |
 |---|---|
 | macOS on Apple silicon | Works. Uses Hypervisor.framework, or the JIT where that is not available |
-| Windows and Linux on x64 | The JIT exists but has not been tried on a real machine |
-| Linux and Windows on arm64 | No fast engine yet |
+| Windows and Linux on x64 | Works in the CI, not yet tried on other machines. Uses the JIT, which needs AVX2 (most PCs since 2015); without it the slower one of the library runs |
+| Linux and Windows on arm64 | Not tested, and only the slower JIT of the library |
 
 The isolation has not had a security review.
 
@@ -77,3 +77,7 @@ The first build downloads the kernel and the image and checks them against pinne
 - `third_party/unkernel-rs/`: the VM host library, see [THIRD-PARTY.md](THIRD-PARTY.md)
 
 Environment variables: `POCKETBOX_HV=0` turns the hypervisor off, `POCKETBOX_JIT=0` the JIT, `POCKETBOX_STATS=1` prints counters, `POCKETBOX_CACHE_DIR` moves the download cache.
+
+## Licence
+
+[MIT](LICENSE). What comes from others keeps its own licence, see [THIRD-PARTY.md](THIRD-PARTY.md). The executable has a Linux kernel inside, which is GPL-2.0-only: whoever passes the executable on has to offer the source of that kernel.

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Runs the user code of an unkernel guest fast: JITs for arm64 and x86-64, and Hypervisor.framework"
+license = "MIT"
 publish = false
 
 [dependencies]
