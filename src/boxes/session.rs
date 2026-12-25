@@ -314,7 +314,8 @@ pub fn start<S: Stream>(line: &Line<S>, command: &Command, size: fn() -> (u16, u
         }
     }
     if !command.terminal && !command.stdin {
-        line.send(STDIN_END, 0, &[]).map_err(gone)?;
+        // This fails if the command is over already. What it left is still to be received.
+        let _ = line.send(STDIN_END, 0, &[]);
     }
     Ok(())
 }
@@ -324,19 +325,19 @@ fn gone(e: io::Error) -> wasmtime::Error {
 }
 
 /// Goes on with a command that was started before, for a new terminal.
-pub fn go_on<S: Stream>(line: &Line<S>, command: &Command, size: fn() -> (u16, u16)) -> Result<()> {
-    line.push(Vec::new(), false).map_err(gone)?;
+pub fn go_on<S: Stream>(line: &Line<S>, command: &Command, size: fn() -> (u16, u16)) {
+    // As in `start`, it may be over.
+    let _ = line.push(Vec::new(), false);
     if command.terminal {
         // Programs draw anew when it changes.
         let (columns, rows) = size();
         for rows in [rows.saturating_sub(1).max(1), rows] {
             let numbers = [rows, columns, 0, 0].map(u16::to_le_bytes);
-            line.send(RESIZE, 0, numbers.as_flattened()).map_err(gone)?;
+            let _ = line.send(RESIZE, 0, numbers.as_flattened());
         }
     } else if !command.stdin && !line.stdin_over.load(Ordering::SeqCst) {
-        line.send(STDIN_END, 0, &[]).map_err(gone)?;
+        let _ = line.send(STDIN_END, 0, &[]);
     }
-    Ok(())
 }
 
 /// Connects us with the command until it ends, and says with what, as shells do.
@@ -537,5 +538,58 @@ mod system {
                 last = now;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The guest's side of a command that is over before we say that it gets no input.
+    struct Quick(Mutex<Vec<u8>>, AtomicBool);
+
+    impl Stream for Quick {
+        fn wait(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn read_some(&self, dst: &mut [u8]) -> io::Result<usize> {
+            let mut data = self.0.lock().unwrap();
+            let count = data.len().min(dst.len());
+            dst[..count].copy_from_slice(&data[..count]);
+            data.drain(..count);
+            Ok(count)
+        }
+        fn write_some(&self, src: &[u8]) -> io::Result<usize> {
+            if self.1.swap(true, Ordering::SeqCst) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(src.len())
+        }
+        fn end(&self) {}
+    }
+
+    #[test]
+    fn a_command_may_end_before_it_is_told_of_its_input() {
+        let said = [
+            frame(OPEN, 0, &[]).unwrap(),
+            frame(EXIT, 0, &[0, 7]).unwrap(),
+        ]
+        .concat();
+        let line = Arc::new(Line::new(
+            Quick(Mutex::new(said), AtomicBool::new(false)),
+            Rest::default(),
+        ));
+        let command = Command {
+            program: vec!["true".into()],
+            user: None,
+            cwd: None,
+            env: Vec::new(),
+            terminal: false,
+            stdin: false,
+        };
+        let size = || (80, 24);
+        start(&line, &command, size).unwrap();
+        let (_events, receiver) = channel();
+        assert_eq!(run(line, &command, receiver, size).unwrap(), 7);
     }
 }

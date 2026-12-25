@@ -2125,7 +2125,7 @@ fn cmd_open(
     let result = (|| {
         let _raw = command.terminal.then(RawModeGuard::enter);
         if resumed {
-            session::go_on(&line, &command, terminal_size)?;
+            session::go_on(&line, &command, terminal_size);
         } else {
             session::start(&line, &command, terminal_size)?;
         }
