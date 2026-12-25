@@ -86,6 +86,11 @@ jobs:
       - name: Fetch the guest
         run: target/release/pocketbox fetch
 
+      # The tests of the box format ask it whether our files are right.
+      - name: Get qemu-img
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-utils
+
       # Each part runs even if another failed, to see all that is wrong at once.
       - name: Engine and unit tests
         if: ${{ !cancelled() }}

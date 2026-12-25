@@ -1,7 +1,8 @@
+mod boxes;
 mod embedded;
 mod licenses;
-mod pack;
 mod lock;
+mod pack;
 mod private;
 
 use clap::{Args, Parser, Subcommand};
@@ -76,11 +77,59 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
 #[command(
     name = "pocketbox",
     version,
-    about = "A Linux work environment for agents in one executable"
+    about = "A small Linux VM that needs nothing installed, and boxes to keep one in a file",
+    after_help = "A box:\n  \
+        pocketbox new tools.qcow2 --allow-host alpinelinux.org\n  \
+        pocketbox tools.qcow2                      a shell in it, with this folder at /work\n  \
+        pocketbox tools.qcow2 sudo apk add git     a command in it; what it changes stays\n  \
+        cp tools.qcow2 copy.qcow2                  a copy of all of it, when it is not running"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+fn port(text: &str) -> Result<String, String> {
+    unkernel_rs::PortForward::parse(text).map(|_| text.trim().to_string())
+}
+
+#[derive(Args, Debug, Clone)]
+struct BoxArgs {
+    /// Let it connect to this host and those under it (repeatable)
+    #[arg(long = "allow-host", value_name = "HOST")]
+    allow_hosts: Vec<String>,
+    /// Let it connect to the whole internet
+    #[arg(long)]
+    net: bool,
+    /// A port of this computer that leads to one in the box: 8080:80, for other computers too: 0.0.0.0:8080:80 (repeatable)
+    #[arg(short = 'p', long, value_name = "PORT:PORT", value_parser = port)]
+    publish: Vec<String>,
+    /// Memory in MiB (48..=2048) [default: 1024]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(48..=2048))]
+    mem: Option<u32>,
+    /// Processors [default: 4]
+    #[arg(long)]
+    cpus: Option<u32>,
+}
+
+impl BoxArgs {
+    /// The settings with these on top.
+    fn on(self, mut settings: boxes::Settings) -> boxes::Settings {
+        let all = self.net.then(|| boxes::ALL_HOSTS.to_string());
+        for host in self.allow_hosts.into_iter().chain(all) {
+            if !settings.allow_hosts.contains(&host) {
+                settings.allow_hosts.push(host);
+            }
+        }
+        for port in self.publish {
+            if !settings.publish.contains(&port) {
+                settings.publish.push(port);
+            }
+        }
+        settings.mem = self.mem.or(settings.mem);
+        settings.cpus = self.cpus.or(settings.cpus);
+        settings
+    }
 }
 
 #[derive(Args, Debug, Clone)]
@@ -136,6 +185,10 @@ struct CommonVmArgs {
     /// Mount host directory inside guest via 9P2000.L: HOST_DIR:GUEST_PATH[:ro|rw|cow]
     #[arg(short = 'm', long = "mount")]
     mounts: Vec<String>,
+
+    /// The folder of a box, whose name can have what separates the parts of --mount.
+    #[arg(skip)]
+    work: Option<MountSpec>,
 
     /// Keep this folder of the guest with this user on this computer, apart from --disk: for logins (repeatable)
     #[arg(long, value_name = "GUEST_PATH")]
@@ -302,6 +355,7 @@ impl CommonVmArgs {
         for spec in &self.mounts {
             mounts.push(MountSpec::parse(spec)?);
         }
+        mounts.extend(self.work.clone());
 
         let audit_file = match &self.audit_file {
             Some(path) => Some(open_audit_file(path)?),
@@ -447,6 +501,59 @@ impl CommonVmArgs {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Make a box: a Linux in one file, with everything that will be done in it
+    New {
+        /// The file to make, NAME.qcow2
+        file: PathBuf,
+        #[command(flatten)]
+        start: BoxArgs,
+        /// How large it can get in GiB; the file only takes what is used
+        #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u64).range(5..=2048))]
+        size: u64,
+    },
+
+    /// Start a box: a shell in it, or a command (also without the word `open`)
+    Open {
+        file: PathBuf,
+        /// For this run only
+        #[command(flatten)]
+        start: BoxArgs,
+        /// Guest user name; `sudo` works too
+        #[arg(short, long)]
+        user: Option<String>,
+        /// The folder of the host at /work, instead of the current one
+        #[arg(short, long, value_name = "DIR", conflicts_with = "no_work")]
+        work: Option<PathBuf>,
+        /// The box can read /work, not change it
+        #[arg(long)]
+        read_only: bool,
+        /// Without a folder of the host
+        #[arg(long)]
+        no_work: bool,
+        /// Give what is piped into this to the command
+        #[arg(short = 'i', long)]
+        stdin: bool,
+        /// Program and arguments, instead of a shell
+        #[arg(trailing_var_arg = true)]
+        cmd: Vec<String>,
+    },
+
+    /// Show how a box starts, or change it
+    Set {
+        file: PathBuf,
+        #[command(flatten)]
+        start: BoxArgs,
+        /// Forget the hosts allowed before
+        #[arg(long)]
+        no_hosts: bool,
+        /// Forget the ports published before
+        #[arg(long)]
+        no_ports: bool,
+        /// Allow on this computer the hosts and ports a box from elsewhere wants
+        #[arg(long)]
+        trust: bool,
+    },
+
     /// Write the files a self-contained build includes (see scripts/pack.sh)
     #[command(hide = true)]
     EmbedFiles {
@@ -456,6 +563,7 @@ enum Commands {
     },
 
     /// Download and verify the kernel and distro image, then export compiled code
+    #[command(hide = true)]
     Fetch {
         #[command(flatten)]
         vm: CommonVmArgs,
@@ -465,6 +573,7 @@ enum Commands {
     Licenses,
 
     /// List locally cached distro images
+    #[command(hide = true)]
     Images {
         /// Override the pocketbox artifact cache directory
         #[arg(long)]
@@ -587,12 +696,14 @@ enum Commands {
     },
 
     /// Start a long-lived NDJSON stdin/stdout sandbox daemon for external AI agents
+    #[command(hide = true)]
     Serve {
         #[command(flatten)]
         vm: CommonVmArgs,
     },
 
     /// Start a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio
+    #[command(hide = true)]
     Mcp {
         #[command(flatten)]
         vm: CommonVmArgs,
@@ -602,6 +713,7 @@ enum Commands {
     },
 
     /// Sandbox any third-party stdio MCP server (npx/uvx/python/node) inside an isolated VM
+    #[command(hide = true)]
     WrapMcp {
         #[command(flatten)]
         vm: CommonVmArgs,
@@ -628,6 +740,7 @@ enum Commands {
     },
 
     /// Detonate and audit a package install or script inside a disposable VM with VMI + zero-MITM TLS
+    #[command(hide = true)]
     AuditPkg {
         #[command(flatten)]
         vm: CommonVmArgs,
@@ -649,6 +762,7 @@ enum Commands {
     },
 
     /// Run reproducible startup, exec latency, peak RSS, and JIT-on vs JIT-off CPU benchmarks
+    #[command(hide = true)]
     Bench {
         #[command(flatten)]
         vm: CommonVmArgs,
@@ -659,6 +773,7 @@ enum Commands {
     },
 
     /// Boot a multi-VM Linux network lab connected over an in-process virtual Layer-2 Ethernet switch
+    #[command(hide = true)]
     Lab {
         #[command(flatten)]
         vm: CommonVmArgs,
@@ -685,6 +800,7 @@ enum Commands {
     },
 
     /// Inspect, fork, or prune recorded live-RAM timelines (--timeline)
+    #[command(hide = true)]
     Replay {
         /// Timeline directory containing timeline.jsonl and step-*.ukram files
         dir: PathBuf,
@@ -847,8 +963,117 @@ fn main() -> ExitCode {
 fn run() -> Result<i32> {
     pocketbox_cpu::prefer();
     embedded::install();
-    let cli = Cli::parse_from(pack::install(std::env::args_os().collect())?);
+    let mut args = pack::install(std::env::args_os().collect())?;
+    // `pocketbox tools.qcow2` starts it.
+    if let Some(file) = args.get(1).map(PathBuf::from) {
+        let named = file.extension().is_some_and(|e| e == "qcow2");
+        if named && !file.exists() {
+            let name = file.display();
+            bail!("{name} is not there; `pocketbox new {name}` makes it");
+        }
+        // One in use cannot even be read on Windows: `open` has the message for that.
+        if named || boxes::is_one(&file) {
+            args.insert(1, "open".into());
+        }
+    }
+    let cli = Cli::parse_from(args);
     match cli.command {
+        Commands::New { file, start, size } => {
+            let vm = vm_args_of(&[])?;
+            let settings = start.on(boxes::Settings::default());
+            boxes::create(&file, size << 30, &settings, &vm.to_vm_config()?)?;
+            let bytes = std::fs::metadata(&file)?.len();
+            println!("{}: {} MB", file.display(), bytes.div_ceil(1_000_000));
+            Ok(0)
+        }
+        Commands::Open {
+            file,
+            start,
+            user,
+            work,
+            read_only,
+            no_work,
+            stdin,
+            cmd,
+        } => {
+            let work = match work {
+                _ if no_work => None,
+                Some(dir) => Some(dir),
+                None => {
+                    let dir = boxes::work_folder()?;
+                    if dir.is_none() {
+                        eprintln!(
+                            "This folder has more than a project in it, so the box does not see it. \
+                             `--work DIR` gives it one."
+                        );
+                    }
+                    dir
+                }
+            };
+            let open = boxes::Open::new(&file)?;
+            open.check_network(&file)?;
+            let mut vm = vm_args_of(&start.on(open.settings.clone()).args())?;
+            let cwd = work.is_some().then(|| "/work".to_string());
+            if let Some(dir) = work {
+                vm.work = Some(MountSpec {
+                    host_path: dir,
+                    guest_path: "/work".into(),
+                    read_only,
+                    copy_on_write: false,
+                });
+            }
+            use std::io::IsTerminal;
+            let code = if io::stdin().is_terminal() && io::stdout().is_terminal() {
+                cmd_shell(vm, user, cwd, cmd)
+            } else if cmd.is_empty() {
+                bail!("a shell needs a terminal; give a command to run")
+            } else {
+                // Until it ends: a month is as good as no limit.
+                let limit = 30 * 24 * 3600 * 1000;
+                cmd_exec(
+                    vm,
+                    user,
+                    cwd,
+                    vec![],
+                    limit,
+                    stdin,
+                    false,
+                    false,
+                    false,
+                    cmd,
+                )
+            };
+            open.close()?;
+            code
+        }
+        Commands::Set {
+            file,
+            start,
+            no_hosts,
+            no_ports,
+            trust,
+        } => {
+            let mut open = boxes::Open::new(&file)?;
+            let before = open.settings.clone();
+            if no_hosts {
+                open.settings.allow_hosts.clear();
+            }
+            if no_ports {
+                open.settings.publish.clear();
+            }
+            let settings = start.on(open.settings.clone());
+            if trust || settings != before {
+                if !trust {
+                    // What stays of a box from elsewhere.
+                    open.check_network(&file)?;
+                }
+                open.settings = settings;
+                open.save()?;
+            }
+            println!("{}", serde_json::to_string_pretty(&open.settings)?);
+            open.close()?;
+            Ok(0)
+        }
         Commands::Pack {
             vm,
             add,
@@ -1342,6 +1567,17 @@ fn cmd_pack(
     let cache = vm.cache_dir.clone().unwrap_or_else(default_cache_dir);
     options.cache = Some(cache.join("packs"));
     pack::run(vm.to_vm_config()?, options)
+}
+
+/// These options as `exec` would understand them.
+fn vm_args_of(args: &[String]) -> Result<CommonVmArgs> {
+    #[derive(Parser)]
+    struct Only {
+        #[command(flatten)]
+        vm: CommonVmArgs,
+    }
+    let args = std::iter::once("pocketbox").chain(args.iter().map(String::as_str));
+    Ok(Only::try_parse_from(args)?.vm)
 }
 
 fn cmd_shell(

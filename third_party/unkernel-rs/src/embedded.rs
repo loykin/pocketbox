@@ -4,7 +4,8 @@ use crate::cache::{
     DEFAULT_ALPINE_SHA256, DEFAULT_BUNDLE_SHA256, DEFAULT_UNKERNEL_VERSION, KernelCacheMode,
     prepare_artifacts_for_cpus, resolve_bundle_path, sha256_hex,
 };
-use crate::disk::Image;
+pub use crate::disk::Image;
+use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use wasmtime::{Config, Engine, Result, bail};
@@ -24,6 +25,19 @@ static ROOT: Mutex<Option<Arc<dyn Image>>> = Mutex::new(None);
 /// Makes VMs that boot from now on use `image`, labelled `kwroot`, instead of the Alpine image.
 pub fn provide_root(image: Arc<dyn Image>) {
     *ROOT.lock().unwrap() = Some(image);
+}
+
+type InFile = (Arc<File>, Arc<dyn Image>);
+static DATA: Mutex<Option<InFile>> = Mutex::new(None);
+
+/// Makes VMs that boot from now on use `image`, which is in `file`, as their data disk. Snapshots
+/// of a VM do not know it.
+pub fn provide_data(file: Arc<File>, image: Arc<dyn Image>) {
+    *DATA.lock().unwrap() = Some((file, image));
+}
+
+pub(crate) fn data() -> Option<InFile> {
+    DATA.lock().unwrap().clone()
 }
 
 pub(crate) fn root() -> Option<Arc<dyn Image>> {

@@ -3203,6 +3203,25 @@ impl Vm {
         Ok(())
     }
 
+    /// The disk VMs of this configuration start from, a file and maybe an image to use instead of
+    /// it, and the template of an empty data disk (`KWSPARS1`, gzipped or raw).
+    #[allow(clippy::type_complexity)]
+    pub fn disk_sources(
+        cfg: &VmConfig,
+    ) -> Result<(
+        Arc<std::fs::File>,
+        Option<Arc<dyn crate::embedded::Image>>,
+        Vec<u8>,
+    )> {
+        let cache_dir = cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
+        let (artifacts, _) = load_cached_artifacts(&shared_engine()?, cfg, &cache_dir)?;
+        let Some((_, file)) = &artifacts.distro_disk else {
+            bail!("no Linux to start from");
+        };
+        let template = artifacts.datadisk_template.to_vec();
+        Ok((file.clone(), crate::embedded::root(), template))
+    }
+
     /// Boot an air-gapped Linux VM with the given [`VmConfig`], waiting until `kwtty` is ready
     /// and mounting any configured host directories over 9P2000.L.
     pub fn boot(cfg: VmConfig) -> Result<Self> {
@@ -3348,6 +3367,9 @@ impl Vm {
                 cfg.data_disk_snapshot,
             )?);
             has_data_disk = true;
+        } else if let Some((file, image)) = crate::embedded::data() {
+            let disk = BlockDevice::from_readonly_file(std::path::Path::new(""), file)?;
+            disks.push(disk.with_image(image));
         }
 
         if let Some(expected) = expected_data_disk

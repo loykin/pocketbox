@@ -321,3 +321,166 @@ fn one_run_at_a_time_writes_to_a_disk() {
         .unwrap();
     assert!(String::from_utf8_lossy(&lab.stderr).contains("cannot all write"));
 }
+
+#[test]
+fn a_box_is_one_file_that_goes_anywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("host.txt"), "from the host\n").unwrap();
+    let at = |name: &str| dir.path().join(name).display().to_string();
+    let (first, copy) = (at("a.qcow2"), at("b.qcow2"));
+    // Every computer has its own data directory.
+    let on = |computer: &str, args: &[&str]| {
+        let out = pocketbox(args)
+            .current_dir(&work)
+            .env("POCKETBOX_DATA_DIR", dir.path().join(computer))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (
+            out.status.code().unwrap(),
+            text(&out.stdout),
+            text(&out.stderr),
+        )
+    };
+    let (code, _, err) = on("one", &["new", &first, "--allow-host", "example.com"]);
+    assert_eq!(code, 0, "{err}");
+    assert_ne!(on("one", &["new", &first]).0, 0, "one is there already");
+    assert!(std::fs::metadata(&first).unwrap().len() < 32 << 20);
+
+    let script = "cat host.txt; echo box > made; echo kept > ~/note; \
+                  echo tool | sudo tee /usr/bin/tool; exit 7";
+    let (code, out, err) = on("one", &[&first, "sh", "-c", script]);
+    assert_eq!((code, out.as_str()), (7, "from the host\ntool\n"), "{err}");
+    assert_eq!(std::fs::read(work.join("made")).unwrap(), b"box\n");
+
+    std::fs::copy(&first, &copy).unwrap();
+    let look = ["cat", "/home/user/note", "/usr/bin/tool"];
+    let (code, _, err) = on("two", &[&[&copy[..]], &look[..]].concat());
+    assert!(code != 0 && err.contains("example.com"), "{err}");
+    assert_eq!(on("two", &["set", &copy, "--trust", "--mem", "256"]).0, 0);
+    let (_, out, err) = on("two", &[&[&copy[..]], &look[..]].concat());
+    assert_eq!(out, "kept\ntool\n", "{err}");
+
+    // They have nothing in common any more.
+    on("two", &[&copy, "sh", "-c", "echo other > ~/note"]);
+    assert_eq!(
+        on("one", &[&[&first[..]], &look[..]].concat()).1,
+        "kept\ntool\n"
+    );
+
+    let (code, _, err) = on("one", &[&first, "--read-only", "touch", "new"]);
+    assert!(code != 0 && err.contains("Read-only"), "{err}");
+    let (_, _, err) = on("one", &[&at("none.qcow2")]);
+    assert!(err.contains("pocketbox new"), "{err}");
+}
+
+#[test]
+fn a_box_survives_being_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.qcow2").display().to_string();
+    let run = |args: &[&str]| {
+        let mut command = pocketbox(args);
+        command.env("POCKETBOX_DATA_DIR", dir.path().join("data"));
+        command
+    };
+    assert!(run(&["new", &file]).status().unwrap().success());
+    let busy = "cat ~/n; echo $0 > ~/n; sync; echo; echo up; \
+                while :; do dd if=/dev/urandom of=$HOME/$((RANDOM % 9)) bs=64k count=9; sync; done";
+    for round in 0..4 {
+        let mut child = run(&[&file, "--no-work", "sh", "-c", busy, &round.to_string()])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        while !said.ends_with("up\n") {
+            assert_ne!(std::io::BufRead::read_line(&mut out, &mut said).unwrap(), 0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(round * 130));
+        let second = run(&[&file, "true"]).output().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(String::from_utf8_lossy(&second.stderr).contains("in use by another run"));
+        if round > 0 {
+            assert_eq!(said, format!("{}\n\nup\n", round - 1));
+        }
+    }
+}
+
+#[test]
+fn a_box_can_be_a_server() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.qcow2").display().to_string();
+    let run = |computer: &str, args: &[&str]| {
+        let mut command = pocketbox(args);
+        command
+            .env("POCKETBOX_DATA_DIR", dir.path().join(computer))
+            .stdin(std::process::Stdio::null());
+        command
+    };
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let spec = format!("{port}:80");
+    assert!(run("one", &["new", &file]).status().unwrap().success());
+    assert!(
+        !run("one", &["set", &file, "-p", "80"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        run("one", &["set", &file, "-p", &spec])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // On another computer it does not open ports by itself.
+    let other = run("two", &[&file, "true"]).output().unwrap();
+    let said = String::from_utf8_lossy(&other.stderr);
+    assert!(!other.status.success() && said.contains(&spec), "{said}");
+
+    // `nc` has nearly no queue: most of those who come at once have to ask again.
+    let serve = "echo '#!/bin/sh' > /tmp/s; echo 'read a; echo you said $a' >> /tmp/s; \
+                 chmod +x /tmp/s; echo up; exec sudo nc -lk -p 80 -e /tmp/s";
+    let mut server = run("one", &[&file, "--no-work", "sh", "-c", serve])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut up = [0; 3];
+    server.stdout.as_mut().unwrap().read_exact(&mut up).unwrap();
+    // It is listening a moment after it said so.
+    let ask = move |text: &str| -> std::io::Result<String> {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+        writeln!(stream, "{text}")?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer)?;
+        Ok(answer)
+    };
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while ask("?").ok().as_deref() != Some("you said ?\n") {
+        assert!(std::time::Instant::now() < end, "nobody answers");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let clients: Vec<_> = (0..8)
+        .map(|client| {
+            std::thread::spawn(move || {
+                for i in 0..15 {
+                    let text = format!("{client} {i}");
+                    assert_eq!(ask(&text).unwrap(), format!("you said {text}\n"));
+                }
+            })
+        })
+        .collect();
+    let all_well = clients.into_iter().all(|client| client.join().is_ok());
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(all_well);
+}

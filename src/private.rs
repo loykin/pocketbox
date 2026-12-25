@@ -25,7 +25,7 @@ pub fn check(guest: &str) -> Result<()> {
 }
 
 /// Where the user's data goes: `$POCKETBOX_DATA_DIR`, else `pocketbox` where the system has it.
-fn data_dir() -> Result<PathBuf> {
+pub fn data_dir() -> Result<PathBuf> {
     let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
     if let Some(dir) = var("POCKETBOX_DATA_DIR") {
         return Ok(std::path::absolute(dir)?);

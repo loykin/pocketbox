@@ -40,7 +40,30 @@ Select-String windows SHA256SUMS
 - The files are not signed with a certificate. macOS refuses to start one that a browser downloaded until `xattr -d com.apple.quarantine pocketbox-macos-arm64`; with `curl` that is not needed. Windows may warn before the first start.
 - `pocketbox-notices.txt` has the licences of everything inside, `pocketbox-sources.tar` the source of the kernel and of Alpine's packages. `pocketbox licenses` prints the same notices and where the source is.
 
-## Making your own
+## Boxes
+
+A box is a Linux with everything that was done in it, in one file:
+
+```sh
+pocketbox new tools.qcow2 --allow-host alpinelinux.org
+pocketbox tools.qcow2                        # a shell in it, with the current folder at /work
+pocketbox tools.qcow2 sudo apk add git make
+pocketbox tools.qcow2 make test              # a command in it, on the current folder
+cp tools.qcow2 backup.qcow2                  # when it is not running
+```
+
+- What is installed or changed in it stays. `/work` is the folder of the host, not in the box. `/tmp` is empty at every start.
+- To move it, copy the file: the Linux inside is the same on every system, only pocketbox itself is not. A copy has all of it, **logins too**, so keep it as you would keep those.
+- Different boxes run at the same time, one box once at a time.
+- It has no network but for the hosts it was given, with `new`, for good with `pocketbox set tools.qcow2 --allow-host NAME`, or for one run with `pocketbox tools.qcow2 --allow-host NAME …`. Options go before the command. On another computer a box has to be allowed its hosts again: it asks, or `pocketbox set tools.qcow2 --trust`.
+- It can be a server: after `pocketbox set web.qcow2 -p 8080:80`, port 8080 of this computer leads to port 80 in the box while `pocketbox web.qcow2 ./server` runs. Only this computer gets there; with `-p 0.0.0.0:8080:80` others do too. TCP over IPv4 only, up to 256 connections at once, and one with nothing said for two minutes is closed. Another computer has to allow the ports as it has to allow the hosts.
+- `-w DIR` gives it another folder, `--read-only` lets it only read, `--no-work` gives none. The home directory as a whole is not given unless named.
+- `-i` hands on what is piped in.
+- An executable with tools makes boxes that have them: `./devbox --pocketbox new tools.qcow2`.
+- If it is killed, what the guest had synced is there at the next start.
+- The file is qcow2 with a GUID partition table: `qemu-img` can check and convert it, and the data is an ext4 file system. The kernel is in pocketbox, so other programs cannot boot it. Files that are compressed, encrypted, based on others or have snapshots inside are refused.
+
+## Making an executable
 
 pocketbox itself has a plain Linux and no tools. What goes on top is up to you: `pocketbox pack` makes an executable like itself with that inside, from a recipe. Neither making nor running it needs anything else.
 

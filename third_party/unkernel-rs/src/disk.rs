@@ -612,6 +612,23 @@ impl DiskIdentity {
 pub trait Image: Send + Sync {
     fn size(&self) -> u64;
     fn read_at(&self, dst: &mut [u8], off: u64) -> io::Result<()>;
+
+    /// Whether the guest may write to it, with what follows.
+    fn writable(&self) -> bool {
+        false
+    }
+    fn write_at(&self, _src: &[u8], _off: u64) -> io::Result<()> {
+        Err(erofs_error())
+    }
+    fn write_zeroes(&self, _off: u64, _len: u64) -> io::Result<()> {
+        Err(erofs_error())
+    }
+    fn discard(&self, _off: u64, _len: u64) -> io::Result<()> {
+        Err(erofs_error())
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Host block device backing `/dev/wda`, `/dev/wdb`, etc.
@@ -632,6 +649,7 @@ impl BlockDevice {
     /// This read-only disk with other contents.
     pub(crate) fn with_image(mut self, image: Arc<dyn Image>) -> Self {
         self.size = image.size();
+        self.read_only = !image.writable();
         self.image = Some(image);
         self
     }
@@ -796,6 +814,8 @@ impl BlockDevice {
             self.check_write_range(off, src.len() as u64, Some(&cow))?;
             self.write_cow(&mut cow, off, src)?;
             Ok(())
+        } else if let Some(image) = &self.image {
+            image.write_at(src, off)
         } else {
             let _writes = self.direct_writes.lock().unwrap();
             self.check_write_range(off, src.len() as u64, None)?;
@@ -815,7 +835,8 @@ impl BlockDevice {
         }
         let mut cow = self.cow.as_ref().map(|overlay| overlay.lock().unwrap());
         self.check_write_range(offset, bytes, cow.as_deref())?;
-        let _direct = cow.is_none().then(|| self.direct_writes.lock().unwrap());
+        let plain = cow.is_none() && self.image.is_none();
+        let _direct = plain.then(|| self.direct_writes.lock().unwrap());
         let mut buf = vec![0; bytes.min(65536) as usize];
         for range in segments {
             for addr in range.clone().step_by(65536) {
@@ -824,6 +845,8 @@ impl BlockDevice {
                 read(addr, chunk);
                 if let Some(cow) = &mut cow {
                     self.write_cow(cow, offset, chunk)?;
+                } else if let Some(image) = &self.image {
+                    image.write_at(chunk, offset)?;
                 } else {
                     file_write_all_at(&self.file, chunk, offset)?;
                 }
@@ -891,12 +914,18 @@ impl BlockDevice {
         if self.read_only || self.cow.is_some() {
             return Ok(());
         }
+        if let Some(image) = &self.image {
+            return image.flush();
+        }
         self.file.sync_data()
     }
 
     pub fn write_zeroes(&self, mut off: u64, mut len: u64) -> std::io::Result<()> {
         if self.read_only {
             return Err(erofs_error());
+        }
+        if let Some(image) = &self.image {
+            return image.write_zeroes(off, len);
         }
         let mut cow = self.cow.as_ref().map(|cow| cow.lock().unwrap());
         self.check_write_range(off, len, cow.as_deref())?;
@@ -918,6 +947,9 @@ impl BlockDevice {
     pub fn discard(&self, off: u64, len: u64) -> std::io::Result<()> {
         if self.read_only {
             return Err(erofs_error());
+        }
+        if let Some(image) = &self.image {
+            return image.discard(off, len);
         }
         self.check_write_range(off, len, None)?;
         if self.cow.is_some() {
