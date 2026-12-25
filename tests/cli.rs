@@ -542,3 +542,166 @@ fn a_box_goes_back_to_a_snapshot() {
     ok(&["snapshot", &file, "good", "--delete"]);
     assert_eq!(sh("cat ~/note"), "second\n");
 }
+
+/// As much of S3 as backups need: whole objects in memory, uploads in parts, copies of parts.
+fn storage() -> String {
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{Arc, Mutex};
+    type Objects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+    fn serve(stream: std::net::TcpStream, objects: &Objects) -> Option<()> {
+        let mut input = BufReader::new(stream.try_clone().ok()?);
+        let mut output = stream;
+        loop {
+            let mut line = String::new();
+            input.read_line(&mut line).ok().filter(|n| *n > 0)?;
+            let (method, address) = line.split_once(' ')?;
+            let address = address.split(' ').next()?.to_string();
+            let mut headers = BTreeMap::new();
+            loop {
+                let mut line = String::new();
+                input.read_line(&mut line).ok()?;
+                let Some((name, value)) = line.split_once(": ") else {
+                    break;
+                };
+                headers.insert(name.to_lowercase(), value.trim().to_string());
+            }
+            let count = headers
+                .get("content-length")
+                .map_or(0, |n| n.parse().unwrap());
+            let mut body = vec![0; count];
+            input.read_exact(&mut body).ok()?;
+            assert!(headers["authorization"].contains("Credential=test/"));
+
+            let (path, query) = address.split_once('?').unwrap_or((&address, ""));
+            let key = path.strip_prefix("/bucket/")?.to_string();
+            let query: BTreeMap<_, _> =
+                query.split('&').filter_map(|q| q.split_once('=')).collect();
+            let range = |name: &str| {
+                let (from, to) = headers.get(name)?.strip_prefix("bytes=")?.split_once('-')?;
+                Some(from.parse::<usize>().ok()?..to.parse::<usize>().ok()? + 1)
+            };
+            let mut all = objects.lock().unwrap();
+            let part = query.get("partNumber").map(|n| format!("up/{key}/{n:0>5}"));
+            let answer = match (method, part) {
+                ("GET", _) if query.contains_key("list-type") => {
+                    let start = query["prefix"].replace("%2F", "/");
+                    let found = all.iter().filter(|(key, _)| key.starts_with(&start));
+                    let item = |(key, data): (&String, &Vec<u8>)| {
+                        let size = data.len();
+                        format!(
+                            "<Contents><Key>{key}</Key><ETag>&quot;e&quot;</ETag><Size>{size}</Size></Contents>"
+                        )
+                    };
+                    found.map(item).collect::<String>().into_bytes()
+                }
+                ("POST", _) if query.contains_key("uploads") => b"<UploadId>1</UploadId>".into(),
+                ("PUT", Some(part)) => {
+                    let data = match headers.get("x-amz-copy-source") {
+                        Some(from) => {
+                            let from = &all[from.strip_prefix("bucket/")?];
+                            from[range("x-amz-copy-source-range")?].to_vec()
+                        }
+                        None => body,
+                    };
+                    all.insert(part, data);
+                    b"<ETag>&quot;p&quot;</ETag>".into()
+                }
+                ("POST", _) => {
+                    let start = format!("up/{key}/");
+                    let parts: Vec<_> = all.extract_if(.., |k, _| k.starts_with(&start)).collect();
+                    all.insert(key, parts.into_iter().flat_map(|(_, data)| data).collect());
+                    b"<ETag>&quot;e&quot;</ETag>".into()
+                }
+                ("GET", _) => all[&key][range("range")?].to_vec(),
+                ("DELETE", _) => all.remove(&key).map(|_| Vec::new())?,
+                _ => Vec::new(),
+            };
+            drop(all);
+            let size = answer.len();
+            write!(
+                output,
+                "HTTP/1.1 200 OK\r\nETag: \"p\"\r\nContent-Length: {size}\r\n\r\n"
+            )
+            .ok()?;
+            output.write_all(&answer).ok()?;
+        }
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let objects = Objects::default();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let objects = objects.clone();
+            std::thread::spawn(move || serve(stream, &objects));
+        }
+    });
+    format!("http://{address}")
+}
+
+#[test]
+fn a_box_comes_back_from_a_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = storage();
+    let folder = dir.path().join("disk");
+    std::fs::create_dir(&folder).unwrap();
+    let run = |args: &[&str]| {
+        let out = pocketbox(args)
+            .current_dir(dir.path())
+            .env("POCKETBOX_DATA_DIR", dir.path().join("data"))
+            .env("AWS_ENDPOINT_URL", &storage)
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .env("AWS_CONFIG_FILE", dir.path().join("none"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let text = |b: Vec<u8>| String::from_utf8_lossy(&b).trim().to_string();
+        (out.status.success(), text(out.stdout), text(out.stderr))
+    };
+    let ok = |args: &[&str]| {
+        let (ok, out, err) = run(args);
+        assert!(ok, "{args:?}: {out} {err}");
+        (out, err)
+    };
+    let sh = |file: &str, script: &str| ok(&[file, "--no-work", "sh", "-c", script]).0;
+    ok(&["new", "tools.qcow2"]);
+    sh(
+        "tools.qcow2",
+        "dd if=/dev/urandom of=$HOME/big bs=1M count=40; md5sum ~/big > ~/sum",
+    );
+
+    for place in ["s3://bucket/boxes", &folder.display().to_string()] {
+        let of_box = format!("{place}/tools");
+        sh("tools.qcow2", "echo first > ~/note");
+        let (first, _) = ok(&["backup", "tools.qcow2", place]);
+        sh("tools.qcow2", "echo second > ~/note");
+        let (_, said) = ok(&["backup", "tools.qcow2", place]);
+        if place.starts_with("s3:") {
+            let sent = said.split(' ').nth(2).and_then(|mb| mb.parse::<u32>().ok());
+            assert!(sent.unwrap() < 40, "{said}");
+        }
+        assert_eq!(ok(&["backup", &of_box]).0.lines().count(), 2);
+
+        let files = [dir.path().join("new.qcow2"), dir.path().join("old.qcow2")];
+        ok(&["fetch", &of_box, "new.qcow2"]);
+        ok(&["fetch", &first, "old.qcow2"]);
+        let look = "cat ~/note; md5sum -c ~/sum";
+        assert_eq!(sh("new.qcow2", look), "second\n/home/user/big: OK");
+        assert_eq!(sh("old.qcow2", look), "first\n/home/user/big: OK");
+        assert!(
+            !run(&["fetch", &of_box, "new.qcow2"]).0,
+            "it is there already"
+        );
+        for file in files {
+            std::fs::remove_file(file).unwrap();
+        }
+
+        ok(&["backup", "tools.qcow2", place, "--keep", "1"]);
+        assert_eq!(ok(&["backup", &of_box]).0.lines().count(), 1);
+    }
+    let (went, _, said) = run(&["backup", "tools.qcow2", "missing"]);
+    assert!(!went && said.contains("not a folder"), "{said}");
+}

@@ -91,6 +91,10 @@ struct Cli {
     command: Commands,
 }
 
+const BACKUP_HELP: &str = "S3: keys and region are those of the AWS tools: AWS_ACCESS_KEY_ID, \
+    AWS_SECRET_ACCESS_KEY, AWS_REGION, AWS_PROFILE, ~/.aws, or the role of the machine. \
+    AWS_ENDPOINT_URL is for other storage with the same interface.";
+
 fn port(text: &str) -> Result<String, String> {
     unkernel_rs::PortForward::parse(text).map(|_| text.trim().to_string())
 }
@@ -532,6 +536,9 @@ enum Commands {
         /// Without a folder of the host
         #[arg(long)]
         no_work: bool,
+        /// Allow on this computer the hosts and ports a box from elsewhere wants
+        #[arg(long)]
+        trust: bool,
         /// Give what is piped into this to the command
         #[arg(short = 'i', long)]
         stdin: bool,
@@ -552,6 +559,27 @@ enum Commands {
 
     /// Make a box what it was at a snapshot; `before-restore` brings back what it is now
     Restore { file: PathBuf, name: String },
+
+    /// Copy a box to a folder or to S3, with the time in its name, or list what is there
+    #[command(after_help = BACKUP_HELP)]
+    Backup {
+        /// The box; or, to list its backups, PLACE/NAME
+        file: String,
+        /// A folder or s3://BUCKET/PATH; there it gets a folder with the name of the box
+        place: Option<String>,
+        /// Delete the older backups of this box there, all but so many
+        #[arg(long, value_name = "COUNT", requires = "place", value_parser = clap::value_parser!(u32).range(1..))]
+        keep: Option<u32>,
+    },
+
+    /// Get a box back from its backups: the newest one, or the one named
+    #[command(after_help = BACKUP_HELP)]
+    Fetch {
+        /// PLACE/NAME, or a line of `pocketbox backup PLACE/NAME`
+        from: String,
+        /// The file to make [default: NAME.qcow2]
+        file: Option<PathBuf>,
+    },
 
     /// Show how a box starts, or change it
     Set {
@@ -579,7 +607,7 @@ enum Commands {
 
     /// Download and verify the kernel and distro image, then export compiled code
     #[command(hide = true)]
-    Fetch {
+    FetchGuest {
         #[command(flatten)]
         vm: CommonVmArgs,
     },
@@ -1008,6 +1036,7 @@ fn run() -> Result<i32> {
             work,
             read_only,
             no_work,
+            trust,
             stdin,
             cmd,
         } => {
@@ -1026,6 +1055,9 @@ fn run() -> Result<i32> {
                 }
             };
             let open = boxes::Open::new(&file)?;
+            if trust {
+                open.trust()?;
+            }
             open.check_network(&file)?;
             let mut vm = vm_args_of(&start.on(open.settings.clone()).args())?;
             let cwd = work.is_some().then(|| "/work".to_string());
@@ -1085,6 +1117,27 @@ fn run() -> Result<i32> {
                 "What it was until now is the snapshot {}.",
                 boxes::BEFORE_RESTORE
             );
+            Ok(0)
+        }
+        Commands::Backup { file, place, keep } => {
+            let mb = |bytes: u64| bytes.div_ceil(1_000_000);
+            if let Some(place) = place {
+                let keep = keep.map(|count| count as usize);
+                let (to, size, sent) = boxes::backup::make(file.as_ref(), &place, keep)?;
+                eprintln!("{} MB, {} MB of it sent", mb(size), mb(sent));
+                println!("{to}");
+            } else if file.ends_with(".qcow2") {
+                bail!("say where to: `pocketbox backup {file} FOLDER` or `… s3://BUCKET/PATH`");
+            } else {
+                let place = file.trim_end_matches('/');
+                for backup in boxes::backup::list(place)? {
+                    println!("{place}/{}  {} MB", backup.name, mb(backup.size));
+                }
+            }
+            Ok(0)
+        }
+        Commands::Fetch { from, file } => {
+            println!("{}", boxes::backup::fetch(&from, file)?.display());
             Ok(0)
         }
         Commands::Set {
@@ -1150,7 +1203,7 @@ fn run() -> Result<i32> {
             licenses::print(pack::is_packed()?)?;
             Ok(0)
         }
-        Commands::Fetch { vm } => cmd_fetch(vm),
+        Commands::FetchGuest { vm } => cmd_fetch(vm),
         Commands::Images { cache_dir } => cmd_images(cache_dir),
         Commands::Exec {
             vm,

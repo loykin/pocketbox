@@ -84,7 +84,7 @@ jobs:
       - name: Build
         run: cargo test --release --locked --workspace --no-run
       - name: Fetch the guest
-        run: target/release/pocketbox fetch
+        run: target/release/pocketbox fetch-guest
 
       # The tests of the box format ask it whether our files are right.
       - name: Get qemu-img

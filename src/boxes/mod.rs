@@ -1,8 +1,10 @@
 //! Boxes: a Linux with all that was done in it, in one qcow2 file. It has three parts: how the box
 //! starts, the Linux it was made from, which stays as it is, and a file system with all changes.
 
+pub mod backup;
 mod parts;
 mod qcow2;
+mod s3;
 
 pub use qcow2::is_one;
 
@@ -176,6 +178,11 @@ impl Open {
         grant(&self.id, &self.settings.wants())
     }
 
+    /// The user of this computer wants it to have what it asks for.
+    pub fn trust(&self) -> Result<()> {
+        grant(&self.id, &self.settings.wants())
+    }
+
     /// Asks before a box that was not made on this computer gets to the network: whoever made it,
     /// or a guest that could write to its file, may have put anything into it.
     pub fn check_network(&self, path: &Path) -> Result<()> {
@@ -191,7 +198,7 @@ impl Open {
         if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
             bail!(
                 "{name} wants the network ({list}), which was not allowed on this computer yet: \
-                 start it once in a terminal, or run `pocketbox set {name} --trust`"
+                 start it once in a terminal, or with `pocketbox open --trust {name} …`"
             );
         }
         eprint!("{name} wants the network: {list}. Allow that on this computer? [y/N] ");

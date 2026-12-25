@@ -101,7 +101,7 @@ fn be64(b: &[u8], at: usize) -> u64 {
 }
 
 /// Reads what the file has there, and zeros after its end.
-fn read_or_zeros(file: &File, mut dst: &mut [u8], mut at: u64) -> io::Result<()> {
+pub fn read_or_zeros(file: &File, mut dst: &mut [u8], mut at: u64) -> io::Result<()> {
     while !dst.is_empty() {
         #[cfg(unix)]
         let read = std::os::unix::fs::FileExt::read_at(file, dst, at);
@@ -129,7 +129,7 @@ fn read_or_zeros(file: &File, mut dst: &mut [u8], mut at: u64) -> io::Result<()>
     Ok(())
 }
 
-fn write_all(file: &File, src: &[u8], at: u64) -> io::Result<()> {
+pub fn write_all(file: &File, src: &[u8], at: u64) -> io::Result<()> {
     #[cfg(unix)]
     return std::os::unix::fs::FileExt::write_all_at(file, src, at);
     #[cfg(windows)]

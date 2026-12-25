@@ -57,8 +57,18 @@ cp tools.qcow2 backup.qcow2                  # when it is not running
 - What is installed or changed in it stays. `/work` is the folder of the host, not in the box. `/tmp` is empty at every start.
 - To move it, copy the file: the Linux inside is the same on every system, only pocketbox itself is not. A copy has all of it, **logins too**, so keep it as you would keep those.
 - A snapshot takes no time and only the space of what changes after it. `pocketbox snapshot tools.qcow2` lists them, `--delete` after the name deletes one. `restore` keeps what the box was until then as `before-restore`, so it can be undone, and leaves hosts, ports and the other settings as they are now. The files in `/work` are not in the box and stay. Both need the box not to be running. A copy of the file has the snapshots too, with whatever was deleted since: a login, for example. Space that gets free is used again, but the file does not always get smaller.
+- A backup is the box itself, with the time in its name, in a folder or in S3:
+
+  ```sh
+  pocketbox backup tools.qcow2 s3://bucket/boxes     # or a folder, on another disk for example
+  pocketbox backup s3://bucket/boxes/tools           # lists the backups of it
+  pocketbox fetch s3://bucket/boxes/tools            # gets the newest, on any computer
+  pocketbox open --trust tools.qcow2 ./server        # starts it there without asking
+  ```
+
+  To S3 goes only what changed since the last backup from the same computer, if the storage can copy the rest itself. `--keep 7` deletes the older ones of this box there. The box must not be running meanwhile. Keys and region are those of the AWS tools (`AWS_ACCESS_KEY_ID` and so on, `~/.aws`, or the role of an EC2 machine or container; not a login with SSO by itself), and `AWS_ENDPOINT_URL` is for other storage with the same interface. Nothing is encrypted by pocketbox: whoever can read the bucket can read the box, logins too, so keep it private and let the storage encrypt. An upload that was killed leaves parts behind that cost money: a lifecycle rule of the bucket can delete them.
 - Different boxes run at the same time, one box once at a time.
-- It has no network but for the hosts it was given, with `new`, for good with `pocketbox set tools.qcow2 --allow-host NAME`, or for one run with `pocketbox tools.qcow2 --allow-host NAME …`. Options go before the command. On another computer a box has to be allowed its hosts again: it asks, or `pocketbox set tools.qcow2 --trust`.
+- It has no network but for the hosts it was given, with `new`, for good with `pocketbox set tools.qcow2 --allow-host NAME`, or for one run with `pocketbox tools.qcow2 --allow-host NAME …`. Options go before the command. On another computer a box has to be allowed its hosts again: it asks, or start it with `pocketbox open --trust tools.qcow2`.
 - It can be a server: after `pocketbox set web.qcow2 -p 8080:80`, port 8080 of this computer leads to port 80 in the box while `pocketbox web.qcow2 ./server` runs. Only this computer gets there; with `-p 0.0.0.0:8080:80` others do too. TCP over IPv4 only, up to 256 connections at once, and one with nothing said for two minutes is closed. Another computer has to allow the ports as it has to allow the hosts.
 - `-w DIR` gives it another folder, `--read-only` lets it only read, `--no-work` gives none. The home directory as a whole is not given unless named.
 - `-i` hands on what is piped in.
