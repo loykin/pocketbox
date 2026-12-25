@@ -141,16 +141,19 @@ jobs:
         run: scripts/pack.sh
       - name: Run it alone, without a cache
         env:
-          POCKETBOX_CACHE_DIR: ${{ github.workspace }}/target/no-cache
-          UNKERNEL_RS_CACHE_DIR: ${{ github.workspace }}/target/no-cache
+          # Not below target/, which rust-cache brings back in the next run.
+          POCKETBOX_CACHE_DIR: ${{ runner.temp }}/alone/cache
+          UNKERNEL_RS_CACHE_DIR: ${{ runner.temp }}/alone/cache
           POCKETBOX_STATS: "1"
           # Git Bash would make Windows paths of those in the guest.
           MSYS_NO_PATHCONV: "1"
         run: |
-          box=$(ls target/dist/pocketbox*)
+          box=$PWD/$(ls target/dist/pocketbox*)
+          mkdir "$RUNNER_TEMP/alone"
+          cd "$RUNNER_TEMP/alone"
           time "$box" exec -- uname -a
-          test ! -e target/no-cache
-          echo hello > target/note
-          "$box" pack -o target/packed.exe --add target/note:/opt/note \
+          test ! -e cache
+          echo hello > note
+          "$box" pack -o packed.exe --add note:/opt/note \
             --run 'echo made > /etc/made' -- exec -- cat /etc/made /opt/note
-          test "$(target/packed.exe | tr '\n' ' ')" = "made hello "
+          test "$(./packed.exe | tr '\n' ' ')" = "made hello "
