@@ -814,7 +814,8 @@ fn a_box_goes_back_to_a_snapshot() {
     assert_eq!(sh("cat ~/note"), "second\n");
 }
 
-/// As much of S3 as backups need: whole objects in memory, uploads in parts, copies of parts.
+/// As much of S3 as backups need: whole objects in memory, uploads in parts, copies of parts. It
+/// lists one object at a time.
 fn storage() -> String {
     use std::collections::BTreeMap;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -858,14 +859,21 @@ fn storage() -> String {
             let answer = match (method, part) {
                 ("GET", _) if query.contains_key("list-type") => {
                     let start = query["prefix"].replace("%2F", "/");
-                    let found = all.iter().filter(|(key, _)| key.starts_with(&start));
+                    let skip = query.get("continuation-token");
+                    let skip = skip.map_or(0, |n| n.parse::<usize>().unwrap());
+                    let mut found = all.iter().filter(|(key, _)| key.starts_with(&start));
                     let item = |(key, data): (&String, &Vec<u8>)| {
                         let size = data.len();
                         format!(
                             "<Contents><Key>{key}</Key><ETag>&quot;e&quot;</ETag><Size>{size}</Size></Contents>"
                         )
                     };
-                    found.map(item).collect::<String>().into_bytes()
+                    let mut page = found.nth(skip).map(item).unwrap_or_default();
+                    if found.next().is_some() {
+                        let next = skip + 1;
+                        page += &format!("<NextContinuationToken>{next}</NextContinuationToken>");
+                    }
+                    page.into_bytes()
                 }
                 ("POST", _) if query.contains_key("uploads") => b"<UploadId>1</UploadId>".into(),
                 ("PUT", Some(part)) => {
@@ -914,19 +922,80 @@ fn storage() -> String {
 
 #[test]
 fn a_box_comes_back_from_a_backup() {
+    comes_back_from(&storage());
+}
+
+/// The same with a storage by others, which `scripts/test-s3.sh` starts.
+#[test]
+#[ignore = "needs a storage: scripts/test-s3.sh"]
+fn a_box_comes_back_from_real_storage() {
+    let storage = std::env::var("POCKETBOX_TEST_S3").expect("the address of a storage");
+    comes_back_from(&storage);
+
     let dir = tempfile::tempdir().unwrap();
-    let storage = storage();
+    let run = |id: &str, secret: &str, args: &[&str]| {
+        let out = with_storage(pocketbox(args), &storage, dir.path())
+            .env("AWS_ACCESS_KEY_ID", id)
+            .env("AWS_SECRET_ACCESS_KEY", secret)
+            .output()
+            .unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
+    };
+    let odd = "s3://bucket/a b/\u{3131}";
+    for args in [
+        &["new", "a+1.qcow2"][..],
+        &["backup", "a+1.qcow2", odd],
+        &["fetch", &format!("{odd}/a+1"), "b.qcow2"],
+    ] {
+        let (ok, said) = run("test", "test-secret", args);
+        assert!(ok, "{args:?}: {said}");
+    }
+    let read = |name| std::fs::read(dir.path().join(name)).unwrap();
+    assert!(read("a+1.qcow2") == read("b.qcow2"));
+
+    for (id, secret, place, why) in [
+        ("test", "wrong", "s3://bucket/x", "SignatureDoesNotMatch"),
+        ("wrong", "wrong", "s3://bucket/x", "InvalidAccessKeyId"),
+        ("test", "test-secret", "s3://missing/x", "NoSuchBucket"),
+    ] {
+        let (ok, said) = run(id, secret, &["backup", "a+1.qcow2", place]);
+        assert!(!ok && said.contains(why), "{said}");
+    }
+}
+
+/// The command in `dir` with this storage, and with nothing of the user's own keys.
+fn with_storage(mut command: Command, storage: &str, dir: &std::path::Path) -> Command {
+    command
+        .current_dir(dir)
+        .env("POCKETBOX_DATA_DIR", dir.join("data"))
+        .env("AWS_ENDPOINT_URL", storage)
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test-secret")
+        .env("AWS_CONFIG_FILE", dir.join("none"))
+        .env("AWS_SHARED_CREDENTIALS_FILE", dir.join("none"))
+        .stdin(std::process::Stdio::null());
+    for name in [
+        "AWS_ENDPOINT_URL_S3",
+        "AWS_PROFILE",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_SESSION_TOKEN",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+fn comes_back_from(storage: &str) {
+    let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("disk");
     std::fs::create_dir(&folder).unwrap();
     let run = |args: &[&str]| {
-        let out = pocketbox(args)
-            .current_dir(dir.path())
-            .env("POCKETBOX_DATA_DIR", dir.path().join("data"))
-            .env("AWS_ENDPOINT_URL", &storage)
-            .env("AWS_ACCESS_KEY_ID", "test")
-            .env("AWS_SECRET_ACCESS_KEY", "test")
-            .env("AWS_CONFIG_FILE", dir.path().join("none"))
-            .stdin(std::process::Stdio::null())
+        let out = with_storage(pocketbox(args), storage, dir.path())
             .output()
             .unwrap();
         let text = |b: Vec<u8>| String::from_utf8_lossy(&b).trim().to_string();

@@ -19,6 +19,7 @@ scripts/pack.sh                      # target/dist/pocketbox, self-contained
 cargo test --release --workspace
 cargo clippy --release --workspace --all-targets
 scripts/check.sh                     # all of these and more, before a push
+scripts/test-s3.sh WEED              # backups to a real S3 storage, the `weed` of SeaweedFS
 ```
 
 The CI has no macOS, so run `scripts/check.sh` on a Mac. By hand, tests there use neither the hypervisor (only signed programs get it) nor, in the VM library, our engine (`POCKETBOX_JIT=1`).

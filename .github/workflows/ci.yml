@@ -98,6 +98,18 @@ jobs:
       - name: Command
         if: ${{ !cancelled() }}
         run: cargo test --release --locked --workspace --test cli
+      # The storage in the tests is ours too: this one knows S3 from others.
+      - name: Backups to SeaweedFS
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          URL: https://github.com/seaweedfs/seaweedfs/releases/download/4.59/linux_amd64.tar.gz
+          SHA256: 6d4d63ecde9772b34aea4a23d159179dab050ad5d0163d2718d619c88728d8ab
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o weed.tar.gz "$URL"
+          echo "$SHA256  weed.tar.gz" | sha256sum -c -
+          tar -xzf weed.tar.gz weed
+          "$GITHUB_WORKSPACE/scripts/test-s3.sh" "$PWD/weed"
       - name: VM library
         if: ${{ !cancelled() }}
         env:
