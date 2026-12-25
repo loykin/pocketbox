@@ -1,7 +1,10 @@
 //! Host virtio-vsock transport (`wasm_driver_vsock_*`) and blocking stream API for `kwtty`
 //! (`exec`/PTY) and `9P2000.L` mounts.
 
+mod saved;
+
 use crate::limits::{FrameQueue, Workers};
+pub(crate) use saved::SavedVsock;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};

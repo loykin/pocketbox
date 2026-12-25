@@ -401,7 +401,7 @@ fn a_box_survives_being_killed() {
             assert_ne!(std::io::BufRead::read_line(&mut out, &mut said).unwrap(), 0);
         }
         std::thread::sleep(std::time::Duration::from_millis(round * 130));
-        let second = run(&[&file, "true"]).output().unwrap();
+        let second = run(&["snapshot", &file]).output().unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(String::from_utf8_lossy(&second.stderr).contains("in use by another run"));
@@ -409,6 +409,277 @@ fn a_box_survives_being_killed() {
             assert_eq!(said, format!("{}\n\nup\n", round - 1));
         }
     }
+}
+
+#[test]
+fn a_box_goes_on_on_another_computer() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Child, Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let [one, two] = ["one", "two"].map(|name| dir.path().join(name));
+    for dir in [&one, &two] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let run = |home: &std::path::Path, args: &[&str]| {
+        let mut command = pocketbox(args);
+        command
+            .current_dir(home)
+            .env("POCKETBOX_DATA_DIR", home.join("data"))
+            .stdin(Stdio::null());
+        command
+    };
+    let say = |home: &std::path::Path, args: &[&str]| {
+        let out = run(home, args).output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            out.status.code().unwrap(),
+            text(out.stdout),
+            text(out.stderr),
+        )
+    };
+    let state = |home: &std::path::Path| -> serde_json::Value {
+        let said = say(home, &["status", "a.qcow2", "--json"]).1;
+        serde_json::from_str::<serde_json::Value>(&said).unwrap()["state"].clone()
+    };
+    let start = |home: &std::path::Path, args: &[&str]| {
+        let mut child = run(home, args).stdout(Stdio::piped()).spawn().unwrap();
+        let out = BufReader::new(child.stdout.take().unwrap());
+        (child, out)
+    };
+    let end = |mut child: Child, mut out: BufReader<_>| {
+        let mut rest = String::new();
+        out.read_to_string(&mut rest).unwrap();
+        (child.wait().unwrap().code(), rest)
+    };
+    assert_eq!(say(&one, &["new", "a.qcow2"]).0, 0);
+    assert_eq!(say(&one, &["pause", "a.qcow2"]).0, 1);
+    assert_eq!(say(&one, &["resume", "a.qcow2"]).0, 125);
+
+    // It has a variable, a file in memory, one in the box and one of the host that is open.
+    let script = "i=0; exec 3>/work/log; echo kept > /tmp/f; echo disk > ~/f; \
+                  while [ ! -e /tmp/end ]; do i=$((i+1)); echo $i; echo $i >&3; sleep 0.05; done; \
+                  cat /tmp/f ~/f; exit 7";
+    let (child, mut out) = start(&one, &["a.qcow2", "-w", ".", "sh", "-c", script]);
+    let mut said = String::new();
+    out.read_line(&mut said).unwrap();
+    let paused = say(&one, &["pause", "a.qcow2"]);
+    assert_eq!(paused.0, 0, "{}", paused.2);
+    let (code, rest) = end(child, out);
+    assert_eq!(code, Some(128 + 19));
+    said += &rest;
+    assert_eq!(state(&one), "paused");
+    // Neither a command nor a stop throws away what it was doing.
+    assert_eq!(say(&one, &["a.qcow2", "true"]).0, 125);
+    assert_eq!(say(&one, &["stop", "a.qcow2"]).0, 0);
+    assert_eq!(state(&one), "paused");
+
+    for name in ["a.qcow2", "log"] {
+        std::fs::copy(one.join(name), two.join(name)).unwrap();
+    }
+    let (child, mut out) = start(&two, &["resume", "a.qcow2", "-w", "."]);
+    out.read_line(&mut said).unwrap();
+    assert_eq!(state(&two), "running");
+    let clock = say(&two, &["a.qcow2", "sh", "-c", "date +%s; touch /tmp/end"]);
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+    let clock: u64 = clock.1.trim().parse().unwrap();
+    assert!(clock.abs_diff(now.as_secs()) < 10);
+    let (code, rest) = end(child, out);
+    said += &rest;
+    assert_eq!(code, Some(7));
+    // Nothing is missing, and nothing there twice.
+    let log = std::fs::read_to_string(two.join("log")).unwrap();
+    let count = log.lines().count();
+    let expected: String = (1..=count).map(|i| format!("{i}\n")).collect();
+    assert_eq!(log, expected);
+    assert_eq!(said, expected + "kept\ndisk\n");
+    assert_eq!(state(&two), "stopped");
+
+    // The one that was copied can start without all that.
+    let anew = ["open", "--anew", "a.qcow2", "--no-work", "sh", "-c"];
+    let anew = say(&one, &[&anew[..], &["ls /tmp; cat ~/f"]].concat());
+    assert_eq!((anew.0, &anew.1[..]), (0, "disk\n"), "{}", anew.2);
+    assert_eq!(state(&one), "stopped");
+}
+
+/// A server ends with its test, also when that fails.
+struct Killed(std::process::Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+    }
+}
+
+#[test]
+fn a_server_answers_after_a_pause() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    // One that is free, and given back at once.
+    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let port = free.unwrap().port();
+    let run = |args: &[&str]| {
+        let mut command = pocketbox(args);
+        command
+            .current_dir(&dir)
+            .env("POCKETBOX_DATA_DIR", dir.path().join("data"))
+            .stdin(Stdio::null());
+        command
+    };
+    let ask = || {
+        let mut to = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        to.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        to.write_all(b"hello\n").ok()?;
+        let mut said = String::new();
+        to.read_to_string(&mut said).ok()?;
+        Some(said)
+    };
+    let wait = || {
+        let end = Instant::now() + Duration::from_secs(20);
+        while ask().as_deref() != Some("hello\n") {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let published = format!("{port}:80");
+    let new = run(&["new", "a.qcow2", "-p", &published]).status().unwrap();
+    assert!(new.success());
+    let server = "echo 'read a; echo $a' > /tmp/s; echo up; exec sudo nc -lk -p 80 -e sh /tmp/s";
+    let first = run(&["a.qcow2", "--no-work", "sh", "-c", server])
+        .stdout(Stdio::piped())
+        .spawn();
+    let mut first = Killed(first.unwrap());
+    let mut line = String::new();
+    BufReader::new(first.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    wait();
+    (0..20).for_each(|_| assert_eq!(ask().as_deref(), Some("hello\n")));
+    assert!(run(&["pause", "a.qcow2"]).status().unwrap().success());
+    assert_eq!(first.0.wait().unwrap().code(), Some(128 + 19));
+    // The guest still knows the connections from before, and new ones may look the same.
+    let mut second = Killed(run(&["resume", "a.qcow2"]).spawn().unwrap());
+    wait();
+    (0..40).for_each(|i| assert_eq!(ask().as_deref(), Some("hello\n"), "{i}"));
+    assert!(run(&["stop", "a.qcow2"]).status().unwrap().success());
+    second.0.wait().unwrap();
+}
+
+#[test]
+fn a_box_that_runs_can_be_reached() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.qcow2").display().to_string();
+    let run = |args: &[&str]| {
+        let mut command = pocketbox(args);
+        command
+            .env("POCKETBOX_DATA_DIR", dir.path().join("data"))
+            .env("SECRET", "for one run")
+            .stdin(Stdio::null());
+        command
+    };
+    let say = |args: &[&str]| {
+        let out = run(args).output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            out.status.code().unwrap(),
+            text(out.stdout),
+            text(out.stderr),
+        )
+    };
+    let status = || -> serde_json::Value {
+        serde_json::from_str(&say(&["status", &file, "--json"]).1).unwrap()
+    };
+    let start = |script: &str| {
+        let mut command = run(&[&file, "--no-work", "sh", "-c", script]);
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        assert_eq!(line, "up\n");
+        (child, out)
+    };
+    assert_eq!(say(&["new", &file]).0, 0);
+    assert_eq!(status(), serde_json::json!({ "state": "stopped" }));
+    assert_eq!(say(&["stop", &file]).0, 0);
+
+    // Errors of ours are not those of the command.
+    assert_eq!(say(&[&file, "nosuch"]).0, 127);
+    assert_eq!(say(&[&file, "/etc/passwd"]).0, 126);
+    assert_eq!(say(&[&file, "--nosuch", "true"]).0, 125);
+    assert_eq!(say(&[&file, "-e", "NOSUCH", "true"]).0, 125);
+    assert_eq!(say(&["snapshot", "nosuch.qcow2"]).0, 1);
+
+    let (mut server, mut out) =
+        start("trap 'echo saved > ~/end; exit 3' TERM; echo up; while :; do sleep 0.1; done");
+    let now = status();
+    assert_eq!(
+        (&now["state"], &now["pid"]),
+        (&"running".into(), &server.id().into())
+    );
+    let (code, said, _) = say(&[
+        &file,
+        "-e",
+        "SECRET",
+        "sh",
+        "-c",
+        "echo $SECRET; ps; exit 4",
+    ]);
+    assert!(
+        code == 4 && said.starts_with("for one run\n") && said.contains("trap"),
+        "{said}"
+    );
+    assert_eq!(say(&[&file, "--mem", "512", "true"]).0, 125);
+    let mut other = run(&[&file, "sleep", "600"]).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(say(&["stop", &file]).0, 0);
+    assert_eq!(server.wait().unwrap().code(), Some(3));
+    assert_eq!(other.wait().unwrap().code(), Some(128 + 15));
+    assert_eq!(out.read_line(&mut String::new()).unwrap(), 0);
+    assert_eq!(status()["state"], "stopped");
+    // The variable was for one run.
+    let (_, said, _) = say(&[&file, "sh", "-c", "cat ~/end; echo $SECRET"]);
+    assert_eq!(said, "saved\n\n");
+
+    // The box is there as long as somebody has a command in it.
+    let (mut first, _out) = start("echo up; sleep 0.5; exit 1");
+    let second = say(&[&file, "sh", "-c", "sleep 1.5; echo still"]);
+    assert_eq!((second.0, &second.1[..]), (0, "still\n"));
+    assert_eq!(first.wait().unwrap().code(), Some(1));
+
+    // One that does not want to end.
+    let (mut deaf, _out) = start("trap '' TERM; echo up; while :; do sleep 0.1; done");
+    assert_eq!(say(&["stop", &file, "-t", "1"]).0, 0);
+    assert_eq!(deaf.wait().unwrap().code(), Some(128 + 9));
+
+    #[cfg(unix)]
+    {
+        let (mut server, _out) =
+            start("trap 'echo term > ~/end; exit 0' TERM; echo up; while :; do sleep 0.1; done");
+        let id = server.id().to_string();
+        assert!(Command::new("kill").arg(id).status().unwrap().success());
+        assert_eq!(server.wait().unwrap().code(), Some(0));
+        assert_eq!(say(&[&file, "sh", "-c", "cat ~/end"]).1, "term\n");
+    }
+
+    assert_eq!(say(&["snapshot", &file, "one"]).0, 0);
+    let list: serde_json::Value =
+        serde_json::from_str(&say(&["snapshot", &file, "--json"]).1).unwrap();
+    assert_eq!(list[0]["name"], "one");
+
+    // One of a version to come.
+    let mut bytes = std::fs::read(&file).unwrap();
+    let at = bytes
+        .windows(10)
+        .position(|w| w == b"\"format\":1")
+        .unwrap();
+    bytes[at + 9] = b'9';
+    std::fs::write(&file, bytes).unwrap();
+    let (code, _, said) = say(&[&file, "true"]);
+    assert!(code == 125 && said.contains("newer pocketbox"), "{said}");
 }
 
 #[test]

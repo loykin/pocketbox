@@ -1,0 +1,349 @@
+//! How other processes get at a box that runs: the one that has it listens on this computer only,
+//! and has what one needs to know to be let in in a file that only its user can read.
+
+use super::hex;
+use super::session::{Event, PORT, SIGNAL, frame, read_frame};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use unkernel_rs::{Vm, VsockStream};
+use wasmtime::{Result, bail, format_err};
+
+const PATIENCE: Duration = Duration::from_secs(5);
+const MAX_LINE: usize = 1 << 16;
+
+/// What there is to know about a box that runs.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Info {
+    pub pid: u32,
+    /// In seconds since 1970.
+    pub since: u64,
+    pub command: Vec<String>,
+    /// The folder of the host at /work.
+    pub work: Option<PathBuf>,
+    pub allow_hosts: Vec<String>,
+    pub publish: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Door {
+    port: u16,
+    secret: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Request {
+    Status,
+    /// To end within so many milliseconds. The connection ends with the process.
+    Stop(u64),
+    /// Answered with a line that says what went wrong, or nothing.
+    Pause,
+    /// From the answer on it is a connection with the terminal server.
+    Session,
+}
+
+fn door_file(path: &Path) -> Result<PathBuf> {
+    let path = path.canonicalize()?;
+    let name = hex(&Sha256::digest(path.as_os_str().as_encoded_bytes()));
+    let dir = crate::private::data_dir()?.join("running");
+    Ok(dir.join(&name[..32]).with_extension("json"))
+}
+
+/// Shows that one knows the secret, without saying it: who listens there may be somebody else by
+/// now.
+fn proof(secret: &str, question: &str, who: &str) -> String {
+    hex(&Sha256::digest(format!("{who} {question} {secret}")))
+}
+
+fn question() -> String {
+    let mut bytes = [0; 32];
+    unkernel_rs::sandbox::fill_random(&mut bytes);
+    hex(&bytes)
+}
+
+fn read_line(stream: &mut impl Read) -> io::Result<String> {
+    let mut line = Vec::new();
+    // Not more than the line: what follows is for others.
+    let mut byte = [0];
+    while line.len() < MAX_LINE {
+        stream.read_exact(&mut byte)?;
+        match byte[0] {
+            b'\n' => return String::from_utf8(line).map_err(|_| io::ErrorKind::InvalidData.into()),
+            byte => line.push(byte),
+        }
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
+fn write_line(stream: &mut impl Write, line: &str) -> io::Result<()> {
+    stream.write_all(format!("{line}\n").as_bytes())
+}
+
+/// Connects to the terminal server, which is there soon after the start.
+pub fn connect(vm: &Vm) -> Result<VsockStream> {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        match vm.vsock_connect(PORT, Duration::from_secs(30)) {
+            Ok(stream) => return Ok(stream),
+            Err(e) if Instant::now() > end => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+/// The commands of others in the box.
+#[derive(Default)]
+struct Guests {
+    streams: Mutex<Streams>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Streams {
+    next: u64,
+    to: HashMap<u64, Arc<Mutex<VsockStream>>>,
+    /// No more are let in: the box is about to stop, and whoever comes starts it again.
+    closed: bool,
+}
+
+impl Guests {
+    fn signal(&self, signal: &str) {
+        let all: Vec<_> = self.streams.lock().unwrap().to.values().cloned().collect();
+        let Ok(frame) = frame(SIGNAL, 1, signal.as_bytes()) else {
+            return;
+        };
+        for stream in all {
+            let _ = stream.lock().unwrap().write_all(&frame);
+        }
+    }
+}
+
+/// Keeps the box as it is now and ends its run.
+pub type Pause = dyn Fn() -> Result<()> + Send + Sync;
+
+/// While there is one, others can get at the box.
+pub struct Host {
+    file: PathBuf,
+    guests: Arc<Guests>,
+}
+
+impl Host {
+    pub fn new(
+        path: &Path,
+        vm: Arc<Vm>,
+        info: Info,
+        events: Sender<Event>,
+        pause: Arc<Pause>,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let door = Door {
+            port: listener.local_addr()?.port(),
+            secret: question(),
+        };
+        let file = door_file(path)?;
+        let dir = file.parent().unwrap();
+        std::fs::create_dir_all(dir)?;
+        let mut new = tempfile::NamedTempFile::new_in(dir)?;
+        new.write_all(&serde_json::to_vec(&door)?)?;
+        new.persist(&file)?;
+        let guests = Arc::new(Guests::default());
+        let there = guests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (vm, info, events) = (vm.clone(), info.clone(), events.clone());
+                let (guests, pause) = (there.clone(), pause.clone());
+                let secret = door.secret.clone();
+                std::thread::spawn(move || {
+                    let _ = answer(stream, &secret, &vm, &info, &events, &guests, &*pause);
+                });
+            }
+        });
+        Ok(Self { file, guests })
+    }
+
+    /// Asks the commands of others to end, too.
+    pub fn stop(&self, grace: Duration) {
+        self.guests.signal("TERM");
+        // A shell with a terminal ends only with this.
+        self.guests.signal("HUP");
+        let guests = self.guests.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(grace);
+            guests.signal("KILL");
+        });
+    }
+
+    /// Waits for the commands of others, and lets no more in.
+    pub fn close(&self) {
+        let mut streams = self.guests.streams.lock().unwrap();
+        if !streams.to.is_empty() {
+            eprintln!("The box runs until the other commands in it have ended.");
+        }
+        while !streams.to.is_empty() {
+            streams = self.guests.changed.wait(streams).unwrap();
+        }
+        streams.closed = true;
+    }
+
+    /// Nobody needs to look for it any more.
+    pub fn forget(&self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
+fn answer(
+    mut stream: TcpStream,
+    secret: &str,
+    vm: &Vm,
+    info: &Info,
+    events: &Sender<Event>,
+    guests: &Guests,
+    pause: &Pause,
+) -> Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(PATIENCE))?;
+    let asked = read_line(&mut stream)?;
+    let ours = question();
+    let shown = proof(secret, &asked, "host");
+    write_line(&mut stream, &format!("{ours} {shown}"))?;
+    if read_line(&mut stream)? != proof(secret, &ours, "user") {
+        return Ok(());
+    }
+    let request = serde_json::from_str(&read_line(&mut stream)?)?;
+    if let Request::Session = request {
+        return pass(stream, vm, info, guests);
+    }
+    write_line(&mut stream, &serde_json::to_string(info)?)?;
+    stream.set_read_timeout(None)?;
+    if let Request::Stop(millis) = request {
+        let _ = events.send(Event::Stop("TERM", Duration::from_millis(millis)));
+        let _ = stream.read(&mut [0]);
+    } else if let Request::Pause = request {
+        let error = pause().err().map(|e| format!("{e:#}").replace('\n', " "));
+        write_line(&mut stream, &error.unwrap_or_default())?;
+        let _ = stream.read(&mut [0]);
+    }
+    Ok(())
+}
+
+/// Connects somebody with the terminal server.
+fn pass(mut stream: TcpStream, vm: &Vm, info: &Info, guests: &Guests) -> Result<()> {
+    let mut guest = connect(vm)?;
+    let to = Arc::new(Mutex::new(guest.clone()));
+    let id = {
+        let mut streams = guests.streams.lock().unwrap();
+        if streams.closed {
+            return Ok(());
+        }
+        streams.next += 1;
+        let id = streams.next;
+        streams.to.insert(id, to.clone());
+        id
+    };
+    let both = || -> Result<()> {
+        write_line(&mut stream, &serde_json::to_string(info)?)?;
+        stream.set_read_timeout(None)?;
+        let mut from = stream.try_clone()?;
+        std::thread::spawn(move || {
+            // Whole frames, as ours may come between them.
+            while let Ok((kind, flags, data)) = read_frame(&mut from) {
+                let sent = frame(kind, flags, &data)
+                    .is_ok_and(|frame| to.lock().unwrap().write_all(&frame).is_ok());
+                if !sent {
+                    break;
+                }
+            }
+            // Nobody is there any more, so the guest ends the command.
+            to.lock().unwrap().close();
+        });
+        io::copy(&mut guest, &mut stream)?;
+        Ok(())
+    };
+    let result = both();
+    guest.close();
+    let _ = stream.shutdown(Shutdown::Both);
+    guests.streams.lock().unwrap().to.remove(&id);
+    guests.changed.notify_all();
+    result
+}
+
+/// Asks the process that has the box. None if there is none that lets us in.
+fn ask(path: &Path, request: &Request) -> Result<Option<(TcpStream, Info)>> {
+    let Ok(door) = std::fs::read(door_file(path)?) else {
+        return Ok(None);
+    };
+    // One that was killed left it.
+    let try_it = || -> Result<(TcpStream, Info)> {
+        let door: Door = serde_json::from_slice(&door)?;
+        let address = (Ipv4Addr::LOCALHOST, door.port).into();
+        let mut stream = TcpStream::connect_timeout(&address, PATIENCE)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(PATIENCE))?;
+        let ours = question();
+        write_line(&mut stream, &ours)?;
+        let line = read_line(&mut stream)?;
+        let (asked, shown) = line
+            .split_once(' ')
+            .ok_or_else(|| format_err!("not a box"))?;
+        if shown != proof(&door.secret, &ours, "host") {
+            bail!("not this box");
+        }
+        write_line(&mut stream, &proof(&door.secret, asked, "user"))?;
+        write_line(&mut stream, &serde_json::to_string(request)?)?;
+        // The guest may be starting.
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let info = serde_json::from_str(&read_line(&mut stream)?)?;
+        stream.set_read_timeout(None)?;
+        Ok((stream, info))
+    };
+    Ok(try_it().ok())
+}
+
+pub fn status(path: &Path) -> Result<Option<Info>> {
+    Ok(ask(path, &Request::Status)?.map(|(_, info)| info))
+}
+
+pub fn session(path: &Path) -> Result<Option<(TcpStream, Info)>> {
+    ask(path, &Request::Session)
+}
+
+/// Whether it ran. It is paused when this returns.
+pub fn pause(path: &Path) -> Result<bool> {
+    let Some((mut stream, _)) = ask(path, &Request::Pause)? else {
+        return Ok(false);
+    };
+    let error = read_line(&mut stream).map_err(|_| format_err!("the box ended meanwhile"))?;
+    if !error.is_empty() {
+        bail!("{error}");
+    }
+    let _ = stream.read(&mut [0]);
+    Ok(true)
+}
+
+/// Whether it ran. It does not any more when this returns.
+pub fn stop(path: &Path, grace: Duration) -> Result<bool> {
+    let Some((mut stream, _)) = ask(path, &Request::Stop(grace.as_millis() as u64))? else {
+        return Ok(false);
+    };
+    // The guest needs some seconds of its own at most.
+    stream.set_read_timeout(Some(grace + Duration::from_secs(20)))?;
+    match stream.read(&mut [0]) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            bail!("{} does not stop", path.display())
+        }
+        _ => Ok(true),
+    }
+}

@@ -8,12 +8,12 @@ mod private;
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use unkernel_rs::cache::{
     DEFAULT_UNKERNEL_VERSION, KernelCacheMode, list_cached_distro_images,
     prepare_artifacts_for_cpus,
@@ -99,7 +99,7 @@ fn port(text: &str) -> Result<String, String> {
     unkernel_rs::PortForward::parse(text).map(|_| text.trim().to_string())
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 struct BoxArgs {
     /// Let it connect to this host and those under it (repeatable)
     #[arg(long = "allow-host", value_name = "HOST")]
@@ -119,6 +119,14 @@ struct BoxArgs {
 }
 
 impl BoxArgs {
+    fn is_some(&self) -> bool {
+        self.net
+            || !self.allow_hosts.is_empty()
+            || !self.publish.is_empty()
+            || self.mem.is_some()
+            || self.cpus.is_some()
+    }
+
     /// The settings with these on top.
     fn on(self, mut settings: boxes::Settings) -> boxes::Settings {
         let all = self.net.then(|| boxes::ALL_HOSTS.to_string());
@@ -539,12 +547,57 @@ enum Commands {
         /// Allow on this computer the hosts and ports a box from elsewhere wants
         #[arg(long)]
         trust: bool,
+        /// Start a paused box from its disk, without what it was doing
+        #[arg(long)]
+        anew: bool,
+        /// Give the command this variable, or that of this name here; it is not kept in the box (repeatable)
+        #[arg(short, long, value_name = "NAME[=VALUE]")]
+        env: Vec<String>,
+        /// A file with a NAME=VALUE in each line
+        #[arg(long, value_name = "FILE")]
+        env_file: Option<PathBuf>,
         /// Give what is piped into this to the command
         #[arg(short = 'i', long)]
         stdin: bool,
         /// Program and arguments, instead of a shell
         #[arg(trailing_var_arg = true)]
         cmd: Vec<String>,
+    },
+
+    /// Say whether a box runs, and how
+    Status {
+        file: PathBuf,
+        /// For other programs
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Ask the command of a box to end, and wait until the box has stopped
+    Stop {
+        file: PathBuf,
+        /// After so many seconds the command is ended by force [default: 8]
+        #[arg(short, long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(..=86400))]
+        timeout: Option<u64>,
+    },
+
+    /// Stop a box in the middle of its work, and keep that in its file: programs, memory and all
+    Pause { file: PathBuf },
+
+    /// Let a paused box go on where it was, here or on another computer
+    Resume {
+        file: PathBuf,
+        /// The folder of this computer for /work, if it had one [default: the current one]
+        #[arg(short, long, value_name = "DIR")]
+        work: Option<PathBuf>,
+        /// The box may only read the folder
+        #[arg(long)]
+        read_only: bool,
+        /// Allow it the hosts and ports it had without asking
+        #[arg(long)]
+        trust: bool,
+        /// Give what is piped into this to its command
+        #[arg(short = 'i', long)]
+        stdin: bool,
     },
 
     /// Keep a box as it is now under a name, inside its file, or list what was kept
@@ -555,6 +608,9 @@ enum Commands {
         /// Delete the one with this name; the box stays as it is
         #[arg(long, requires = "name")]
         delete: bool,
+        /// List them for other programs
+        #[arg(long, conflicts_with = "name")]
+        json: bool,
     },
 
     /// Make a box what it was at a snapshot; `before-restore` brings back what it is now
@@ -570,6 +626,9 @@ enum Commands {
         /// Delete the older backups of this box there, all but so many
         #[arg(long, value_name = "COUNT", requires = "place", value_parser = clap::value_parser!(u32).range(1..))]
         keep: Option<u32>,
+        /// Answer for other programs
+        #[arg(long)]
+        json: bool,
     },
 
     /// Get a box back from its backups: the newest one, or the one named
@@ -993,12 +1052,20 @@ fn default_cache_dir() -> PathBuf {
         .collect()
 }
 
+/// Whether the exit status is that of a command in the guest, so that our own errors need others.
+static RUNS_COMMAND: AtomicBool = AtomicBool::new(false);
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
-            eprintln!("pocketbox error: {e:#}");
-            ExitCode::from(1)
+            let text = format!("{e:#}");
+            eprintln!("pocketbox error: {text}");
+            ExitCode::from(if RUNS_COMMAND.load(Ordering::Relaxed) {
+                boxes::session::code_of(&text)
+            } else {
+                1
+            })
         }
     }
 }
@@ -1007,19 +1074,34 @@ fn run() -> Result<i32> {
     pocketbox_cpu::prefer();
     embedded::install();
     let mut args = pack::install(std::env::args_os().collect())?;
+    let runs = |args: &[std::ffi::OsString]| {
+        let runs =
+            |arg: &std::ffi::OsString| ["open", "resume", "exec", "shell"].iter().any(|c| arg == c);
+        RUNS_COMMAND.store(args.get(1).is_some_and(runs), Ordering::Relaxed);
+    };
+    runs(&args);
     // `pocketbox tools.qcow2` starts it.
     if let Some(file) = args.get(1).map(PathBuf::from) {
         let named = file.extension().is_some_and(|e| e == "qcow2");
         if named && !file.exists() {
+            RUNS_COMMAND.store(true, Ordering::Relaxed);
             let name = file.display();
             bail!("{name} is not there; `pocketbox new {name}` makes it");
         }
         // One in use cannot even be read on Windows: `open` has the message for that.
         if named || boxes::is_one(&file) {
             args.insert(1, "open".into());
+            runs(&args);
         }
     }
-    let cli = Cli::parse_from(args);
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(e) if e.use_stderr() && RUNS_COMMAND.load(Ordering::Relaxed) => {
+            e.print()?;
+            return Ok(125);
+        }
+        Err(e) => e.exit(),
+    };
     match cli.command {
         Commands::New { file, start, size } => {
             let vm = vm_args_of(&[])?;
@@ -1037,67 +1119,158 @@ fn run() -> Result<i32> {
             read_only,
             no_work,
             trust,
+            anew,
+            env,
+            env_file,
             stdin,
             cmd,
-        } => {
-            let work = match work {
-                _ if no_work => None,
-                Some(dir) => Some(dir),
-                None => {
-                    let dir = boxes::work_folder()?;
-                    if dir.is_none() {
-                        eprintln!(
-                            "This folder has more than a project in it, so the box does not see it. \
-                             `--work DIR` gives it one."
-                        );
-                    }
-                    dir
+        } => cmd_open(
+            &file,
+            Start {
+                start,
+                work,
+                read_only,
+                no_work,
+                trust,
+                anew,
+            },
+            boxes::session::Command {
+                program: cmd,
+                user,
+                cwd: None,
+                env: guest_env(&env, env_file.as_deref())?,
+                terminal: io::stdin().is_terminal() && io::stdout().is_terminal(),
+                stdin,
+            },
+        ),
+        Commands::Pause { file } => {
+            let end = Instant::now() + Duration::from_secs(3);
+            while !boxes::control::pause(&file)? {
+                if !boxes::is_busy(&file)? {
+                    bail!("{} is not running", file.display());
                 }
-            };
-            let open = boxes::Open::new(&file)?;
-            if trust {
-                open.trust()?;
+                if Instant::now() > end {
+                    bail!("{} is in use, but not by a run of yours", file.display());
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            open.check_network(&file)?;
-            let mut vm = vm_args_of(&start.on(open.settings.clone()).args())?;
-            let cwd = work.is_some().then(|| "/work".to_string());
-            if let Some(dir) = work {
-                vm.work = Some(MountSpec {
-                    host_path: dir,
-                    guest_path: "/work".into(),
-                    read_only,
-                    copy_on_write: false,
-                });
-            }
-            use std::io::IsTerminal;
-            let code = if io::stdin().is_terminal() && io::stdout().is_terminal() {
-                cmd_shell(vm, user, cwd, cmd)
-            } else if cmd.is_empty() {
-                bail!("a shell needs a terminal; give a command to run")
-            } else {
-                // Until it ends: a month is as good as no limit.
-                let limit = 30 * 24 * 3600 * 1000;
-                cmd_exec(
-                    vm,
-                    user,
-                    cwd,
-                    vec![],
-                    limit,
-                    stdin,
-                    false,
-                    false,
-                    false,
-                    cmd,
-                )
-            };
-            open.close()?;
-            code
+            Ok(0)
         }
-        Commands::Snapshot { file, name, delete } => {
+        Commands::Resume {
+            file,
+            work,
+            read_only,
+            trust,
+            stdin,
+        } => {
+            if boxes::is_busy(&file)? {
+                bail!("{} is running already, or in use", file.display());
+            }
+            if boxes::paused(&file)?.is_none() {
+                bail!("{} is not paused", file.display());
+            }
+            cmd_open(
+                &file,
+                Start {
+                    start: BoxArgs::default(),
+                    work,
+                    read_only,
+                    no_work: false,
+                    trust,
+                    anew: false,
+                },
+                boxes::session::Command {
+                    program: vec![],
+                    user: None,
+                    cwd: None,
+                    env: vec![],
+                    terminal: io::stdin().is_terminal() && io::stdout().is_terminal(),
+                    stdin,
+                },
+            )
+        }
+        Commands::Status { file, json } => {
+            let info = boxes::control::status(&file)?;
+            // Something else can have it: a snapshot or a backup, or another user.
+            let busy = info.is_some() || boxes::is_busy(&file)?;
+            let paused = if busy { None } else { boxes::paused(&file)? };
+            if json {
+                let state = match (&info, &paused) {
+                    (Some(_), _) => "running",
+                    (_, Some(_)) => "paused",
+                    _ if busy => "busy",
+                    _ => "stopped",
+                };
+                let mut said = serde_json::json!({ "state": state });
+                if let (Some(info), Some(said)) = (info, said.as_object_mut()) {
+                    let since = SystemTime::UNIX_EPOCH + Duration::from_secs(info.since);
+                    if let serde_json::Value::Object(info) = serde_json::to_value(info)? {
+                        said.extend(info);
+                    }
+                    said.insert("since".into(), boxes::backup::iso(since).into());
+                }
+                if let Some(paused) = paused {
+                    let since = SystemTime::UNIX_EPOCH + Duration::from_secs(paused.since);
+                    said["since"] = boxes::backup::iso(since).into();
+                    said["command"] = paused.command.into();
+                }
+                println!("{said}");
+            } else if let Some(paused) = paused {
+                let since = SystemTime::UNIX_EPOCH + Duration::from_secs(paused.since);
+                println!("paused    {}", ago(since));
+                println!("command   {}", shown(&paused.command));
+            } else if let Some(info) = info {
+                let since = SystemTime::UNIX_EPOCH + Duration::from_secs(info.since);
+                let list = |list: &[String]| match list {
+                    [] => "none".to_string(),
+                    list => list.join(", ").escape_debug().to_string(),
+                };
+                println!("running   started {}, process {}", ago(since), info.pid);
+                println!("command   {}", shown(&info.command));
+                println!(
+                    "/work     {}",
+                    info.work.map_or("none".into(), |w| w.display().to_string())
+                );
+                println!("ports     {}", list(&info.publish));
+                println!("hosts     {}", list(&info.allow_hosts));
+            } else {
+                println!("{}", if busy { "busy" } else { "stopped" });
+            }
+            Ok(0)
+        }
+        Commands::Stop { file, timeout } => {
+            let grace = timeout.map_or(boxes::session::GRACE, Duration::from_secs);
+            let end = Instant::now() + Duration::from_secs(3);
+            while !boxes::control::stop(&file, grace)? {
+                if !boxes::is_busy(&file)? {
+                    eprintln!("{} is not running", file.display());
+                    break;
+                }
+                // It may be starting.
+                if Instant::now() > end {
+                    bail!("{} is in use, but not by a run of yours", file.display());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(0)
+        }
+        Commands::Snapshot {
+            file,
+            name,
+            delete,
+            json,
+        } => {
             let open = boxes::Open::new(&file)?;
             match name {
                 Some(name) if delete => open.delete_snapshot(&name)?,
                 Some(name) => open.snapshot(&name)?,
+                None if json => {
+                    let list = open.snapshots();
+                    let list = list.iter().map(|s| {
+                        serde_json::json!({ "name": s.name, "made": boxes::backup::iso(s.made) })
+                    });
+                    println!("{}", list.collect::<serde_json::Value>());
+                }
                 None => {
                     for snapshot in open.snapshots() {
                         // A name from elsewhere could move the cursor.
@@ -1119,18 +1292,39 @@ fn run() -> Result<i32> {
             );
             Ok(0)
         }
-        Commands::Backup { file, place, keep } => {
+        Commands::Backup {
+            file,
+            place,
+            keep,
+            json,
+        } => {
             let mb = |bytes: u64| bytes.div_ceil(1_000_000);
             if let Some(place) = place {
                 let keep = keep.map(|count| count as usize);
                 let (to, size, sent) = boxes::backup::make(file.as_ref(), &place, keep)?;
-                eprintln!("{} MB, {} MB of it sent", mb(size), mb(sent));
-                println!("{to}");
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "backup": to, "size": size, "sent": sent })
+                    );
+                } else {
+                    eprintln!("{} MB, {} MB of it sent", mb(size), mb(sent));
+                    println!("{to}");
+                }
             } else if file.ends_with(".qcow2") {
                 bail!("say where to: `pocketbox backup {file} FOLDER` or `… s3://BUCKET/PATH`");
             } else {
                 let place = file.trim_end_matches('/');
-                for backup in boxes::backup::list(place)? {
+                let list = boxes::backup::list(place)?;
+                if json {
+                    let list = list.iter().map(|b| {
+                        let name = format!("{place}/{}", b.name);
+                        serde_json::json!({ "backup": name, "size": b.size, "made": b.made() })
+                    });
+                    println!("{}", list.collect::<serde_json::Value>());
+                    return Ok(0);
+                }
+                for backup in list {
                     println!("{place}/{}  {} MB", backup.name, mb(backup.size));
                 }
             }
@@ -1159,7 +1353,7 @@ fn run() -> Result<i32> {
             if trust || settings != before {
                 if !trust {
                     // What stays of a box from elsewhere.
-                    open.check_network(&file)?;
+                    open.check_network(&file, &open.settings)?;
                 }
                 open.settings = settings;
                 open.save()?;
@@ -1663,8 +1857,339 @@ fn cmd_pack(
     pack::run(vm.to_vm_config()?, options)
 }
 
+/// The variables for the guest: NAME=VALUE, or NAME for the one we have, which others cannot see
+/// in the list of processes.
+fn guest_env(list: &[String], file: Option<&std::path::Path>) -> Result<Vec<(String, String)>> {
+    let mut env = Vec::new();
+    if let Some(file) = file {
+        let text = std::fs::read_to_string(file)
+            .map_err(|e| wasmtime::format_err!("{}: {e}", file.display()))?;
+        for (i, line) in text.lines().enumerate() {
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((name, value)) = line.split_once('=').filter(|(name, _)| !name.is_empty())
+            else {
+                // Not what is in it: it may be a secret.
+                bail!("{}: line {} is not NAME=VALUE", file.display(), i + 1);
+            };
+            env.push((name.into(), value.into()));
+        }
+    }
+    for text in list {
+        let (name, value) = match text.split_once('=') {
+            Some((name, value)) => (name, value.to_string()),
+            None => match std::env::var(text) {
+                Ok(value) => (&text[..], value),
+                Err(_) => bail!("there is no variable {text} to give to the box"),
+            },
+        };
+        if name.is_empty() {
+            bail!("--env needs NAME=VALUE");
+        }
+        env.push((name.into(), value));
+    }
+    Ok(env)
+}
+
+/// What counts when a box starts, and not for one that runs.
+struct Start {
+    start: BoxArgs,
+    work: Option<PathBuf>,
+    read_only: bool,
+    no_work: bool,
+    trust: bool,
+    anew: bool,
+}
+
+fn cmd_open(
+    file: &std::path::Path,
+    start: Start,
+    mut command: boxes::session::Command,
+) -> Result<i32> {
+    use boxes::{control, session};
+    let check_terminal = |command: &session::Command| {
+        if command.program.is_empty() && !command.terminal {
+            bail!("a shell needs a terminal; give a command to run");
+        }
+        Ok(())
+    };
+    // What happens until the command is there is not forgotten.
+    let (sender, events) = session::events();
+    let end = Instant::now() + Duration::from_secs(3);
+    let open = loop {
+        match boxes::Open::new(file) {
+            Ok(open) => break open,
+            Err(e) if e.downcast_ref::<boxes::Busy>().is_some() => {
+                if let Some((stream, info)) = control::session(file)? {
+                    if start.start.is_some()
+                        || start.work.is_some()
+                        || start.read_only
+                        || start.anew
+                    {
+                        bail!(
+                            "{} is running already, and what it may use is said when it starts: \
+                             stop it first",
+                            file.display()
+                        );
+                    }
+                    if let Some(work) = info.work.filter(|_| !start.no_work) {
+                        if std::env::current_dir().ok().as_ref() != Some(&work) {
+                            eprintln!("It is running already, with {} at /work.", work.display());
+                        }
+                        command.cwd = Some("/work".into());
+                    }
+                    check_terminal(&command)?;
+                    let _raw = command.terminal.then(RawModeGuard::enter);
+                    let line = Arc::new(session::Line::new(stream, Default::default()));
+                    session::start(&line, &command, terminal_size)?;
+                    return session::run(line, &command, events, terminal_size);
+                }
+                // It may be about to start, or to end.
+                if Instant::now() > end {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let paused = open.memory.info()?;
+    let paused = if start.anew { None } else { paused };
+    if let Some(info) = &paused {
+        info.check().map_err(|e| {
+            let file = file.display();
+            wasmtime::format_err!(
+                "{file}: {e}; `pocketbox open --anew {file}` starts it without what it was doing"
+            )
+        })?;
+        if !command.program.is_empty() || start.start.is_some() {
+            bail!(
+                "{0} is paused: `pocketbox resume {0}` lets it go on as it was, and \
+                 `pocketbox open --anew {0}` starts it without what it was doing",
+                file.display()
+            );
+        }
+        if info.terminal && !command.terminal {
+            bail!("it was paused with a program for a terminal, which it needs to go on");
+        }
+        command.program.clone_from(&info.command);
+        command.terminal = info.terminal;
+    } else {
+        check_terminal(&command)?;
+    }
+    let had_work = paused.as_ref().map(|info| info.work);
+    let work = match start.work {
+        _ if start.no_work && had_work == Some(true) => {
+            bail!("it was paused with a folder at /work, which it needs to go on")
+        }
+        _ if start.no_work => None,
+        Some(dir) => Some(std::path::absolute(dir)?),
+        None if had_work == Some(false) => None,
+        None => {
+            let dir = boxes::work_folder()?;
+            if dir.is_none() && had_work.is_some() {
+                bail!("it was paused with a folder at /work: `--work DIR` says which one it gets");
+            }
+            if dir.is_none() {
+                eprintln!(
+                    "This folder has more than a project in it, so the box does not see it. \
+                     `--work DIR` gives it one."
+                );
+            }
+            dir
+        }
+    };
+    let mut settings = start.start.on(open.settings.clone());
+    if let Some(info) = &paused {
+        settings.mem = info.mem;
+        settings.cpus = info.cpus;
+        settings.allow_hosts.clone_from(&info.allow_hosts);
+        settings.publish.clone_from(&info.publish);
+    }
+    // What is said now for one run is allowed by that.
+    let wanted = if paused.is_some() {
+        &settings
+    } else {
+        &open.settings
+    };
+    if start.trust {
+        open.trust(wanted)?;
+    }
+    open.check_network(file, wanted)?;
+    let mut vm = vm_args_of(&settings.args())?;
+    if let Some(dir) = &work {
+        command.cwd = Some("/work".into());
+        vm.work = Some(MountSpec {
+            host_path: dir.clone(),
+            guest_path: "/work".into(),
+            read_only: start.read_only,
+            copy_on_write: false,
+        });
+    }
+    let (vm, line) = if paused.is_some() {
+        let (rest, snapshot) = open.memory.read(&vm.to_vm_config()?)?;
+        let vm = snapshot.restore_with_options(RestoreOptions::new())?;
+        let Some(stream) = vm.take_kept() else {
+            bail!("its memory is damaged: there is no command");
+        };
+        // The guest's clock stood still.
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let now = format!("@{}", now.unwrap_or_default().as_secs());
+        let mut clock = ExecOptions::new("date", ["-s", &now]);
+        clock.user = Some("root".into());
+        vm.exec(&clock)?;
+        (Arc::new(vm), Arc::new(session::Line::new(stream, rest)))
+    } else {
+        let vm = Arc::new(vm.boot()?);
+        let line = session::Line::new(control::connect(&vm)?, Default::default());
+        (vm, Arc::new(line))
+    };
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let since = since.unwrap_or_default().as_secs();
+    let info = control::Info {
+        pid: std::process::id(),
+        since,
+        command: command.program.clone(),
+        work: work.clone(),
+        allow_hosts: settings.allow_hosts.clone(),
+        publish: settings.publish.clone(),
+    };
+    let open = Arc::new(open);
+    let pause = {
+        let info = boxes::paused::Info {
+            version: boxes::paused::Info::version(),
+            engine: pocketbox_cpu::enabled(),
+            since,
+            command: command.program.clone(),
+            terminal: command.terminal,
+            work: work.is_some(),
+            mem: settings.mem,
+            cpus: settings.cpus,
+            allow_hosts: settings.allow_hosts.clone(),
+            publish: settings.publish.clone(),
+        };
+        let (vm, line, open, one) = (vm.clone(), line.clone(), open.clone(), Mutex::new(()));
+        move || {
+            let _one = one.lock().unwrap();
+            pause_box(&vm, &line, &open, info.clone(), &settings)
+        }
+    };
+    let host = control::Host::new(file, vm.clone(), info, sender, Arc::new(pause))?;
+    let host = Arc::new(host);
+    let over = Arc::new(AtomicBool::new(false));
+    let (to_command, command_events) = std::sync::mpsc::channel();
+    {
+        let (host, over) = (host.clone(), over.clone());
+        std::thread::spawn(move || {
+            for event in events {
+                // Ctrl+C is for our command, while there is one.
+                if let session::Event::Stop(signal, grace) = &event
+                    && (*signal != "INT" || over.load(Ordering::SeqCst))
+                {
+                    host.stop(*grace);
+                }
+                let _ = to_command.send(event);
+            }
+        });
+    }
+    let resumed = paused.is_some();
+    let result = (|| {
+        let _raw = command.terminal.then(RawModeGuard::enter);
+        if resumed {
+            session::go_on(&line, &command, terminal_size)?;
+        } else {
+            session::start(&line, &command, terminal_size)?;
+        }
+        // It runs: nobody can want to go back to then.
+        open.memory.free()?;
+        session::run(line.clone(), &command, command_events, terminal_size)
+    })();
+    over.store(true, Ordering::SeqCst);
+    let result = if line.has_left() {
+        // A program for a terminal leaves the cursor anywhere.
+        let line = if command.terminal { "\n" } else { "" };
+        eprintln!(
+            "{line}Paused; `pocketbox resume {}` lets it go on.",
+            file.display()
+        );
+        Ok(PAUSED)
+    } else {
+        host.close();
+        result
+    };
+    vm.shutdown();
+    open.close()?;
+    host.forget();
+    result
+}
+
+/// The exit status of a run that was paused: as if a signal had stopped it (SIGSTOP).
+const PAUSED: i32 = 128 + 19;
+
+/// Keeps the box as it is now in its file, and ends the VM. If that fails, the box goes on.
+fn pause_box(
+    vm: &Vm,
+    line: &boxes::session::Line<unkernel_rs::VsockStream>,
+    open: &boxes::Open,
+    mut info: boxes::paused::Info,
+    settings: &boxes::Settings,
+) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !line.is_running() {
+        if Instant::now() > end {
+            bail!("it has no command that could go on");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // If it never goes on, this is what is left.
+    let mut sync = ExecOptions::new("sync", Vec::<String>::new());
+    sync.user = Some("root".into());
+    vm.exec(&sync)?;
+    // It may go on with what it was given for one run.
+    open.trust(settings)?;
+    loop {
+        let mut frozen = vm.freeze()?;
+        let kept = line.hold().and_then(|rest| {
+            frozen.keep(&line.stream)?;
+            Ok(rest)
+        });
+        let rest = match kept {
+            Ok(rest) => rest,
+            Err(e) => {
+                line.release();
+                drop(frozen);
+                // A moment later it may be done with what it is at.
+                if Instant::now() > end {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+        };
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        info.since = now.unwrap_or_default().as_secs();
+        let written = open.memory.write(&info, &rest, &frozen.snapshot);
+        if written.is_ok() {
+            line.leave();
+            frozen.stop();
+        } else {
+            line.release();
+        }
+        return written;
+    }
+}
+
+/// A command for the terminal, which it must not control.
+fn shown(command: &[String]) -> String {
+    match &command.join(" ")[..] {
+        "" => "a shell".into(),
+        command => command.escape_debug().to_string(),
+    }
+}
+
 /// How long ago that was, in the largest unit that fits.
-fn ago(time: std::time::SystemTime) -> String {
+fn ago(time: SystemTime) -> String {
     let seconds = time.elapsed().map_or(0, |t| t.as_secs());
     for (unit, name) in [(86400, "day"), (3600, "hour"), (60, "minute")] {
         let count = seconds / unit;

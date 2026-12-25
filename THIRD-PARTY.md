@@ -9,13 +9,14 @@ Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and w
 - `host.rs`, `monitor.rs`, `cache.rs`: calls to `pocketbox-cpu`
 - `embedded.rs`, `cache.rs`, `host.rs`: a guest the program carries itself, with a kernel for any processor the engine runs on
 - `disk.rs`, `embedded.rs`, `host.rs`: a root disk that is not a file
-- `net.rs`: connections to published ports are taken at once instead of every 15 ms, asked for again soon when the guest had no room, and wait instead of being dropped when there are too many
+- `net.rs`: connections to published ports are taken at once instead of every 15 ms, asked for again soon when the guest had no room, and wait instead of being dropped when there are too many, and end an older connection the guest still has with the same port
 - `disk.rs`, `embedded.rs`, `host.rs`: a data disk the program brings itself, and what new disks are made from
 - `disk.rs`, `host.rs`, `lib.rs`: a second writable disk, with a label of its own
 - `kwtty.rs`, `host.rs`: command output as it arrives
 - `fs9p.rs`: no links that lead out of a shared folder by another link or by a move
 - `host.rs`: the CPUs are gone before the memory
 - `host.rs`: shutdown without waiting for the guest's init
+- `host.rs`, `host/frozen.rs`, `vsock.rs`, `vsock/saved.rs`, `fs9p.rs`, `fs9p/saved.rs`, `limits.rs`, `lib.rs`: a guest stands still where its memory was taken, and goes on elsewhere with its connections and mounts
 - `Cargo.toml`: the dependency, and no profile, which belongs to the workspace
 
 `src/main.rs` of pocketbox began as its command line, used under its MIT licence.

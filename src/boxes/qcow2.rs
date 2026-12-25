@@ -31,6 +31,9 @@ const COUNTS: u64 = CLUSTER / 2;
 const HEADER: usize = 104;
 const MAX_SIZE: u64 = 8 << 40;
 
+/// How many tables there can be for what is after the end of the disk: for 4 GiB.
+const AFTER: u64 = 8;
+
 const MAX_SNAPSHOTS: usize = 1000;
 /// An entry of the list of snapshots, without its names.
 const SNAPSHOT: usize = 56;
@@ -153,14 +156,33 @@ fn read_table(file: &File, at: u64, entries: usize) -> io::Result<Box<[u64]>> {
     Ok((0..entries).map(|i| be64(&bytes, i * 8)).collect())
 }
 
+/// Another process has the file.
+#[derive(Debug)]
+pub struct Busy(String);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is in use by another run; try again after it", self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// Whether another process has the file.
+pub fn is_busy(path: &Path) -> Result<bool> {
+    let file = File::options().read(true).write(true).open(path)?;
+    let busy = matches!(file.try_lock(), Err(TryLockError::WouldBlock));
+    if !busy {
+        let _ = file.unlock();
+    }
+    Ok(busy)
+}
+
 fn lock(file: &File, path: &Path) -> Result<()> {
     match file.try_lock() {
         Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => {
-            bail!(
-                "{} is in use by another run; try again after it",
-                path.display()
-            )
+            Err(wasmtime::Error::new(Busy(path.display().to_string())))
         }
         Err(TryLockError::Error(e)) => bail!("{}: {e}", path.display()),
     }
@@ -180,7 +202,7 @@ impl Qcow2 {
             .open(path)
             .map_err(|e| format_err!("{}: {e}", path.display()))?;
         lock(&file, path)?;
-        let tables = size.div_ceil(SPAN);
+        let tables = size.div_ceil(SPAN) + AFTER;
         let mut header = [0; HEADER];
         header[..4].copy_from_slice(MAGIC);
         for (at, value) in [(4, 3), (20, BITS), (36, tables as u32), (96, 4)] {
@@ -349,6 +371,7 @@ impl Qcow2 {
         };
         self.file.sync_data()?;
         let mut header = state.header;
+        header[36..40].copy_from_slice(&(state.tables.len() as u32).to_be_bytes());
         header[40..48].copy_from_slice(&l1_at.to_be_bytes());
         header[60..64].copy_from_slice(&(list.len() as u32).to_be_bytes());
         header[64..72].copy_from_slice(&at.to_be_bytes());
@@ -359,6 +382,81 @@ impl Qcow2 {
         Ok(())
     }
 
+    /// Whether this is on the disk.
+    fn inside(&self, off: u64, len: u64) -> io::Result<()> {
+        match off.checked_add(len) {
+            Some(end) if end <= self.size => Ok(()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "outside the disk",
+            )),
+        }
+    }
+
+    /// The first byte a table after those of the disk leads to, and the end of what they can.
+    fn after(&self) -> (u64, u64) {
+        let start = self.size.next_multiple_of(SPAN);
+        let end = self.state.read().unwrap().tables.len() as u64 * SPAN;
+        (start, end)
+    }
+
+    /// Makes sure that there can be something after the end of the disk.
+    pub fn reserve_after(&self) -> Result<()> {
+        let tables = self.size.div_ceil(SPAN) + AFTER;
+        self.flush()?;
+        let state = &mut *self.state.write().unwrap();
+        let old = state.tables.len() as u64;
+        if old >= tables {
+            return Ok(());
+        }
+        // The first tables have whole clusters, and room in the last one.
+        let clusters = |tables: u64| (tables * 8).div_ceil(CLUSTER);
+        if clusters(old) != clusters(tables) {
+            bail!("its disk is too large for that");
+        }
+        let zeros = vec![0; ((tables - old) * 8) as usize];
+        for l1 in [state.l1_at]
+            .into_iter()
+            .chain(state.snapshots.iter().map(|s| s.l1_at))
+        {
+            write_all(&self.file, &zeros, l1 + old * 8)?;
+        }
+        state.tables.resize_with(tables as usize, || None);
+        self.switch(state, &state.snapshots.clone(), state.l1_at)
+    }
+
+    /// Whether there may be something after the end of the disk.
+    pub fn has_after(&self) -> bool {
+        let first = self.size.div_ceil(SPAN) as usize;
+        let state = self.state.read().unwrap();
+        state.tables[first..]
+            .iter()
+            .flatten()
+            .any(|table| table.entries.iter().any(|e| *e != 0))
+    }
+
+    pub fn read_after(&self, dst: &mut [u8], off: u64) -> io::Result<()> {
+        let (start, end) = self.after();
+        dst.fill(0);
+        let count = (end.saturating_sub(start).saturating_sub(off)).min(dst.len() as u64);
+        self.read_places(&mut dst[..count as usize], start + off)
+    }
+
+    pub fn write_after(&self, src: &[u8], off: u64) -> io::Result<()> {
+        let (start, end) = self.after();
+        if start + off + src.len() as u64 > end {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.write_places(src, start + off)
+    }
+
+    /// Forgets the first bytes of it, or with 0 all.
+    pub fn drop_after(&self, len: u64) -> io::Result<()> {
+        let (start, end) = self.after();
+        let len = if len == 0 { end - start } else { len };
+        self.drop_range(start, len, |_, _| Ok(()))
+    }
+
     /// Calls `each` with the parts of a range that are in one cluster: which, where in it, and
     /// which bytes of the range.
     fn parts(
@@ -367,15 +465,6 @@ impl Qcow2 {
         len: usize,
         mut each: impl FnMut(u64, u64, std::ops::Range<usize>) -> io::Result<()>,
     ) -> io::Result<()> {
-        if off
-            .checked_add(len as u64)
-            .is_none_or(|end| end > self.size)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "outside the disk",
-            ));
-        }
         let mut done = 0;
         while done < len {
             let at = off + done as u64;
@@ -451,6 +540,36 @@ impl Qcow2 {
         Ok((state.end - 1) * CLUSTER)
     }
 
+    fn read_places(&self, dst: &mut [u8], off: u64) -> io::Result<()> {
+        let state = self.state.read().unwrap();
+        self.parts(off, dst.len(), |cluster, at, part| {
+            let dst = &mut dst[part];
+            match state.place(cluster) {
+                Some(place) => read_or_zeros(&self.file, dst, place + at),
+                None => {
+                    dst.fill(0);
+                    Ok(())
+                }
+            }
+        })
+    }
+
+    fn write_places(&self, src: &[u8], off: u64) -> io::Result<()> {
+        if !self.writable {
+            return Err(io::ErrorKind::ReadOnlyFilesystem.into());
+        }
+        self.parts(off, src.len(), |cluster, at, part| {
+            {
+                // Held during the write, so that the place is not given to other data meanwhile.
+                let state = self.state.read().unwrap();
+                if let Some(place) = state.own_place(cluster) {
+                    return write_all(&self.file, &src[part], place + at);
+                }
+            }
+            self.write_new(cluster, at, &src[part])
+        })
+    }
+
     /// Makes the whole clusters of the range read as zeros without a place in the file, and gives
     /// the others to `rest`.
     fn drop_range(
@@ -459,10 +578,7 @@ impl Qcow2 {
         len: u64,
         mut rest: impl FnMut(u64, u64) -> io::Result<()>,
     ) -> io::Result<()> {
-        let end = off
-            .checked_add(len)
-            .filter(|&end| end <= self.size)
-            .ok_or(io::ErrorKind::InvalidInput)?;
+        let end = off + len;
         let mut at = off;
         while at < end {
             let count = (end - at).min(CLUSTER - at % CLUSTER);
@@ -681,7 +797,7 @@ impl State {
             || size > MAX_SIZE
             || !size.is_multiple_of(512)
             || entries < size.div_ceil(SPAN)
-            || entries > MAX_SIZE / SPAN
+            || entries > MAX_SIZE / SPAN + AFTER
         {
             bail!("is damaged: size");
         }
@@ -815,33 +931,13 @@ impl Image for Qcow2 {
     }
 
     fn read_at(&self, dst: &mut [u8], off: u64) -> io::Result<()> {
-        let state = self.state.read().unwrap();
-        self.parts(off, dst.len(), |cluster, at, part| {
-            let dst = &mut dst[part];
-            match state.place(cluster) {
-                Some(place) => read_or_zeros(&self.file, dst, place + at),
-                None => {
-                    dst.fill(0);
-                    Ok(())
-                }
-            }
-        })
+        self.inside(off, dst.len() as u64)?;
+        self.read_places(dst, off)
     }
 
     fn write_at(&self, src: &[u8], off: u64) -> io::Result<()> {
-        if !self.writable {
-            return Err(io::ErrorKind::ReadOnlyFilesystem.into());
-        }
-        self.parts(off, src.len(), |cluster, at, part| {
-            {
-                // Held during the write, so that the place is not given to other data meanwhile.
-                let state = self.state.read().unwrap();
-                if let Some(place) = state.own_place(cluster) {
-                    return write_all(&self.file, &src[part], place + at);
-                }
-            }
-            self.write_new(cluster, at, &src[part])
-        })
+        self.inside(off, src.len() as u64)?;
+        self.write_places(src, off)
     }
 
     fn flush(&self) -> io::Result<()> {
@@ -873,12 +969,14 @@ impl Image for Qcow2 {
     }
 
     fn write_zeroes(&self, off: u64, len: u64) -> io::Result<()> {
+        self.inside(off, len)?;
         self.drop_range(off, len, |at, count| {
             self.write_at(&vec![0; count as usize], at)
         })
     }
 
     fn discard(&self, off: u64, len: u64) -> io::Result<()> {
+        self.inside(off, len)?;
         self.drop_range(off, len, |_, _| Ok(()))
     }
 }
@@ -890,8 +988,12 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     /// The file as another program would check it: by its counts, not by our state.
-    fn check(path: &Path) {
-        let b = std::fs::read(path).unwrap();
+    fn check(disk: &Qcow2, path: &Path) {
+        use std::io::{Read, Seek};
+        // Windows lets nobody read a locked file but through what has locked it.
+        let (mut file, mut b) = (&disk.file, Vec::new());
+        file.rewind().unwrap();
+        file.read_to_end(&mut b).unwrap();
         assert_eq!(be64(&b, 72), 0, "dirty");
         let (l1, entries) = (be64(&b, 40) as usize, be32(&b, 36) as usize);
         let counts_at = be64(&b, 48) as usize;
@@ -1003,7 +1105,7 @@ mod tests {
             // Every other time as if the program had been killed.
             if round % 2 == 0 {
                 disk.close().unwrap();
-                check(&path);
+                check(&disk, &path);
             } else {
                 disk.flush().unwrap();
             }
@@ -1014,12 +1116,53 @@ mod tests {
         }
         disk.write_zeroes(0, size).unwrap();
         disk.close().unwrap();
-        check(&path);
+        check(&disk, &path);
         drop(disk);
         // Emptied, it gets small again.
-        Qcow2::open(&path, true).unwrap().close().unwrap();
-        check(&path);
+        let disk = Qcow2::open(&path, true).unwrap();
+        disk.close().unwrap();
+        check(&disk, &path);
         assert!(std::fs::metadata(&path).unwrap().len() < MIB);
+    }
+
+    #[test]
+    fn has_room_after_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.qcow2");
+        let disk = Qcow2::create(&path, 8 * MIB).unwrap();
+        disk.write_at(&[1; 4096], 8 * MIB - 4096).unwrap();
+        let mut some = vec![7; 4096];
+        disk.read_after(&mut some, 0).unwrap();
+        assert!(!disk.has_after() && some == [0; 4096]);
+        disk.reserve_after().unwrap();
+        let after: Vec<u8> = (0..3 * MIB).map(|i| (i % 251) as u8).collect();
+        disk.write_after(&after, 0).unwrap();
+        disk.write_after(&after, SPAN).unwrap();
+        // The disk itself ends where it did.
+        assert_eq!(disk.size(), 8 * MIB);
+        assert!(disk.write_at(&some, 8 * MIB).is_err());
+        let id = disk.snapshot("one").unwrap();
+        disk.drop_after(CLUSTER).unwrap();
+        let mut all = vec![1; after.len()];
+        disk.read_after(&mut all, 0).unwrap();
+        let first = CLUSTER as usize;
+        assert!(all[..first].iter().all(|b| *b == 0) && all[first..] == after[first..]);
+        disk.drop_after(0).unwrap();
+        assert!(!disk.has_after());
+        disk.close().unwrap();
+        check(&disk, &path);
+        drop(disk);
+        // The snapshot has it as well.
+        let disk = Qcow2::open(&path, true).unwrap();
+        disk.restore(&id).unwrap();
+        for at in [0, SPAN] {
+            disk.read_after(&mut all, at).unwrap();
+            assert!(all == after);
+        }
+        disk.read_at(&mut some, 8 * MIB - 4096).unwrap();
+        assert!(some == [1; 4096]);
+        disk.close().unwrap();
+        check(&disk, &path);
     }
 
     #[test]
@@ -1076,7 +1219,7 @@ mod tests {
             assert!(look(&disk) == plain, "round {round}");
             if round % 3 == 0 {
                 disk.close().unwrap();
-                check(&path);
+                check(&disk, &path);
             } else {
                 disk.flush().unwrap();
             }
@@ -1096,14 +1239,14 @@ mod tests {
             disk.delete(id).unwrap();
         }
         disk.close().unwrap();
-        check(&path);
+        check(&disk, &path);
         // What was free is used again: the file does not grow.
         let len = std::fs::metadata(&path).unwrap().len();
         drop(disk);
         let disk = Qcow2::open(&path, true).unwrap();
         disk.write_at(&vec![5; 8 * MIB as usize], 0).unwrap();
         disk.close().unwrap();
-        check(&path);
+        check(&disk, &path);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
     }
 
@@ -1130,7 +1273,7 @@ mod tests {
             assert!(block.iter().all(|b| *b == i as u8 % 8 + 1), "block {i}");
         }
         disk.close().unwrap();
-        check(&path);
+        check(disk, &path);
     }
 
     #[test]

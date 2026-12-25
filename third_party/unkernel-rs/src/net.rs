@@ -2352,6 +2352,22 @@ impl NetStack {
                         &[],
                     );
                     start_inbound_rx = c.stream.as_ref().and_then(|s| s.try_clone().ok());
+                } else if (flags & (TCP_SYN | TCP_ACK)) == TCP_ACK && ack != c.snd_nxt {
+                    // The guest still has an older connection with this port, as after it was
+                    // resumed: end that, and ask again.
+                    let key = c.key;
+                    self.send_tcp_raw(
+                        key.dst_ip,
+                        key.dst_port,
+                        key.gport,
+                        ack,
+                        0,
+                        TCP_RST,
+                        0,
+                        &[],
+                        &[],
+                    );
+                    self.send_syn_locked(&mut c);
                 }
             } else if (flags & TCP_SYN) != 0 {
                 if c.state == TcpState::SynRcvd {

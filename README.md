@@ -67,14 +67,28 @@ cp tools.qcow2 backup.qcow2                  # when it is not running
   ```
 
   To S3 goes only what changed since the last backup from the same computer, if the storage can copy the rest itself. `--keep 7` deletes the older ones of this box there. The box must not be running meanwhile. Keys and region are those of the AWS tools (`AWS_ACCESS_KEY_ID` and so on, `~/.aws`, or the role of an EC2 machine or container; not a login with SSO by itself), and `AWS_ENDPOINT_URL` is for other storage with the same interface. Nothing is encrypted by pocketbox: whoever can read the bucket can read the box, logins too, so keep it private and let the storage encrypt. An upload that was killed leaves parts behind that cost money: a lifecycle rule of the bucket can delete them.
-- Different boxes run at the same time, one box once at a time.
+- Different boxes run at the same time. A command for one that runs already goes into it, beside the others: to look at the logs of a server, for example. It gets the memory, network and `/work` the box was started with. The box runs until the last command in it has ended.
+- `pocketbox status tools.qcow2` says whether it runs, since when and with what. `pocketbox stop tools.qcow2` asks the commands in it to end (`SIGTERM`), ends them by force after 8 seconds or those of `--timeout`, and returns when the file is complete.
+- A box can stop in the middle of its work and go on later, here or on another computer:
+
+  ```sh
+  pocketbox pause tools.qcow2                        # programs, memory and all go into the file
+  scp tools.qcow2 other:                             # with the folder it had at /work, if it needs that
+  pocketbox resume tools.qcow2 -w project            # there; everything goes on where it was
+  ```
+
+  What goes along is the command the box was started with, and all it has started; commands that were sent into the box later end. `/work` is not in the file: a file the box had open there goes on if the folder given with `resume` has it, and is gone for it if not. Connections to other computers break, as with a cable that was pulled for long, and servers in the box take new ones again. The command that was running here ends with status 147, and what it had written until then is out. A program for a terminal needs one to go on.
+
+  The other computer needs a pocketbox with the same kernel. If there is none, `pocketbox open --anew tools.qcow2` starts the box from its disk, without what it was doing. The file grows by the memory in use, compressed, and has in it whatever was there, **keys given with `-e` too**. Snapshots and backups of a paused box have the memory as well, so they can go on, too; once a box goes on, the memory is gone from it. Two copies of one paused box both go on, and do the same things twice.
+- `-e NAME=VALUE` gives a command a variable, `-e NAME` the one of that name here, so that a key is not in the list of processes, and `--env-file FILE` those in a file. They are not kept in the box, unless a program in it writes them down or the box is paused.
 - It has no network but for the hosts it was given, with `new`, for good with `pocketbox set tools.qcow2 --allow-host NAME`, or for one run with `pocketbox tools.qcow2 --allow-host NAME …`. Options go before the command. On another computer a box has to be allowed its hosts again: it asks, or start it with `pocketbox open --trust tools.qcow2`.
 - It can be a server: after `pocketbox set web.qcow2 -p 8080:80`, port 8080 of this computer leads to port 80 in the box while `pocketbox web.qcow2 ./server` runs. Only this computer gets there; with `-p 0.0.0.0:8080:80` others do too. TCP over IPv4 only, up to 256 connections at once, and one with nothing said for two minutes is closed. Another computer has to allow the ports as it has to allow the hosts.
 - `-w DIR` gives it another folder, `--read-only` lets it only read, `--no-work` gives none. The home directory as a whole is not given unless named.
 - `-i` hands on what is piped in.
 - An executable with tools makes boxes that have them: `./devbox --pocketbox new tools.qcow2`.
+- For services and schedulers: on `SIGTERM`, as systemd, Docker and Kubernetes send it, the commands in the box are asked to end as with `stop`; give it 15 seconds. The exit status is that of the command, 128 and the number of the signal that ended it, 127 if there is none of that name, 126 if it cannot be run, and 125 if pocketbox itself had an error. `status`, `snapshot`, `backup` have `--json`, and `set` prints it anyway.
 - If it is killed, what the guest had synced is there at the next start.
-- The file is qcow2 with a GUID partition table: `qemu-img` can check and convert it, and the data is an ext4 file system. The kernel is in pocketbox, so other programs cannot boot it. Files that are compressed, encrypted, based on others or have snapshots with memory are refused.
+- The file is qcow2 with a GUID partition table: `qemu-img` can check and convert it, and the data is an ext4 file system. The kernel is in pocketbox, so other programs cannot boot it. Files that are compressed, encrypted, based on others or have snapshots with memory of other programs are refused. A pocketbox opens the boxes of older ones; an older one says so if it cannot open a newer box.
 
 ## Making an executable
 

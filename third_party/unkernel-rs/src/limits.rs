@@ -57,6 +57,9 @@ impl FrameQueue {
         self.bytes -= frame.len();
         Some(frame)
     }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Vec<u8>> {
+        self.frames.iter()
+    }
     pub(crate) fn clear(&mut self) {
         self.frames.clear();
         self.bytes = 0;

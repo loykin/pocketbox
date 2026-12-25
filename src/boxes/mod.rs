@@ -2,11 +2,14 @@
 //! starts, the Linux it was made from, which stays as it is, and a file system with all changes.
 
 pub mod backup;
+pub mod control;
 mod parts;
+pub mod paused;
 mod qcow2;
 mod s3;
+pub mod session;
 
-pub use qcow2::is_one;
+pub use qcow2::{Busy, is_busy, is_one};
 
 use parts::{MARGIN, Part};
 use qcow2::{Qcow2, Snapshot};
@@ -23,9 +26,12 @@ const NAMES: [&str; 3] = ["pocketbox-settings", "pocketbox-linux", "pocketbox-da
 const SETTINGS_SIZE: u64 = 1 << 20;
 
 /// How a box starts. The guest cannot get at it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Settings {
+    /// How the box is made, for later versions of this program. The first ones did not say it.
+    #[serde(default = "format")]
+    pub format: u32,
     #[serde(default)]
     pub mem: Option<u32>,
     #[serde(default)]
@@ -42,6 +48,24 @@ pub const BEFORE_RESTORE: &str = "before-restore";
 
 /// Among the hosts: all of them.
 pub const ALL_HOSTS: &str = "*";
+
+const FORMAT: u32 = 1;
+
+fn format() -> u32 {
+    FORMAT
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            format: FORMAT,
+            mem: None,
+            cpus: None,
+            allow_hosts: Vec::new(),
+            publish: Vec::new(),
+        }
+    }
+}
 
 impl Settings {
     /// As options of a VM.
@@ -69,6 +93,8 @@ pub struct Open {
     id: String,
     settings_at: u64,
     pub settings: Settings,
+    /// Of the guest, if it was paused.
+    pub memory: Arc<paused::Memory>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -145,6 +171,11 @@ fn write_settings(disk: &Qcow2, at: u64, settings: &Settings) -> Result<()> {
     Ok(())
 }
 
+/// What a box that does not run was doing when it was paused, if it was.
+pub fn paused(path: &Path) -> Result<Option<paused::Info>> {
+    paused::Memory::new(Arc::new(Qcow2::open(path, false)?)).info()
+}
+
 impl Open {
     pub fn new(path: &Path) -> Result<Self> {
         let disk = Arc::new(Qcow2::open(path, true)?);
@@ -153,8 +184,13 @@ impl Open {
         let mut text = vec![0; (settings.end - settings.start).min(SETTINGS_SIZE) as usize];
         disk.read_at(&mut text, settings.start)?;
         let end = text.iter().position(|b| *b == 0).unwrap_or(text.len());
-        let parsed = serde_json::from_slice(&text[..end])
-            .map_err(|e| wrong(format_err!("its settings are damaged: {e}")))?;
+        let damaged = |e| wrong(format_err!("its settings are damaged: {e}"));
+        let text: serde_json::Value = serde_json::from_slice(&text[..end]).map_err(damaged)?;
+        if text["format"].as_u64().is_some_and(|f| f > FORMAT.into()) {
+            let newer = "it was made or changed by a newer pocketbox, which it needs";
+            return Err(wrong(format_err!("{newer}")));
+        }
+        let parsed = serde_json::from_value(text).map_err(damaged)?;
         let part = |range, writable| -> Arc<dyn Image> {
             Arc::new(Part {
                 disk: disk.clone(),
@@ -163,11 +199,17 @@ impl Open {
             })
         };
         provide_root(part(linux, false));
-        provide_data(Arc::new(disk.file()?), part(data, true));
+        let memory = Arc::new(paused::Memory::new(disk.clone()));
+        let data = paused::Data {
+            part: part(data, true),
+            memory: memory.clone(),
+        };
+        provide_data(Arc::new(disk.file()?), Arc::new(data));
         Ok(Self {
             id: hex(&id),
             settings_at: settings.start,
             settings: parsed,
+            memory,
             disk,
         })
     }
@@ -178,16 +220,22 @@ impl Open {
         grant(&self.id, &self.settings.wants())
     }
 
-    /// The user of this computer wants it to have what it asks for.
-    pub fn trust(&self) -> Result<()> {
-        grant(&self.id, &self.settings.wants())
+    /// The user of this computer wants it to have what `settings` ask for, too.
+    pub fn trust(&self, settings: &Settings) -> Result<()> {
+        let mut all = grants()?.remove(&self.id).unwrap_or_default();
+        for want in settings.wants() {
+            if !all.contains(&want) {
+                all.push(want);
+            }
+        }
+        grant(&self.id, &all)
     }
 
     /// Asks before a box that was not made on this computer gets to the network: whoever made it,
     /// or a guest that could write to its file, may have put anything into it.
-    pub fn check_network(&self, path: &Path) -> Result<()> {
+    pub fn check_network(&self, path: &Path, settings: &Settings) -> Result<()> {
         let granted = grants()?.remove(&self.id).unwrap_or_default();
-        let wanted = &self.settings.wants();
+        let wanted = &settings.wants();
         let new: Vec<_> = wanted.iter().filter(|h| !granted.contains(h)).collect();
         if new.is_empty() {
             return Ok(());
@@ -210,7 +258,7 @@ impl Open {
                 "not allowed; `pocketbox set {name} --no-hosts --no-ports` makes it a box without network"
             );
         }
-        grant(&self.id, wanted)
+        self.trust(settings)
     }
 
     /// The snapshots, the oldest first.

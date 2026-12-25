@@ -3,6 +3,8 @@
 //! Exports host directories to the Linux guest via `/usr/bin/kwbox 9p <export> <guest_path> [ro]`
 //! using directory-relative operations rooted at an open export handle. Read-only mounts enforce `EROFS`.
 
+mod saved;
+
 use crate::kwtty::{ExecOptions, exec_subprocess};
 use crate::limits::{WorkerPermit, Workers};
 use crate::monitor::{ApprovalKind, AuditEvent, Monitor, is_sensitive_path, now_unix_ms};
@@ -10,6 +12,7 @@ use crate::vsock::{VsockHost, VsockStream};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_tempfile::cap_std::fs::{Dir, Metadata, OpenOptions};
 use ring::rand::{SecureRandom, SystemRandom};
+pub(crate) use saved::SavedMount;
 use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -18,7 +21,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::{Result, bail, format_err};
 
@@ -1718,6 +1721,10 @@ pub struct P9Server {
     exports: Mutex<HashMap<String, Arc<ExportSpec>>>,
     next_id: Mutex<u32>,
     monitor: Option<Arc<Monitor>>,
+    /// By the guest's port.
+    #[allow(clippy::type_complexity)]
+    sessions: Mutex<Vec<(u32, Weak<Mutex<P9ConnSession>>)>>,
+    held: AtomicBool,
 }
 
 impl P9Server {
@@ -1728,6 +1735,8 @@ impl P9Server {
             exports: Mutex::new(HashMap::new()),
             next_id: Mutex::new(0),
             monitor,
+            sessions: Mutex::default(),
+            held: AtomicBool::new(false),
         });
         let srv = server.clone();
         vsock.listen_with_limit(P9_VSOCK_PORT, MAX_P9_CONNS, move |stream| {
@@ -1978,19 +1987,37 @@ impl P9Server {
             stream.reset();
             return;
         };
-        let mut unattached_permit = Some(unattached_permit);
-        let attach_deadline = Instant::now() + P9_PREATTACH_TIMEOUT;
-        let mut preattach_frames = 0usize;
-        let mut session = P9ConnSession {
+        let session = P9ConnSession {
             open_files: self.open_files.clone(),
             msize: DEFAULT_MSIZE,
             export: None,
             fids: HashMap::new(),
             monitor: self.monitor.clone(),
+            inodes: Arc::default(),
         };
+        self.serve(
+            stream,
+            Arc::new(Mutex::new(session)),
+            Some(unattached_permit),
+        );
+    }
+
+    fn serve(
+        &self,
+        stream: VsockStream,
+        session: Arc<Mutex<P9ConnSession>>,
+        mut unattached_permit: Option<WorkerPermit>,
+    ) {
+        let attach_deadline = Instant::now() + P9_PREATTACH_TIMEOUT;
+        let mut preattach_frames = 0usize;
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.retain(|(_, session)| session.strong_count() > 0);
+            sessions.push((stream.ports().1, Arc::downgrade(&session)));
+        }
 
         loop {
-            let attached = session.export.is_some();
+            let attached = session.lock().unwrap().export.is_some();
             if !attached && preattach_frames >= P9_MAX_PREATTACH_FRAMES {
                 break;
             }
@@ -2000,6 +2027,19 @@ impl P9Server {
             } else {
                 attach_deadline
             });
+            if stream.wait_readable(deadline).is_err() {
+                break;
+            }
+            // Had until the answer is out: whoever has it finds nothing half done.
+            let mut session = session.lock().unwrap();
+            if self.held.load(Ordering::SeqCst) {
+                drop(session);
+                if stream.is_closed() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
             if stream.read_exact_deadline(&mut len_buf, deadline).is_err() {
                 break;
             }
@@ -2093,6 +2133,7 @@ struct P9ConnSession {
     export: Option<Arc<ExportSpec>>,
     fids: HashMap<u32, FidState>,
     monitor: Option<Arc<Monitor>>,
+    inodes: Arc<saved::Inodes>,
 }
 
 impl P9ConnSession {
@@ -3774,6 +3815,10 @@ fn create_symlink(target: &str, path: &EntryPath) -> std::result::Result<(), u32
 }
 
 fn meta_ino(meta: &Metadata, rel_path: &Path) -> u64 {
+    saved::known_ino(host_ino(meta, rel_path))
+}
+
+fn host_ino(meta: &Metadata, rel_path: &Path) -> u64 {
     #[cfg(unix)]
     {
         use cap_tempfile::cap_std::fs::MetadataExt;
@@ -4272,6 +4317,7 @@ mod tests {
             export: None,
             fids: HashMap::new(),
             monitor,
+            inodes: Arc::default(),
         }
     }
 

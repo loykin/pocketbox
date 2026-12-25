@@ -47,6 +47,17 @@ pub fn utc(time: SystemTime) -> (String, String) {
     )
 }
 
+/// As 2026-12-25T13:45:01Z.
+pub fn iso(time: SystemTime) -> String {
+    let (day, time) = utc(time);
+    iso_of(&day, &time)
+}
+
+fn iso_of(day: &str, time: &str) -> String {
+    let (y, m, d) = (&day[..4], &day[4..6], &day[6..]);
+    format!("{y}-{m}-{d}T{}:{}:{}Z", &time[..2], &time[2..4], &time[4..])
+}
+
 pub struct Backup {
     /// The file or the object without what is before it: the time and the start of the box's id.
     pub name: String,
@@ -67,6 +78,10 @@ impl Backup {
             size,
             etag,
         })
+    }
+
+    pub fn made(&self) -> String {
+        iso_of(&self.name[..8], &self.name[9..15])
     }
 
     fn id(&self) -> &str {

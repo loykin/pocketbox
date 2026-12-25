@@ -2,6 +2,8 @@
 //! WASI, block disk, atomic IRQ delivery, `vsock`, `kwtty`, `9p2000.L`, Cranelift guest JIT,
 //! `StoreLimits`, `epoch_interruption`, and optional Landlock self-sandboxing.
 
+mod frozen;
+
 use crate::cache::{
     DEFAULT_UNKERNEL_VERSION, KernelCacheMode, default_cache_dir, prepare_artifacts_for_cpus,
 };
@@ -26,6 +28,7 @@ use crate::switch::SwitchAttachment;
 use crate::tls_inspect::{MitmCa, VmiTlsContext};
 use crate::vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 use crate::vsock::VsockHost;
+pub use frozen::{Frozen, Links};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
@@ -615,6 +618,8 @@ struct PortableRamHeader {
     run_meta: Vec<(u64, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     data_disk_identity: Option<DiskIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    links: Option<Links>,
 }
 
 impl PortableRamHeader {
@@ -740,6 +745,7 @@ pub struct RamSnapshot {
     pub monotonic_ns: u64,
     pub vsock_init: Option<(u32, u32)>,
     pub pages: Vec<(u64, Vec<u8>)>,
+    links: Option<Links>,
 }
 
 impl std::fmt::Debug for RamSnapshot {
@@ -774,6 +780,7 @@ impl RamSnapshot {
             monotonic_ns: 0,
             vsock_init: None,
             pages,
+            links: None,
         }
     }
 
@@ -838,15 +845,7 @@ impl RamSnapshot {
         self.save_archive(path.as_ref(), true)
     }
 
-    fn save_archive(&self, path: &std::path::Path, uncompressed: bool) -> Result<()> {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
+    fn header(&self) -> Result<Vec<u8>> {
         let header = PortableRamHeader {
             no_disk_cache: self.base_config.no_disk_cache,
             cpus: self.base_config.cpus,
@@ -859,6 +858,7 @@ impl RamSnapshot {
             bundle_file: self.base_config.bundle_file.clone(),
             vmi_offsets: self.vmi_offsets,
             data_disk_identity: self.data_disk_identity.clone(),
+            links: self.links.clone(),
             run_meta: self.pages.iter().map(|(off, b)| (*off, b.len())).collect(),
         };
         header.validate_pages()?;
@@ -866,6 +866,19 @@ impl RamSnapshot {
         if header_bytes.len() > MAX_RAM_HEADER_BYTES {
             bail!("RAM snapshot header exceeds format limit");
         }
+        Ok(header_bytes)
+    }
+
+    fn save_archive(&self, path: &std::path::Path, uncompressed: bool) -> Result<()> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let header_bytes = self.header()?;
         let f = std::fs::File::create(path)
             .with_context(|| format!("create RAM snapshot file {}", path.display()))?;
         let writer = std::io::BufWriter::new(f);
@@ -1044,6 +1057,7 @@ impl RamSnapshot {
             monotonic_ns: header.monotonic_ns,
             vsock_init: header.vsock_init,
             pages,
+            links: header.links,
         })
     }
 }
@@ -1210,6 +1224,8 @@ struct VmState {
     vm_deadline: Option<Instant>,
     ram_restore: bool,
     pending_snapshot: Mutex<Option<mpsc::SyncSender<Result<CapturedRam>>>>,
+    /// Until the other side is dropped, the guest stays where its memory was taken.
+    snapshot_hold: Mutex<Option<mpsc::Receiver<()>>>,
 
     // Exported linear-memory address of `wasm_host_irqs` (0 until boot instance attaches)
     irq_addr: AtomicUsize,
@@ -1820,11 +1836,11 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
          blocker: i64,
          free_map: i64,
          free_bits: i64|
-         -> i32 {
+         -> Result<i32> {
             let vm = &caller.data().vm;
             let tx = vm.pending_snapshot.lock().unwrap().take();
             let Some(tx) = tx else {
-                return 0;
+                return Ok(0);
             };
             if result != 0 {
                 let mut blocker_name = String::new();
@@ -1838,7 +1854,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     "snapshot park failed (errno={}, blocker={blocker_name:?})",
                     -i64::from(result)
                 )));
-                return 0;
+                return Ok(0);
             }
 
             const PAGE_SIZE: usize = 4096;
@@ -1885,7 +1901,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     Ok(identity) => Some(identity),
                     Err(err) => {
                         let _ = tx.send(Err(err.context("fingerprint RAM checkpoint data disk")));
-                        return 0;
+                        return Ok(0);
                     }
                 }
             } else {
@@ -1897,7 +1913,14 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 monotonic_ns: vm.monotonic_ns(),
                 pages,
             }));
-            0
+            let hold = vm.snapshot_hold.lock().unwrap().take();
+            if let Some(hold) = hold {
+                let _ = hold.recv();
+                if vm.exited.load(Ordering::SeqCst) {
+                    bail!("vm_exited");
+                }
+            }
+            Ok(0)
         },
     )?;
     linker.func_wrap(
@@ -2107,7 +2130,10 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     linker.func_wrap(
         "unkernel",
         "wasm_driver_vsock_keep",
-        |_: i32, _: i32| -> i32 { 0 },
+        |caller: Caller<'_, TaskStore>, guest_port: i32, host_port: i32| -> i32 {
+            let vsock = caller.data().vm.vsock.lock().unwrap().clone();
+            vsock.is_some_and(|v| v.has(guest_port as u32, host_port as u32)) as i32
+        },
     )?;
 
     // 5. Cranelift guest JIT (kw_host_jit_*)
@@ -3187,6 +3213,7 @@ pub struct Vm {
     boot_config: VmConfig,
     sandbox_status: SandboxStatus,
     timings: BootTimings,
+    kept: Mutex<Option<crate::vsock::VsockStream>>,
 }
 
 impl Vm {
@@ -3467,6 +3494,7 @@ impl Vm {
             vm_deadline,
             ram_restore: ram_restore.is_some(),
             pending_snapshot: Mutex::new(None),
+            snapshot_hold: Mutex::new(None),
             irq_addr: AtomicUsize::new(0),
             cpus: (0..cfg.cpus)
                 .map(|id| {
@@ -3709,6 +3737,12 @@ impl Vm {
         }
 
         let p9 = P9Server::attach(&vsock, Some(monitor.clone()));
+        // Before the guest runs, which would find its connections gone.
+        let links = ram_restore.and_then(|snap| snap.links.as_ref());
+        let kept = match links {
+            Some(links) => links.restore(&vsock, &p9, &cfg.mounts)?,
+            None => None,
+        };
 
         // Apply optional Linux Landlock self-sandboxing inside a dedicated per-VM worker-spawner
         // thread so all vCPU/boot/epoch workers inherit confinement while leaving the caller thread
@@ -3891,6 +3925,9 @@ impl Vm {
 
         // Mount configured host directories via 9P2000.L over vsock (including :cow overlays)
         for (index, m) in cfg.mounts.iter().enumerate() {
+            if links.is_some_and(|links| links.has(m)) {
+                continue;
+            }
             let want = m.guest_path.trim_end_matches('/');
             let snap = cfg
                 .workspace_snapshots
@@ -3958,6 +3995,7 @@ impl Vm {
             boot_config,
             sandbox_status,
             timings,
+            kept: Mutex::new(kept),
         })
     }
 
@@ -4052,6 +4090,10 @@ impl Vm {
     /// Preserves guest `tmpfs`, `/tmp/*`, installed packages in RAM, running processes, and
     /// monotonic clock. Only non-free 4 KiB pages are copied (~3–5 MiB compressed).
     pub fn ram_snapshot(&self) -> Result<RamSnapshot> {
+        Ok(self.capture(false)?.0)
+    }
+
+    fn capture(&self, hold: bool) -> Result<(RamSnapshot, mpsc::Sender<()>)> {
         if self.state.exited.load(Ordering::SeqCst) {
             bail!("cannot take RAM snapshot: VM has already exited");
         }
@@ -4062,12 +4104,14 @@ impl Vm {
                 bail!("VM exited while taking RAM snapshot");
             }
             let (tx, rx) = mpsc::sync_channel(1);
+            let (hold_tx, hold_rx) = mpsc::channel();
             {
                 let mut slot = self.state.pending_snapshot.lock().unwrap();
                 if slot.is_some() {
                     bail!("another RAM snapshot is already in progress");
                 }
                 *slot = Some(tx);
+                *self.state.snapshot_hold.lock().unwrap() = hold.then_some(hold_rx);
             }
             self.state
                 .set_irq_bits(IRQ_SNAPSHOT_BIT | IRQ_DROP_CACHES_BIT);
@@ -4077,7 +4121,7 @@ impl Vm {
                 .min(Duration::from_secs(5));
             match rx.recv_timeout(wait) {
                 Ok(Ok(captured)) => {
-                    return Ok(RamSnapshot {
+                    let snapshot = RamSnapshot {
                         base_config: self.boot_config.clone(),
                         data_disk_identity: captured.data_disk_identity,
                         vmi_offsets: self.vmi.offsets(),
@@ -4085,7 +4129,9 @@ impl Vm {
                         monotonic_ns: captured.monotonic_ns,
                         vsock_init: self.vsock.driver_params(),
                         pages: captured.pages,
-                    });
+                        links: None,
+                    };
+                    return Ok((snapshot, hold_tx));
                 }
                 Ok(Err(e)) => {
                     last_err = e;
@@ -4686,6 +4732,7 @@ mod tests {
             memory_bytes: 48 << 20,
             monotonic_ns: 0,
             vsock_init: None,
+            links: None,
             pages: Vec::new(),
         }
     }
@@ -4932,6 +4979,7 @@ mod tests {
             memory_bytes: 48 << 20,
             monotonic_ns: 0,
             vsock_init: None,
+            links: None,
             pages: vec![(0, vec![7; PAGE_BYTES])],
         };
         snap.save(&path)?;
@@ -5287,6 +5335,7 @@ mod tests {
             memory_bytes: 512 << 20,
             monotonic_ns: 0,
             vsock_init: None,
+            links: None,
             pages: vec![(0, vec![1; PAGE_BYTES])],
         };
         snap.save(&path)?;
@@ -5336,6 +5385,7 @@ mod tests {
             vm_deadline: None,
             ram_restore: false,
             pending_snapshot: Mutex::new(None),
+            snapshot_hold: Mutex::new(None),
             irq_addr: AtomicUsize::new(0),
             cpus: Vec::new(),
             switches: AtomicI32::new(0),
