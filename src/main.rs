@@ -1683,7 +1683,7 @@ impl Drop for RawModeGuard {
 }
 
 #[cfg(windows)]
-use windows_console::RawModeGuard;
+use windows_console::{RawModeGuard, terminal_size};
 
 #[cfg(windows)]
 mod windows_console {
@@ -1701,6 +1701,34 @@ mod windows_console {
     unsafe extern "system" {
         fn GetConsoleMode(handle: RawHandle, mode: *mut u32) -> i32;
         fn SetConsoleMode(handle: RawHandle, mode: u32) -> i32;
+        fn GetConsoleScreenBufferInfo(handle: RawHandle, info: *mut ScreenBufferInfo) -> i32;
+    }
+
+    /// CONSOLE_SCREEN_BUFFER_INFO
+    #[repr(C)]
+    #[derive(Default)]
+    struct ScreenBufferInfo {
+        size: [i16; 2],
+        cursor: [i16; 2],
+        attributes: u16,
+        /// Left, top, right and bottom of what is seen, all inside it.
+        window: [i16; 4],
+        largest: [i16; 2],
+    }
+
+    pub(super) fn terminal_size() -> (u16, u16) {
+        let mut info = ScreenBufferInfo::default();
+        // SAFETY: it writes one of these, or fails if the output is not a console.
+        let known =
+            unsafe { GetConsoleScreenBufferInfo(io::stdout().as_raw_handle(), &mut info) } != 0;
+        let [left, top, right, bottom] = info.window.map(i32::from);
+        match (
+            u16::try_from(right - left + 1),
+            u16::try_from(bottom - top + 1),
+        ) {
+            (Ok(columns @ 1..), Ok(rows @ 1..)) if known => (columns, rows),
+            _ => (80, 24),
+        }
     }
 
     pub(super) struct RawModeGuard {
@@ -1771,7 +1799,7 @@ fn terminal_size() -> (u16, u16) {
     (80, 24)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn terminal_size() -> (u16, u16) {
     (80, 24)
 }
@@ -1915,7 +1943,7 @@ fn cmd_open(
         Ok(())
     };
     // What happens until the command is there is not forgotten.
-    let (sender, events) = session::events();
+    let (sender, events) = session::events(terminal_size);
     let end = Instant::now() + Duration::from_secs(3);
     let open = loop {
         match boxes::Open::new(file) {

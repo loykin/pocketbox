@@ -155,6 +155,8 @@ pocketbox pack --into pocketbox-linux-x64 -o devbox-linux
 | Windows and Linux on x64 | Works in the CI, not yet tried on other machines. Uses the JIT, which needs AVX2 (most PCs since 2015); without it the slower one of the library runs |
 | Linux and Windows on arm64 | Not tested, and only the slower JIT of the library |
 
+The Linux inside is arm64 on every host, so that a box is the same everywhere: programs for it have to be built for arm64 Linux, or be packages of Alpine, which has them. On x64 hosts they are translated, which is slower than the hypervisor of a Mac.
+
 The isolation has had a review by the project itself, and none by anyone else: [docs/isolation.md](docs/isolation.md) says what it covers and what it does not.
 
 ## Building

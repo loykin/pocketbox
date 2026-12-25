@@ -433,10 +433,10 @@ pub fn code_of(error: &str) -> u8 {
 }
 
 /// From here on, what would end this process comes as events. If they do not help, the third
-/// time it ends as it would have.
-pub fn events() -> (Sender<Event>, Receiver<Event>) {
+/// time it ends as it would have. `size` is that of the terminal.
+pub fn events(size: fn() -> (u16, u16)) -> (Sender<Event>, Receiver<Event>) {
     let (sender, receiver) = channel();
-    system::listen(sender.clone());
+    system::listen(sender.clone(), size);
     (sender, receiver)
 }
 
@@ -444,7 +444,7 @@ pub fn events() -> (Sender<Event>, Receiver<Event>) {
 mod system {
     use super::{Event, GRACE, Sender};
 
-    pub fn listen(sender: Sender<Event>) {
+    pub fn listen(sender: Sender<Event>, _size: fn() -> (u16, u16)) {
         // SAFETY: only valid signals, and a set and an action that are initialised.
         let set = unsafe {
             let mut set: libc::sigset_t = std::mem::zeroed();
@@ -493,6 +493,7 @@ mod system {
     use super::{Event, GRACE, Sender};
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -519,10 +520,22 @@ mod system {
         1
     }
 
-    pub fn listen(sender: Sender<Event>) {
-        if SENDER.set(sender).is_ok() {
+    pub fn listen(sender: Sender<Event>, size: fn() -> (u16, u16)) {
+        if SENDER.set(sender.clone()).is_ok() {
             // SAFETY: the handler is there as long as the process.
             unsafe { SetConsoleCtrlHandler(handle, 1) };
         }
+        // Windows says so only among the keys, which are read as text.
+        std::thread::spawn(move || {
+            let mut last = size();
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let now = size();
+                if now != last && sender.send(Event::Resize).is_err() {
+                    return;
+                }
+                last = now;
+            }
+        });
     }
 }
