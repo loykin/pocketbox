@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 250" width="680" role="img" aria-labelledby="t" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" text-anchor="middle">
+  <title id="t">How pocketbox runs a Linux program</title>
+  <style>
+    text { fill: #1f2328; font-size: 11px; }
+    .ln { stroke: #1f2328; stroke-opacity: .5; fill: none; }
+    .head { fill: #1f2328; fill-opacity: .5; }
+    .process { fill: none; stroke: #64748b; stroke-opacity: .7; stroke-dasharray: 4 3; }
+    .box { fill: #64748b; fill-opacity: .12; stroke: #64748b; stroke-opacity: .7; }
+    .core { fill: #0d9488; fill-opacity: .14; stroke: #0d9488; }
+    .way { fill: #ffffff; fill-opacity: .7; stroke: #0d9488; stroke-dasharray: 3 2; }
+    .sub { font-size: 8.5px; fill-opacity: .75; }
+    .left { text-anchor: start; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e6edf3; }
+      .ln { stroke: #e6edf3; }
+      .head { fill: #e6edf3; }
+      .way { fill: #0d1117; }
+    }
+  </style>
+
+  <rect class="process" x="3" y="3" width="334" height="187" rx="6"/>
+  <text class="sub left" x="12" y="16">pocketbox: one process</text>
+
+  <rect class="box" x="12" y="23" width="316" height="30" rx="5"/>
+  <text x="170" y="36">Linux program</text>
+  <text class="sub" x="170" y="47">arm64 machine code, as it is</text>
+
+  <path class="ln" d="M87 53 V74 M253 53 V74 M253 116 V130 M87 180 V204 M253 180 V204"/>
+  <path class="head" d="M84 73 h6 l-3 5z M250 73 h6 l-3 5z M250 129 h6 l-3 5z M84 203 h6 l-3 5z M250 203 h6 l-3 5z"/>
+  <text class="sub left" x="93" y="68">its own instructions</text>
+  <text class="sub left" x="259" y="68">system calls</text>
+
+  <!-- Green is what pocketbox has made itself -->
+  <rect class="core" x="12" y="78" width="150" height="102" rx="6"/>
+  <text x="87" y="93" font-weight="600">Engine (pocketbox)</text>
+  <text class="sub" x="87" y="105">one of the two</text>
+  <rect class="way" x="18" y="113" width="66" height="60" rx="4"/>
+  <text x="51" y="130">Hypervisor</text>
+  <text class="sub" x="51" y="146">runs as is</text>
+  <text class="sub" x="51" y="160">macOS only</text>
+  <rect class="way" x="90" y="113" width="66" height="60" rx="4"/>
+  <text x="123" y="130">JIT</text>
+  <text class="sub" x="123" y="146">translates</text>
+  <text class="sub" x="123" y="160">any system</text>
+
+  <rect class="box" x="178" y="78" width="150" height="38" rx="5"/>
+  <text x="253" y="94">Linux kernel (unkernel)</text>
+  <text class="sub" x="253" y="107">Wasm, compiled ahead of time</text>
+
+  <rect class="box" x="178" y="134" width="150" height="46" rx="5"/>
+  <text x="253" y="154">Devices (unkernel-rs)</text>
+  <text class="sub" x="253" y="168">disk · network · shared folders</text>
+
+  <rect class="box" x="12" y="208" width="150" height="38" rx="5"/>
+  <text x="87" y="224">Processor</text>
+  <text class="sub" x="87" y="237">arm64 or x64</text>
+  <rect class="box" x="178" y="208" width="150" height="38" rx="5"/>
+  <text x="253" y="224">Files and sockets</text>
+  <text class="sub" x="253" y="237">macOS · Windows · Linux</text>
+</svg>

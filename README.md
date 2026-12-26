@@ -13,6 +13,12 @@ pocketbox shell
 
 The guest reaches only the folders mounted for it and the hosts allowed to it; by default that is none.
 
+![A Linux program in the one process of pocketbox. Its own instructions go through the engine, a hypervisor or a JIT, to the processor. Its system calls go to the Linux kernel, on to the virtual devices, and to files and sockets of the host.](docs/assets/architecture.svg)
+
+Programs run on the engine of pocketbox and not as WebAssembly. Only the kernel is that, compiled to machine code ahead of time, and it works when a program asks it for something.
+
+Green is our own work, as are the boxes, their backups and the making of executables below. The kernel is from [unkernel](https://github.com/pithings/unkernel), and the virtual machine around it with its devices from [unkernel-rs](https://github.com/NJannasch/unkernel-rs), with [changes](THIRD-PARTY.md).
+
 ## Download
 
 A [release](https://github.com/loykin/pocketbox/releases) has one file for each system: `pocketbox-windows-x64.exe`, `pocketbox-linux-x64` (glibc 2.35 or newer) and `pocketbox-macos-arm64`. On macOS and Linux:
