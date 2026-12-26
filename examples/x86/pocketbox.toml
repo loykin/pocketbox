@@ -1,0 +1,8 @@
+# Runs programs for x86-64 Linux without a network: see ../README.md
+output = "x86box"
+# The Linux inside has a script that gets what a program for another processor needs. It looks at
+# byte 18 of the program for the processor; 0x3e, 076 in octal, is x86-64.
+run = ["(head -c 18 /dev/zero; printf '\\076') > /tmp/x86 && /etc/kw-qemu --kw-install /tmp/x86"]
+
+[build]
+allow-hosts = ["dl-cdn.alpinelinux.org"]

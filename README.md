@@ -126,7 +126,7 @@ pocketbox pack                  # or: pocketbox pack -f other.toml
 ./devbox "fix the tests"
 ```
 
-[examples/](examples/README.md) has recipes for two coding agents that log in with a subscription, and a chat page on top of one.
+[examples/](examples/README.md) has recipes for two coding agents that log in with a subscription, a chat page on top of one, and one for x86-64 programs.
 
 - What the commands led to is kept in the cache and used again until they or the base change, so another agent or setting takes seconds and no downloads. `--refresh` runs them again, for newer packages.
 - `from = "tools"` starts from another packed executable: make one with the tools, and several on top of it.
@@ -162,7 +162,7 @@ pocketbox pack --into pocketbox-linux-x64 -o devbox-linux
 | Windows on x64 | Works in the CI, not yet tried on other machines. Uses the JIT as on Linux |
 | Linux and Windows on arm64 | Not tested, and only the slower JIT of the library |
 
-The Linux inside is arm64 on every host, so that a box is the same everywhere: programs for it have to be built for arm64 Linux, or be packages of Alpine, which has them. On x64 hosts they are translated, which is slower than the hypervisor of a Mac.
+The Linux inside is arm64 on every host, so that a box is the same everywhere: programs for it have to be built for arm64 Linux, or be packages of Alpine, which has them. On x64 hosts they are translated, which is slower than the hypervisor of a Mac. Programs for x86-64 Linux run too, more slowly, through QEMU inside: see [examples/](examples/README.md#programs-for-x86-64).
 
 The isolation has had a review by the project itself, and none by anyone else: [docs/isolation.md](docs/isolation.md) says what it covers and what it does not.
 

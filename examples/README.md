@@ -1,6 +1,6 @@
 # Examples
 
-Recipes for agents in a VM of their own. They log in with your subscription as they do outside, no API key needed, and see only the folder they were started in and the hosts in the recipe.
+Recipes for agents in a VM of their own, and [one for x86-64 programs](#programs-for-x86-64). The agents log in with your subscription as they do outside, no API key needed, and see only the folder they were started in and the hosts in the recipe.
 
 These are examples of how to use pocketbox, not a part of it. The programs are downloaded from their makers when you run `pocketbox pack`, in the versions named in the recipe, and have their own licences and terms: check those before you pass on an executable with one inside, or let it work for others.
 
@@ -36,6 +36,24 @@ pocketbox pack                       # downloads 157 MB the first time
 - One executable runs once at a time.
 - There is no `git`, Node or compiler inside. Add them with `run = ["apk add git nodejs"]` and `alpinelinux.org` in `build.allow-hosts`, and the hosts the agent needs for its work in `start.allow-hosts`.
 - For another version change it in the recipe, with its checksum. The Linux inside is arm64 with musl on every system.
+
+## Programs for x86-64
+
+The Linux inside is arm64. Programs for x86-64 Linux run in it all the same, translated by QEMU, which is installed when the first one starts:
+
+```sh
+pocketbox exec -m .:/work -w /work --allow-host dl-cdn.alpinelinux.org -- ./program
+```
+
+This recipe has QEMU in the executable, for use without a network:
+
+```sh
+cd examples/x86
+pocketbox pack                       # makes it 10 MB larger
+./x86box exec -m ~/project:/work -w /work -- ./program
+```
+
+It is slower than a program for arm64: a small one that only computes took 1.6 times as long on a Mac with the hypervisor, and 2.2 times on the JIT. On an x64 computer it is translated twice, which we have not measured. Take the program for arm64 where there is one. Static programs and those for musl fit best. Those for glibc, as most distributions have it, run on a layer over musl, gcompat, which does not have everything. Large programs we have not tried.
 
 ## Chat page
 
