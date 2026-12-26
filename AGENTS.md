@@ -27,4 +27,6 @@ scripts/test-s3.sh WEED              # backups to a real S3 storage, the `weed` 
 
 The CI has no macOS, so run `scripts/check.sh` on a Mac. By hand, tests there use neither the hypervisor (only signed programs get it) nor, in the VM library, our engine (`POCKETBOX_JIT=1`).
 
+Before work on the speed on x64, on x86-64 boxes, KVM or WHP, read `docs/x64-speed.md`: it has what was tried, with numbers, and why it is not in the product. Add to it what you try.
+
 A translator change needs `tests.rs` of the engine: its results are compared with those recorded on an arm64 processor.

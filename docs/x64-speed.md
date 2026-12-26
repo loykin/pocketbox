@@ -1,0 +1,51 @@
+# Speed on x64: what was tried
+
+Read this before trying to make boxes faster on x64 hosts. As of December 2026 nothing below is in the product, and the box stays an arm64 Linux on every host.
+
+## Where the time goes
+
+On x64 our engine translates the guest's arm64 code. The processor's own address translation cannot be used for that, so the engine does it in software: about 8 instructions for every load and store. That is 32 to 44% of the time in the four workloads measured, and it is spread over all code: there is no hot spot to fix. Emulators without a hypervisor have this in common; [QEMU was measured](https://research.ibm.com/publications/optimizing-memory-translation-emulation-in-full-system-emulators) at 38% for its memory emulation.
+
+## Results
+
+Seconds on one server (Xeon Cascade Lake, itself a virtual machine as it seems), the median of 3. The KVM column is from an earlier run of an experiment on that server.
+
+| Work | arm64 box, as it is | x86-64 box, JIT | x86-64 box, KVM | no VM |
+|---|---:|---:|---:|---:|
+| shell loop, 1,000,000 rounds | 11.26 | 12.31 | 2.3 | 2.12 |
+| gzip and back, 40 MB | 2.71 | 2.70 | not measured | 0.38 |
+| 1,500 processes | 1.72 | 2.04 | 3.2 | 0.92 |
+
+On a Windows runner of the CI the x86-64 JIT was as fast as the arm64 one in the shell loop, and slower in the rest: 17% for gzip, 32% for compiling C++, 60% for processes.
+
+## What was tried
+
+**An x86-64 box on a JIT: dropped.** The guest's instructions can stay nearly as they are, but not its memory accesses, and those are what costs. It is correct on Linux and Windows, and no faster. It is on the branch `x86-jit`, with its tests in `experiments/x86`.
+
+**An x86-64 box on KVM: only when somebody needs it.** Computing is about 5 times as fast. Starting processes is slower than now, because each stay in the VM cost about 25 µs there; a server that is not a virtual machine itself may do better. What speaks against it:
+
+- KVM only runs guests of the host's own kind, so there would be two kinds of boxes, and the x86-64 one would be slow on a Mac.
+- It needs access to `/dev/kvm`, and on Windows the same work again for the Windows Hypervisor Platform.
+- It needs a second kernel. unkernel's x86-64 support is [a draft](https://github.com/pithings/unkernel/pull/100).
+
+The experiment is on the branch `x86-jit`, in `experiments/x86/kvm`. It is worth another look when that draft is merged, and somebody has long computations on x64 servers and no need to move the box to a Mac.
+
+**Mapping the guest's pages into our process, for arm64 boxes: not built.** The host's processor would then translate the addresses, as in [ESPT](https://experts.umn.edu/en/publications/efficient-memory-virtualization-for-cross-isa-system-mode-emulati/) (1.51 times as fast for arm on x64). The gain was estimated first, by doing the present check and the one that would remain once more for each access, and taking the time that adds as its cost:
+
+| Work | with the mapping | without any check |
+|---|---:|---:|
+| shell loop | 1.27x | 1.61x |
+| awk | 1.22x | 1.48x |
+| sort | 1.32x | 1.78x |
+| gzip | 1.27x | 1.60x |
+
+A check has to remain, or the guest could reach our own memory. The mapping itself is not in these numbers: about 9 µs a page, which would double the time of the 1,500 processes, so that it could only be for programs that run long. It also needs a kernel with 39-bit user addresses instead of 48-bit ones, handlers for faults on Linux and on Windows, and a new look at the isolation. The goal set before was 1.3x for the shell loop.
+
+**Checking neighbouring accesses together: dropped.** About 400 lines for 4% in the shell loop.
+
+## Not tried
+
+- One check for all accesses near the same address, on top of the mapping. It is the one idea left that could bring the mapping well above 1.3x.
+- Running x86-64 programs directly and catching only their system calls, as gVisor does with [Systrap](https://gvisor.dev/blog/2023/04/28/systrap-release/). That needs seccomp, so Linux, and an x86-64 box.
+
+x86-64 *programs* are another matter: they run in the arm64 box through QEMU, see [examples](../examples/README.md#programs-for-x86-64).
