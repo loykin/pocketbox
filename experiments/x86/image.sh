@@ -27,6 +27,18 @@ done
 sudo install -d "$root/t"
 sudo install -m 755 "$work/faults" "$work/operations" "$here/guest/times.sh" "$here/guest/program.sh" "$root/t/"
 sudo install -m 644 "$here/guest/program.cc" "$root/t/"
+# What the /init of unkernel's initramfs asks of a system: its name, a place for a data disk, and
+# an init that starts the server for commands from the host. /usr/lib/kw and kwbox are of the
+# initramfs, which lays them over this.
+echo alpine | sudo tee "$root/usr/lib/kw-distro" > /dev/null
+sudo mkdir -p "$root/data"
+sudo tee "$root/etc/inittab" > /dev/null <<'EOF'
+::sysinit:/usr/lib/kw/rc
+::sysinit:/usr/lib/kw/net
+::respawn:/usr/bin/kwbox tty serve
+::ctrlaltdel:/sbin/reboot
+::shutdown:/usr/lib/kw/shutdown
+EOF
 # One of them starts another by this path.
 sudo install -m 755 "$unkernel"/vendor/build/initramfs/base-test-root/usr/bin/{kwtest-x86_64,abitest-x86_64,abitest32} "$root/usr/bin/"
 
