@@ -17,7 +17,7 @@ use wasmtime::{Result, bail, format_err};
 
 const MAGIC: &[u8; 16] = b"pocketbox paused";
 /// To be raised when a memory from before cannot go on: with another kernel, or changes to it.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEAD: usize = 1 << 16;
 const BLOCK: usize = 1 << 20;
 

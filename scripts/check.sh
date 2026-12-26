@@ -2,7 +2,7 @@
 # All checks before a push: lints, tests, and the single file by itself. The CI does the same on
 # Windows and Linux; on a Mac this is the only one, and it tests the hypervisor and the JIT.
 #
-# The guest is downloaded once to target/guest, unless the cache variables name another place.
+# The guest is built once to target/guest, unless the cache variables name another place.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -44,6 +44,7 @@ cargo fmt --all -- --check
 cargo clippy --release --locked --workspace --all-targets -- -D warnings
 
 step Build
+scripts/kernel.sh
 tests --no-run
 target/release/pocketbox fetch-guest
 

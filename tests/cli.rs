@@ -18,6 +18,47 @@ fn exec_passes_output_and_status_on() {
 }
 
 #[test]
+fn exec_drains_large_pipes_on_smp() {
+    // Keep the real unbounded poll in kwtty. Repeatedly fill and drain
+    // both pipes while the producer and the relay run on different CPUs.
+    let script = "for i in 1 2 3 4; do
+        yes 0123456789abcde | head -c 1000000
+        yes fedcba987654321 | head -c 1000000 >&2
+    done";
+    let out = pocketbox(&["exec", "--cpus", "4", "--", "sh", "-c", script])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", out.status);
+    assert_eq!(out.stdout.len(), 4_000_000);
+    assert_eq!(out.stderr.len(), 4_000_000);
+    assert!(out.stdout.chunks(16).all(|s| s == b"0123456789abcde\n"));
+    assert!(out.stderr.chunks(16).all(|s| s == b"fedcba987654321\n"));
+}
+
+#[test]
+fn smp_balances_new_processes_from_the_first_command() {
+    let script = r#"
+        set -e
+        cat /sys/module/kernel/parameters/kw_fork_local
+        for worker in 1 2 3 4; do
+            ( for i in 1 2 3 4 5 6 7 8; do /bin/true; done
+              echo "$worker" ) &
+        done
+        wait
+    "#;
+    let out = pocketbox(&["exec", "--cpus", "4", "--", "sh", "-c", script])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let output = String::from_utf8(out.stdout).unwrap();
+    let mut lines = output.lines();
+    assert_eq!(lines.next(), Some("0"));
+    let mut workers: Vec<_> = lines.collect();
+    workers.sort_unstable();
+    assert_eq!(workers, ["1", "2", "3", "4"]);
+}
+
+#[test]
 fn the_guest_has_as_many_cpus_on_every_host() {
     let out = pocketbox(&["exec", "--", "nproc"]).output().unwrap();
     assert_eq!(out.stdout, b"4\n");
@@ -132,6 +173,15 @@ fn a_pack_has_what_was_added_and_can_be_packed_again() {
 fn recipes_share_a_base_and_what_was_built() {
     let dir = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
+    // Isolate the pack cache while using the same verified guest as other tests.
+    let version = format!("v{}", unkernel_rs::DEFAULT_UNKERNEL_VERSION);
+    assert!(
+        pocketbox(&["embed-files", "--offline"])
+            .arg(cache.path().join(version))
+            .status()
+            .unwrap()
+            .success()
+    );
     let path = |name: &str| dir.path().join(name);
     let base = "output = 'base.exe'\nrun = ['head -c 16 /dev/urandom | md5sum > /etc/stamp']\n";
     std::fs::write(path("base.toml"), base).unwrap();

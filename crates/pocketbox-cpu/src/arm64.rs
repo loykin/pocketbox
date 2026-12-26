@@ -2,8 +2,8 @@
 //!
 //! Guest registers live in the host registers of the same number, except those in `spilled`,
 //! which live in `State::x`. Host x25 is the `State`, x26 the instructions left, x27 the guest's
-//! SP, and x16, x17, x23 and x24 are scratch (x18 belongs to macOS). The guest's flags and vector
-//! registers are the host's, so no code emitted here may change NZCV.
+//! SP, x28 the software TLB, and x16, x17, x23 and x24 are scratch (x18 belongs to macOS).
+//! The guest's flags and vector registers are the host's, so no code emitted here may change NZCV.
 //!
 //! Data-processing instructions run as they are with their register fields renamed. A load or
 //! store first looks its page up in the software TLB, whose entries only ever name pages inside
@@ -25,6 +25,7 @@ pub fn flags_out(flags: u64) -> u32 {
 const S: u32 = 25;
 const CTR: u32 = 26;
 const GSP: u32 = 27;
+const TLB: u32 = 28;
 const T0: u32 = 16;
 const T1: u32 = 17;
 const T2: u32 = 23;
@@ -34,7 +35,7 @@ const ZR: u32 = 31;
 const MAX_BLOCK: usize = 64;
 
 fn spilled(g: u32) -> bool {
-    matches!(g, 16 | 17 | 18 | 23..=27)
+    matches!(g, 16 | 17 | 18 | 23..=28)
 }
 
 enum Cold {
@@ -277,12 +278,12 @@ impl Asm<'_> {
         } else {
             T0
         };
-        let entry = STATE.tlb + if write { 16 } else { 0 };
-        // ubfx x17, x16, #12, #TLB_BITS; add x17, x25, x17, lsl #5
+        // ubfx x17, x16, #12, #TLB_BITS; add x17, x28, x17, lsl #5
         self.e(0xD340_0000 | 12 << 16 | (12 + super::TLB_BITS - 1) << 10 | T0 << 5 | T1);
-        self.e(0x8B00_0000 | T1 << 16 | 5 << 10 | S << 5 | T1);
-        self.e(0xF940_0000 | (entry as u32 / 8) << 10 | T1 << 5 | T3);
-        self.e(0xF940_0000 | (entry as u32 / 8 + 1) << 10 | T1 << 5 | T1);
+        self.e(0x8B00_0000 | T1 << 16 | 5 << 10 | TLB << 5 | T1);
+        // ldp x24, x17, [x17, #0 or #16]: tag and addend for this access.
+        let pair = if write { 2 } else { 0 };
+        self.e(0xA940_0000 | pair << 15 | T1 << 10 | T1 << 5 | T3);
         // eor x24, x24, last, lsr #12; cbnz x24, miss
         self.e(0xCA40_0000 | last << 16 | 12 << 10 | T3 << 5 | T3);
         self.e(0xB500_0000 | T3);

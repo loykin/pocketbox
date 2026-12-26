@@ -1250,6 +1250,7 @@ struct VmState {
     // Each worker holds one sender until it has released its VM state.
     // Closing the original sender at exit makes disconnection a join barrier.
     workers: Mutex<Option<Arc<mpsc::Sender<()>>>>,
+    idle: Arc<pocketbox_cpu::workers::IdleWorkers>,
     workers_done: Mutex<mpsc::Receiver<()>>,
     spawner: Mutex<Option<mpsc::Sender<SpawnJob>>>,
     spawner_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -1311,14 +1312,16 @@ impl VmState {
         stack_bytes: usize,
         run: impl FnOnce(&Arc<Self>) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        let worker = {
-            let workers = self.workers.lock().unwrap();
-            let sender = workers.as_ref().ok_or_else(|| format_err!("vm_exited"))?;
-            if Arc::strong_count(sender) > MAX_HOST_WORKERS {
-                bail!("guest reached its host worker limit");
-            }
-            Arc::clone(sender)
-        };
+        self.launch_worker(name, stack_bytes, false, run)
+    }
+
+    fn launch_worker(
+        self: &Arc<Self>,
+        name: String,
+        stack_bytes: usize,
+        fork: bool,
+        run: impl FnOnce(&Arc<Self>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         let vm = self.clone();
         let thunk: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
             let result = run(&vm);
@@ -1335,6 +1338,33 @@ impl VmState {
                 }
             }
             drop(vm);
+        });
+        // Only ret_from_fork jobs have interchangeable stacks. A parked
+        // guest task never returns its thread to this VM's idle list.
+        let thunk = if fork {
+            match self.idle.dispatch(thunk) {
+                Ok(()) => return Ok(()),
+                Err(task) => task,
+            }
+        } else {
+            thunk
+        };
+        let worker = {
+            let workers = self.workers.lock().unwrap();
+            let sender = workers.as_ref().ok_or_else(|| format_err!("vm_exited"))?;
+            if Arc::strong_count(sender) > MAX_HOST_WORKERS {
+                bail!("guest reached its host worker limit");
+            }
+            Arc::clone(sender)
+        };
+        let idle = fork.then(|| self.idle.clone());
+        let limit = self.cpus.len();
+        let thunk = Box::new(move || {
+            if let Some(idle) = idle {
+                idle.run(thunk, limit);
+            } else {
+                thunk();
+            }
             drop(worker);
         });
         let spawner = self.spawner.lock().unwrap().clone();
@@ -1541,6 +1571,7 @@ impl VmState {
     fn trigger_exit(&self, code: i32) {
         if !self.exited.swap(true, Ordering::SeqCst) {
             self.workers.lock().unwrap().take();
+            self.idle.close();
             self.spawner.lock().unwrap().take();
             self.exit_code.store(code, Ordering::SeqCst);
             self.monitor.shutdown();
@@ -1674,7 +1705,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
 
             if is_new != 0 {
                 cpu.resumers.lock().unwrap().remove(&next);
-                vm.spawn_worker(format!("kthread-{cpu_id}-{next:x}"), 2 << 20, move |vm| {
+                vm.launch_worker("unkernel-task".into(), 2 << 20, true, move |vm| {
                     run_forked_task(vm, cpu_id, prev, next, saved_globals)
                 })?;
             } else {
@@ -1722,6 +1753,10 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         },
     )?;
 
+    // Progress notifications for host-initiated IRQ_SYNC. This host uses
+    // guest sync commands and waits for their completion instead.
+    linker.func_wrap("unkernel", "wasm_sync_begin", || {})?;
+    linker.func_wrap("unkernel", "wasm_sync_end", || {})?;
     linker.func_wrap(
         "unkernel",
         "wasm_stack_drop",
@@ -3524,6 +3559,7 @@ impl Vm {
             vmi: vmi.clone(),
             last_monotonic_ns: AtomicU64::new(ram_restore.map(|s| s.monotonic_ns).unwrap_or(0)),
             workers: Mutex::new(Some(Arc::new(workers))),
+            idle: Arc::default(),
             workers_done: Mutex::new(workers_done),
             spawner: Mutex::new(None),
             spawner_handle: Mutex::new(None),
@@ -5398,6 +5434,7 @@ mod tests {
             vmi,
             last_monotonic_ns: AtomicU64::new(0),
             workers: Mutex::new(Some(Arc::new(workers))),
+            idle: Arc::default(),
             workers_done: Mutex::new(workers_done),
             spawner: Mutex::new(None),
             spawner_handle: Mutex::new(None),

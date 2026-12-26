@@ -2856,8 +2856,15 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                 let resp = match vm_w.exec(&opts) {
                     Ok(r) => {
                         let duration_ms = t0.elapsed().as_millis() as u64;
-                        let stdout = r.stdout_lossy();
-                        let stderr = r.stderr_lossy();
+                        // The response owns these buffers. Keep the lossy conversion
+                        // for non-UTF-8 output without copying valid strings.
+                        let text = |bytes| {
+                            String::from_utf8(bytes).unwrap_or_else(|e| {
+                                String::from_utf8_lossy(e.as_bytes()).into_owned()
+                            })
+                        };
+                        let stdout = text(r.stdout);
+                        let stderr = text(r.stderr);
                         let mut checkpoint_step = None;
                         let mut ram_bytes = None;
                         if let Some(ref tl) = tl_w
@@ -3000,7 +3007,7 @@ fn cmd_bench(vm_args: CommonVmArgs, json: bool) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "=== pocketbox Benchmark (Alpine / Linux 7.3.4+ aarch64, {} MiB) ===",
+            "=== pocketbox Benchmark (Alpine / Linux 7.3.8+ aarch64, {} MiB) ===",
             vm_args.mem
         );
         println!(

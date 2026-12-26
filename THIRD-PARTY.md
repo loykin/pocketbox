@@ -13,6 +13,10 @@ Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and w
 - `disk.rs`, `embedded.rs`, `host.rs`: a data disk the program brings itself, and what new disks are made from
 - `disk.rs`, `host.rs`, `lib.rs`: a second writable disk, with a label of its own
 - `kwtty.rs`, `host.rs`: command output as it arrives
+- `kwtty.rs`, `vsock.rs`: retry a refused connection as soon as the guest signals that kwtty is listening
+- `cache.rs`: use the locally built SMP kernel and keep the release pins for distro images
+- `host.rs`: accept the kernel's two IRQ_SYNC progress notifications
+- `host.rs`: reuse finished fork workers within one VM through `pocketbox-cpu`, retaining the worker limit and sandbox
 - `fs9p.rs`: no links that lead out of a shared folder by another link or by a move
 - `host.rs`: the CPUs are gone before the memory
 - `host.rs`: shutdown without waiting for the guest's init
@@ -25,8 +29,8 @@ Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and w
 
 A release has the licences of all of this in `pocketbox-notices.txt` and prints them with `pocketbox licenses`, and the source of the guest in `pocketbox-sources.tar`. `scripts/release/` makes both; its `guest.txt` lists the guest's parts with version, licence and place of the source, and [SOURCES.md](scripts/release/SOURCES.md) says how they belong together.
 
-- The kernel of [unkernel](https://github.com/pithings/unkernel) 0.3.0-261130-3ef745b, commit `3ef745b6d1bbe3c0af1f96cb0ed5591bf7ea2d56`: Linux 7.3.4 with unkernel's patches, GPL-2.0-only, with its processor emulator, GPL-2.0-or-later. In its initramfs are BusyBox, GPL-2.0-only, and unkernel's init, tools and drivers, GPL-2.0-or-later. `crates/pocketbox-cpu/src/patch.rs` changes this kernel when the executable is built.
-- The Alpine Linux 3.24.4 image of the same release: 18 packages, among them BusyBox, apk-tools and scanelf under GPL-2.0-only, and files of unkernel, GPL-2.0-or-later.
+- The SMP kernel of [unkernel at a7fd3fa](https://github.com/pithings/unkernel/commit/a7fd3fa4192e11c239b2aca9126d99271acd2cfb) is Linux 7.3.8 with unkernel's patches, GPL-2.0-only, with its processor emulator, GPL-2.0-or-later. `crates/pocketbox-cpu/src/patch.rs` changes this kernel when the executable is built.
+- The base initramfs, disk template and Alpine Linux 3.24.4 image come from unkernel 0.3.0-261130-3ef745b, commit `3ef745b6d1bbe3c0af1f96cb0ed5591bf7ea2d56`. We replace `kw/layer/usr/bin/kwbox` with the tools compiled from the same commit as the kernel (`scripts/kernel/kwbox.sh`). The initramfs has BusyBox (GPL-2.0-only) and unkernel's init, tools and drivers (GPL-2.0-or-later). The image has 18 packages, among them BusyBox, apk-tools and scanelf under GPL-2.0-only, and files of unkernel, GPL-2.0-or-later.
 - The Rust crates in `Cargo.lock` that the system needs, all usable under permissive licences (`scripts/release/notices.py` refuses others), and Rust's standard library.
 
 Whoever passes the executable on has to provide the corresponding source of the parts under the GPL.

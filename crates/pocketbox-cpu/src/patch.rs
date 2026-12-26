@@ -22,19 +22,19 @@ use wasm_encoder::{
 use wasmparser::{FunctionBody, ImportSectionReader, Parser, TypeSectionReader};
 use wasmtime::{Result, format_err};
 
-const IMPORTS: u32 = 87;
+const IMPORTS: u32 = 89;
 const ADDED: u32 = 4;
-const USER_LOOP: u32 = 234;
+const USER_LOOP: u32 = 245;
 /// First and last instruction of the inlined `kw_run`.
-const REGION: (usize, usize) = (248, 19515);
+const REGION: (usize, usize) = (307, 20770);
 const LOCAL_CPU: u32 = 3;
 const LOCAL_REGS: u32 = 0;
-const LOCAL_EVENT: u32 = 62;
-const FLUSH_RANGE: u32 = 16454;
-const FLUSH_ALL: u32 = 16455;
-const SET_PGD: u32 = 16456;
+const LOCAL_EVENT: u32 = 60;
+const FLUSH_RANGE: u32 = 17066;
+// kw_flush_tlb_all is folded into Cpu.flushAll, also called by kw_set_pgd.
+const FLUSH_ALL: u32 = 15943;
 /// Address of the emulator's code epoch, bumped by every guest `IC IVAU`.
-pub const CODE_EPOCH: usize = 12_013_184;
+pub const CODE_EPOCH: usize = 12_092_032;
 
 const RUN: u32 = 0;
 const AFTER: u32 = 1;
@@ -109,7 +109,7 @@ impl Reencode for Hooks {
                 func.instruction(&Instruction::LocalGet(2));
                 func.instruction(&Instruction::Call(FLUSH));
             }
-            FLUSH_ALL | SET_PGD => {
+            FLUSH_ALL => {
                 func.instruction(&Instruction::I64Const(0));
                 func.instruction(&Instruction::I64Const(-1));
                 func.instruction(&Instruction::Call(FLUSH));

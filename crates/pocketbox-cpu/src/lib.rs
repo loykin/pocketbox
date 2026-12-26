@@ -15,6 +15,7 @@ pub mod patch;
 #[cfg(target_arch = "aarch64")]
 mod simd;
 mod soft;
+pub mod workers;
 
 /// Without a hypervisor to use.
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -121,6 +122,7 @@ const NONE: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
+#[cfg_attr(target_arch = "aarch64", repr(align(16)))]
 struct TlbEntry {
     read: u64,
     read_add: u64,
@@ -1088,7 +1090,8 @@ mod arena {
         "ldp x14, x15, [x25, #112]",
         "ldp x19, x20, [x25, #152]",
         "ldp x21, x22, [x25, #168]",
-        "ldp x28, x29, [x25, #224]",
+        "add x28, x25, #{tlb}",
+        "ldr x29, [x25, #232]",
         "ldr x30, [x25, #240]",
         "br x17",
         ".p2align 4",
@@ -1106,7 +1109,7 @@ mod arena {
         "stp x14, x15, [x25, #112]",
         "stp x19, x20, [x25, #152]",
         "stp x21, x22, [x25, #168]",
-        "stp x28, x29, [x25, #224]",
+        "str x29, [x25, #232]",
         "str x30, [x25, #240]",
         "str x27, [x25, #248]",
         "str x26, [x25, #{counter}]",
@@ -1140,6 +1143,7 @@ mod arena {
         "ldp d14, d15, [sp, #144]",
         "ldp x29, x30, [sp], #160",
         "ret",
+        tlb = const super::STATE.tlb,
         host_sp = const offset_of!(State, host_sp),
         host_fpcr = const offset_of!(State, host_fpcr),
         fpcr = const offset_of!(State, fpcr),

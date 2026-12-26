@@ -25,6 +25,9 @@ defaults:
 # Not on macOS: GitHub often has no runner for it, and the jobs fail after waiting for one. Run the
 # tests on a Mac instead, once more with POCKETBOX_HV=0 for the JIT.
 jobs:
+  kernel:
+    uses: ./.github/workflows/kernel.yml
+
   lint:
     name: Lint (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -52,6 +55,7 @@ jobs:
         run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
 
   test:
+    needs: kernel
     name: Test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -79,7 +83,12 @@ jobs:
           path: |
             target/guest
             !target/guest/**/*.cwasm
+            !target/guest/**/unkernel.wasm
           key: guest-${{ hashFiles('third_party/unkernel-rs/src/cache.rs') }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: kernel
+          path: target/guest/v0.3.0-261222-a7fd3fa
       # Always the whole workspace: one package alone has other features, and is built anew.
       - name: Build
         run: cargo test --release --locked --workspace --no-run
@@ -128,6 +137,7 @@ jobs:
         run: cargo test --release --locked --workspace --test integration -- _jit
 
   pack:
+    needs: kernel
     name: Single file (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -152,7 +162,12 @@ jobs:
           path: |
             target/guest
             !target/guest/**/*.cwasm
+            !target/guest/**/unkernel.wasm
           key: guest-${{ hashFiles('third_party/unkernel-rs/src/cache.rs') }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: kernel
+          path: target/guest/v0.3.0-261222-a7fd3fa
       - name: Build the self-contained executable
         run: scripts/pack.sh
       - name: Run it alone, without a cache

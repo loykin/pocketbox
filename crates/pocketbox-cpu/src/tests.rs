@@ -774,6 +774,24 @@ impl Task {
 }
 
 #[test]
+fn guest_x28_survives_tlb_misses_and_a_denied_store() {
+    let mut t = Task::new(&[
+        0x1000_001c, // adr x28, .
+        0xf940_0b81, // ldr x1, [x28, #16]
+        0xf900_0b81, // str x1, [x28, #16] (read-only page)
+        SVC,
+        0x1234_5678,
+        0x89ab_cdef,
+    ]);
+    let va = 0x5555_0000;
+    t.map(va);
+    let (regs, pc) = t.run(va);
+    assert_eq!(regs[28], va);
+    assert_eq!(regs[1], 0x89ab_cdef_1234_5678);
+    assert_eq!(pc, va + 8);
+}
+
+#[test]
 fn code_runs_at_all_its_addresses() {
     let mut t = Task::new(&[
         0x1000_0000, // adr x0, .

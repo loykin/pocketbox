@@ -164,11 +164,11 @@ The isolation has had a review by the project itself, and none by anyone else: [
 
 ```sh
 scripts/pack.sh      # target/dist/pocketbox
-cargo test --release --workspace
+POCKETBOX_CACHE_DIR="$PWD/target/guest" UNKERNEL_RS_CACHE_DIR="$PWD/target/guest" cargo test --release --workspace
 scripts/check.sh     # everything to check before a push
 ```
 
-The first build downloads the kernel and the image and checks them against pinned SHA-256 digests. On macOS, `SIGN` names the identity to sign with.
+The first build uses a Linux Docker engine to build [unkernel #411](https://github.com/pithings/unkernel/pull/411) and its matching kwbox from source. It downloads the rest of the guest files and image from the release and verifies the inputs and the finished bundle against pinned SHA-256 digests. Docker is only needed to make the kernel. You can also run `scripts/kernel.sh` on a build machine and copy `target/guest/v0.3.0-261222-a7fd3fa/unkernel.wasm` to the same location here. The executable runs on its own as before. On macOS, `SIGN` names the identity to sign with.
 
 A release is a tag: pushing `v` and the version in `Cargo.toml` has `.github/workflows/release.yml` build and try the three executables and put them into a draft release, with their hashes, sources and notices. Started by hand, it makes the same files without a release. When the kernel or the image changes, so does `scripts/release/guest.txt`, which lists what is in them.
 

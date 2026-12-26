@@ -22,10 +22,13 @@ defaults:
 
 # Nothing here is taken from a cache, which other workflows of the repository can write to.
 jobs:
+  kernel:
+    uses: ./.github/workflows/kernel.yml
+
   build:
     name: Build (${{ matrix.name }})
     # The executables print the notices.
-    needs: sources
+    needs: [sources, kernel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -58,6 +61,10 @@ jobs:
         with:
           name: notices
           path: target/notices
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: kernel
+          path: target/guest/v0.3.0-261222-a7fd3fa
       - name: Build the self-contained executable
         env:
           POCKETBOX_NOTICES: target/notices/pocketbox-notices.txt
@@ -151,6 +158,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release
+          pattern: "{linux-x64,windows-x64,macos-arm64,notices,sources}"
           merge-multiple: true
       - name: Draft it
         env:

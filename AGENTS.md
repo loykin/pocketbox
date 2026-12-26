@@ -16,11 +16,14 @@ Never commit the kernel (GPL-2.0-only) or images. Hardware acceleration is optio
 
 ```bash
 scripts/pack.sh                      # target/dist/pocketbox, self-contained
-cargo test --release --workspace
+export POCKETBOX_CACHE_DIR="$PWD/target/guest" UNKERNEL_RS_CACHE_DIR="$PWD/target/guest"
+cargo test --release --workspace     # with the kernel there
 cargo clippy --release --workspace --all-targets
 scripts/check.sh                     # all of these and more, before a push
 scripts/test-s3.sh WEED              # backups to a real S3 storage, the `weed` of SeaweedFS
 ```
+
+`scripts/kernel.sh` builds the kernel with Docker into `target/guest`, once; `pack.sh` and `check.sh` run it. Another kernel needs new pins in `cache.rs` of the VM library, new places in `patch.rs`, and a higher `VERSION` in `paused.rs`.
 
 The CI has no macOS, so run `scripts/check.sh` on a Mac. By hand, tests there use neither the hypervisor (only signed programs get it) nor, in the VM library, our engine (`POCKETBOX_JIT=1`).
 

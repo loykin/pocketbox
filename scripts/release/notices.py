@@ -115,6 +115,7 @@ def guest(notices, sources):
     rows = [line.split() for line in (ROOT / "scripts/release/guest.txt").read_text().splitlines()
             if line and line[0] != "#"]
     commit = next(r[2] for r in rows if r[:2] == ["git", "unkernel"])
+    userspace = next(r[2] for r in rows if r[:2] == ["git", "userspace"])
     notices.heading("The Linux system in the executables")
     notices.line(f"""\
 The executables have in them a Linux kernel, which is under the GNU General Public License,
@@ -127,7 +128,9 @@ scripts/release/guest.txt in the source of pocketbox says where each part is fro
   GPL-2.0-only, the emulator GPL-2.0-or-later. pocketbox adds calls to its own engine
   (crates/pocketbox-cpu/src/patch.rs).
 - BusyBox in the kernel's initramfs: GPL-2.0-only. The init, tools and drivers of unkernel there
-  and in the image: GPL-2.0-or-later, Copyright (C) 2026 Pooya Parsa. They were compiled with Zig,
+  and in the image come from commit {userspace}, except for kwbox
+  (including kwtty), which comes from the kernel commit above.
+  GPL-2.0-or-later, Copyright (C) 2026 Pooya Parsa. They were compiled with Zig,
   which links musl and its own runtime, and with the header files of Vulkan and libva.
 - The packages of the Alpine image, with the licences their recipes state:
 """)
@@ -138,7 +141,8 @@ scripts/release/guest.txt in the source of pocketbox says where each part is fro
         notices.line("(Made without the licences of these.)")
         return
     unkernel = next(sources.glob("unkernel-*.tar.gz"))
-    texts = [(unkernel, path) for path in ("THIRD-PARTY.md", "LICENSE", "LICENSE-MIT")]
+    texts = [(archive, path) for archive in (unkernel, sources / "userspace.tar.gz")
+             for path in ("THIRD-PARTY.md", "LICENSE", "LICENSE-MIT")]
     texts += [(sources / "files" / r[1], r[2]) for r in rows if r[0] == "notice"]
     for file, path in texts:
         name = file.name if path == "-" else f"{file.name}: {path}"
@@ -213,7 +217,10 @@ def main():
     guest(notices, args.sources)
     count = rust(notices, args.target or TARGETS)
     if not args.no_std:
-        page = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust/COPYRIGHT-library.html"
+        docs = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc"
+        page = docs / "rust/COPYRIGHT-library.html"
+        if not page.exists():  # Homebrew
+            page = docs / "rustc/COPYRIGHT-library.html"
         text = Text()
         text.feed(page.read_text("utf-8"))
         notices.heading("The standard library of Rust")

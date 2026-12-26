@@ -18,16 +18,16 @@ pub(crate) fn oci_recipe_key(identity: &str) -> Option<ring::hmac::Key> {
     native::key_for(Path::new(&format!("oci-recipe-v2-{identity}")))
 }
 
-/// Pinned upstream `unkernel` release verified with this host ABI.
-pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261130-3ef745b";
+/// Source build of the SMP kernel with the released guest files.
+pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261222-a7fd3fa";
+const DISTRO_VERSION: &str = "0.3.0-261130-3ef745b";
 
 /// Expected SHA-256 of `unkernel.wasm` for `DEFAULT_UNKERNEL_VERSION`.
 pub const DEFAULT_BUNDLE_SHA256: &str =
-    "a0a4efd7c0d321fab7fb1d287659550586fc7aad0cd41c645fe0e3f090ba12ab";
+    "addeec77894011e974afb2c31cfc42ae9f5199c53fde87a7ceb11c0b08598821";
 
 /// Expected SHA-256 of the unpacked SMP kernel for `DEFAULT_UNKERNEL_VERSION`.
-pub const DEFAULT_SMP_SHA256: &str =
-    "c161c121f1fad75a4323f94025ef86c2d343e3248d4a9b0ee198150b3e55ceec";
+pub const DEFAULT_SMP_SHA256: &str = DEFAULT_BUNDLE_SHA256;
 
 /// Expected SHA-256 of `alpine.erofs` for `DEFAULT_UNKERNEL_VERSION`.
 pub const DEFAULT_ALPINE_SHA256: &str =
@@ -464,6 +464,13 @@ fn resolve_bundle(
     }
 
     let base_override = artifact_base_url()?;
+    if version == DEFAULT_UNKERNEL_VERSION && base_override.is_none() {
+        bail!(
+            "missing or mismatched kernel at {}: build it in the source of pocketbox with POCKETBOX_CACHE_DIR='{}' scripts/kernel.sh",
+            cached.display(),
+            cache_root.display()
+        );
+    }
     let urls = bundle_urls(version, base_override.as_deref());
     download_to_file(&urls, &cached, &expected_sha, None)?;
     Ok((cached, Some(expected_sha)))
@@ -543,7 +550,12 @@ pub fn resolve_distro_path(
     }
 
     let base_override = artifact_base_url()?;
-    let base = distro_base_url(version, base_override.as_deref());
+    let release = if version == DEFAULT_UNKERNEL_VERSION {
+        DISTRO_VERSION
+    } else {
+        version
+    };
+    let base = distro_base_url(release, base_override.as_deref());
     let pin = distro_pin(version, name)?;
     let entry = match (version, name) {
         (DEFAULT_UNKERNEL_VERSION, "alpine") => DistroEntry {

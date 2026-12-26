@@ -160,6 +160,7 @@ struct HostState {
     max_payload: usize,
     probed: bool,
     closed: bool,
+    tty_knocks: u64,
     next_port: u32,
     to_guest: FrameQueue,
     conns: HashMap<(u32, u32), Arc<ConnHandle>>,
@@ -169,6 +170,7 @@ struct HostState {
 /// Host-side virtio-vsock multiplexer bridged to `wasm_driver_vsock_*`.
 pub struct VsockHost {
     state: Mutex<HostState>,
+    tty_listening: Condvar,
     handlers: Arc<Workers>,
     raise_irq: RaiseIrqFn,
 }
@@ -176,12 +178,14 @@ pub struct VsockHost {
 impl VsockHost {
     pub fn new(raise_irq: RaiseIrqFn) -> Arc<Self> {
         Arc::new(Self {
+            tty_listening: Condvar::new(),
             handlers: Arc::default(),
             state: Mutex::new(HostState {
                 guest_cid: VSOCK_GUEST_CID,
                 max_payload: 16384,
                 probed: false,
                 closed: false,
+                tty_knocks: 0,
                 next_port: FIRST_HOST_PORT,
                 to_guest: FrameQueue::default(),
                 conns: HashMap::new(),
@@ -280,6 +284,13 @@ impl VsockHost {
                 .cloned()
         };
         let Some(listener) = listener else {
+            // kwtty makes a nonblocking request to its own port on the host
+            // after listen(). It is only a hint to retry, never a connection.
+            if h.dst_port == crate::kwtty::TTY_PORT {
+                let mut st = self.state.lock().unwrap();
+                st.tty_knocks = st.tty_knocks.wrapping_add(1);
+                self.tty_listening.notify_all();
+            }
             self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
             return 0;
         };
@@ -335,6 +346,19 @@ impl VsockHost {
             self.reset_conn(&conn);
         }
         0
+    }
+
+    pub(crate) fn tty_knocks(&self) -> u64 {
+        self.state.lock().unwrap().tty_knocks
+    }
+
+    pub(crate) fn wait_for_tty_knock(&self, seen: u64, timeout: Duration) {
+        let _ = self
+            .tty_listening
+            .wait_timeout_while(self.state.lock().unwrap(), timeout, |st| {
+                st.tty_knocks == seen
+            })
+            .unwrap();
     }
 
     /// Register a host listener on `port` (e.g. `564` for 9P2000.L).

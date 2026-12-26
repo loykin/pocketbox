@@ -213,6 +213,8 @@ fn connect_kwtty_retry(vsock: &Arc<VsockHost>, deadline: Instant) -> Result<Vsoc
             bail!("kwtty: timed out waiting for guest terminal server on vsock port {TTY_PORT}");
         }
         let rem = deadline - now;
+        // Count a knock even if it arrives while connect is in flight.
+        let seen = vsock.tty_knocks();
         match vsock.connect(TTY_PORT, rem) {
             Ok(stream) => return Ok(stream),
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
@@ -223,7 +225,7 @@ fn connect_kwtty_retry(vsock: &Arc<VsockHost>, deadline: Instant) -> Result<Vsoc
                         "kwtty: timed out waiting for guest terminal server on vsock port {TTY_PORT}"
                     );
                 }
-                std::thread::sleep(sleep_for);
+                vsock.wait_for_tty_knock(seen, sleep_for);
             }
             Err(e) => return Err(format_err!("kwtty connect failed: {e}")),
         }

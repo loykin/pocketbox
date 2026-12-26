@@ -54,6 +54,7 @@ fetch() {
 		echo "${digest#*:}  $out/files/$name" | shasum -a "$(echo "${digest%%:*}" | tr -d '[:lower:]')" -c -
 	done
 	checkout "$(rows git | sed -n 's/^unkernel [^ ]* //p')" "$commit" . "$out/unkernel-$version.tar.gz"
+	checkout "$(rows git | sed -n 's/^userspace [^ ]* //p')" "$(rows git | sed -n 's/^userspace \([^ ]*\) .*/\1/p')" . "$out/userspace.tar.gz"
 	aports=$(rows git | sed -n 's/^aports [^ ]* //p')
 	rows apk | cut -d' ' -f3,4 | sort -u | while read -r origin at; do
 		checkout "$aports" "$at" "main/$origin" "$out/aports/$origin.tar.gz"
