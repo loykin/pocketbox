@@ -4,6 +4,7 @@
 //! They are on a disk of their own, not in a shared folder: programs keep databases beside their
 //! logins, and those need shared memory and locks that a shared folder does not have.
 
+use crate::places::data_dir;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use unkernel_rs::{ExecOptions, PRIVATE_LABEL, Vm};
@@ -22,26 +23,6 @@ pub fn check(guest: &str) -> Result<()> {
         bail!("private folder {guest:?}: the state is there too, name one inside");
     }
     Ok(())
-}
-
-/// Where the user's data goes: `$POCKETBOX_DATA_DIR`, else `pocketbox` where the system has it.
-pub fn data_dir() -> Result<PathBuf> {
-    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
-    if let Some(dir) = var("POCKETBOX_DATA_DIR") {
-        return Ok(std::path::absolute(dir)?);
-    }
-    let dir = if cfg!(windows) {
-        var("LOCALAPPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        var("HOME").map(|home| Path::new(&home).join("Library/Application Support"))
-    } else {
-        var("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute())
-            .or_else(|| var("HOME").map(|home| Path::new(&home).join(".local/share")))
-    };
-    dir.map(|dir| dir.join("pocketbox"))
-        .ok_or_else(|| format_err!("no home directory; set POCKETBOX_DATA_DIR"))
 }
 
 /// The disk of the executable at `exe`. It goes by the path, not by a name an executable could

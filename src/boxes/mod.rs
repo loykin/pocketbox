@@ -6,20 +6,22 @@ pub mod control;
 mod parts;
 pub mod paused;
 mod qcow2;
+pub mod running;
 mod s3;
 pub mod session;
 
-pub use qcow2::{Busy, is_busy, is_one};
+pub use qcow2::{Busy, Snapshot, is_busy, is_one};
+pub use running::{Plan, Running};
 
 use parts::{MARGIN, Part};
-use qcow2::{Qcow2, Snapshot};
+use qcow2::Qcow2;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use unkernel_rs::embedded::{Image, provide_data, provide_root};
-use unkernel_rs::{Vm, VmConfig};
+use unkernel_rs::embedded::{Disks, Image};
+use unkernel_rs::{PortForward, Vm, VmConfig};
 use wasmtime::{Result, bail, format_err};
 
 const NAMES: [&str; 3] = ["pocketbox-settings", "pocketbox-linux", "pocketbox-data"];
@@ -68,17 +70,27 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// As options of a VM.
-    pub fn args(&self) -> Vec<String> {
-        let mut args = vec![format!("--mem={}", self.mem.unwrap_or(1024))];
-        args.extend(self.cpus.map(|cpus| format!("--cpus={cpus}")));
-        if self.allow_hosts.iter().any(|h| h == ALL_HOSTS) {
-            args.push("--net".into());
-        } else {
-            args.extend(self.allow_hosts.iter().map(|h| format!("--allow-host={h}")));
+    /// A VM with these, that has no disks of a box yet.
+    pub fn vm_config(&self) -> Result<VmConfig> {
+        let mut cfg = VmConfig {
+            memory_mib: self.mem.unwrap_or(1024),
+            // The same number on every host, so that what one pauses can go on on another.
+            cpus: self.cpus.unwrap_or(4),
+            cache_dir: Some(crate::places::cache_dir()),
+            ..VmConfig::default()
+        };
+        for port in &self.publish {
+            let port = PortForward::parse(port).map_err(|e| format_err!("{e}"))?;
+            cfg.net.port_forwards.push(port);
         }
-        args.extend(self.publish.iter().map(|port| format!("--publish={port}")));
-        args
+        let all = self.allow_hosts.iter().any(|h| h == ALL_HOSTS);
+        if !all {
+            cfg.net.allow_hosts.clone_from(&self.allow_hosts);
+        }
+        // With ports only, others get in, and nothing out.
+        cfg.net.enabled = !self.allow_hosts.is_empty() || !self.publish.is_empty();
+        cfg.net.deny_all_egress = self.allow_hosts.is_empty() && !self.publish.is_empty();
+        Ok(cfg)
     }
 
     /// What the user of a computer has to agree to before the box gets it there.
@@ -92,6 +104,8 @@ pub struct Open {
     disk: Arc<Qcow2>,
     id: String,
     settings_at: u64,
+    /// For the VM.
+    disks: Disks,
     pub settings: Settings,
     /// Of the guest, if it was paused.
     pub memory: Arc<paused::Memory>,
@@ -102,8 +116,9 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Makes a box at `path` that has the Linux of this executable.
-pub fn create(path: &Path, size: u64, settings: &Settings, cfg: &VmConfig) -> Result<()> {
-    let (file, image, template) = Vm::disk_sources(cfg)?;
+pub fn create(path: &Path, size: u64, settings: &Settings) -> Result<()> {
+    crate::prepare();
+    let (file, image, template) = Vm::disk_sources(&settings.vm_config()?)?;
     let linux: Arc<dyn Image> = match image {
         Some(image) => image,
         None => Arc::new(Plain {
@@ -198,14 +213,17 @@ impl Open {
                 writable,
             })
         };
-        provide_root(part(linux, false));
         let memory = Arc::new(paused::Memory::new(disk.clone()));
         let data = paused::Data {
             part: part(data, true),
             memory: memory.clone(),
         };
-        provide_data(Arc::new(disk.file()?), Arc::new(data));
+        let disks = Disks {
+            root: part(linux, false),
+            data: (Arc::new(disk.file()?), Arc::new(data)),
+        };
         Ok(Self {
+            disks,
             id: hex(&id),
             settings_at: settings.start,
             settings: parsed,
@@ -231,34 +249,14 @@ impl Open {
         grant(&self.id, &all)
     }
 
-    /// Asks before a box that was not made on this computer gets to the network: whoever made it,
-    /// or a guest that could write to its file, may have put anything into it.
-    pub fn check_network(&self, path: &Path, settings: &Settings) -> Result<()> {
+    /// What `settings` ask for that the user of this computer did not allow yet. Whoever made a
+    /// box elsewhere, or a guest that could write to its file, may have put anything into it, so
+    /// `trust` is to be called only after they did.
+    pub fn not_allowed(&self, settings: &Settings) -> Result<Vec<String>> {
         let granted = grants()?.remove(&self.id).unwrap_or_default();
-        let wanted = &settings.wants();
-        let new: Vec<_> = wanted.iter().filter(|h| !granted.contains(h)).collect();
-        if new.is_empty() {
-            return Ok(());
-        }
-        // Not as it is: it could move the cursor and hide something.
-        let list: Vec<_> = new.iter().map(|h| h.escape_default().to_string()).collect();
-        let (name, list) = (path.display(), list.join(", "));
-        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-            bail!(
-                "{name} wants the network ({list}), which was not allowed on this computer yet: \
-                 start it once in a terminal, or with `pocketbox open --trust {name} …`"
-            );
-        }
-        eprint!("{name} wants the network: {list}. Allow that on this computer? [y/N] ");
-        io::stderr().flush()?;
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            bail!(
-                "not allowed; `pocketbox set {name} --no-hosts --no-ports` makes it a box without network"
-            );
-        }
-        self.trust(settings)
+        let mut wants = settings.wants();
+        wants.retain(|want| !granted.contains(want));
+        Ok(wants)
     }
 
     /// The snapshots, the oldest first.
@@ -319,7 +317,7 @@ fn grants() -> Result<BTreeMap<String, Vec<String>>> {
 }
 
 fn grants_file() -> Result<PathBuf> {
-    Ok(crate::private::data_dir()?.join("allowed-network.json"))
+    Ok(crate::places::data_dir()?.join("allowed-network.json"))
 }
 
 fn grant(id: &str, wanted: &[String]) -> Result<()> {
@@ -409,5 +407,30 @@ impl Template {
     fn blocks(&self) -> impl Iterator<Item = (u64, &[u8])> {
         let places = self.places.iter().map(|at| at * self.block as u64);
         places.zip(self.data.chunks(self.block))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_box_gets_only_the_network_it_asks_for() {
+        let net = |hosts: &[&str], ports: &[&str]| {
+            let settings = Settings {
+                allow_hosts: hosts.iter().map(|h| h.to_string()).collect(),
+                publish: ports.iter().map(|p| p.to_string()).collect(),
+                ..Settings::default()
+            };
+            let net = settings.vm_config().unwrap().net;
+            (net.enabled, net.deny_all_egress, net.allow_hosts)
+        };
+        let none = Vec::new;
+        assert_eq!(net(&[], &[]), (false, false, none()));
+        assert_eq!(net(&[], &["8080:80"]), (true, true, none()));
+        assert_eq!(net(&["a.org"], &[]), (true, false, vec!["a.org".into()]));
+        let both = net(&["a.org"], &["8080:80"]);
+        assert_eq!(both, (true, false, vec!["a.org".into()]));
+        assert_eq!(net(&["a.org", ALL_HOSTS], &[]), (true, false, none()));
     }
 }

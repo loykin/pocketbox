@@ -192,6 +192,8 @@ pub struct VmConfig {
     pub data_disk: Option<PathBuf>,
     /// Attach `data_disk` read-only.
     pub data_disk_ro: bool,
+    /// Disks to use instead of Alpine's and `data_disk`.
+    pub disks: Option<crate::embedded::Disks>,
     /// Another ext4 disk, made if missing, that the guest finds by [`PRIVATE_LABEL`] and does not
     /// mount itself. Snapshots leave it out.
     pub private_disk: Option<PathBuf>,
@@ -243,6 +245,7 @@ impl Default for VmConfig {
             mounts: Vec::new(),
             data_disk: None,
             data_disk_ro: false,
+            disks: None,
             private_disk: None,
             data_disk_snapshot: false,
             data_disk_snapshot_state: None,
@@ -3384,7 +3387,8 @@ impl Vm {
             let mut disk = BlockDevice::from_readonly_file(path, file.clone())?;
             if cfg.distro.as_deref() == Some("alpine")
                 && cfg.distro_file.is_none()
-                && let Some(root) = crate::embedded::root()
+                && let Some(root) =
+                    (cfg.disks.as_ref().map(|d| d.root.clone())).or_else(crate::embedded::root)
             {
                 disk = disk.with_image(root);
             }
@@ -3429,9 +3433,9 @@ impl Vm {
                 cfg.data_disk_snapshot,
             )?);
             has_data_disk = true;
-        } else if let Some((file, image)) = crate::embedded::data() {
-            let disk = BlockDevice::from_readonly_file(std::path::Path::new(""), file)?;
-            disks.push(disk.with_image(image));
+        } else if let Some(crate::embedded::Disks { data, .. }) = &cfg.disks {
+            let disk = BlockDevice::from_readonly_file(std::path::Path::new(""), data.0.clone())?;
+            disks.push(disk.with_image(data.1.clone()));
         }
 
         if let Some(expected) = expected_data_disk

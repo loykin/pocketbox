@@ -180,7 +180,7 @@ A release is a tag: pushing `v` and the version in `Cargo.toml` has `.github/wor
 
 ## Layout
 
-- `src/`: the `pocketbox` command, the guest that goes into the executable, and `pack`
+- `src/`: a library for boxes with the guest that goes into the executable (`lib.rs`), and the `pocketbox` command with `pack` (`main.rs`)
 - `crates/pocketbox-cpu/`: the engine that runs guest code fast, with JITs for arm64 and x86-64 and a hypervisor backend
 - `scripts/release/`: the sources and notices that go with a release
 - `third_party/unkernel-rs/`: the VM host library, see [THIRD-PARTY.md](THIRD-PARTY.md)

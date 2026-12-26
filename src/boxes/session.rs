@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unkernel_rs::VsockStream;
@@ -232,9 +232,9 @@ pub struct Command {
     pub user: Option<String>,
     pub cwd: Option<String>,
     pub env: Vec<(String, String)>,
-    /// Whether it has our terminal, or else pipes.
+    /// Whether it has a terminal, or else pipes.
     pub terminal: bool,
-    /// Whether it gets our standard input, if it has no terminal.
+    /// Whether it gets input, if it has no terminal.
     pub stdin: bool,
 }
 
@@ -340,10 +340,16 @@ pub fn go_on<S: Stream>(line: &Line<S>, command: &Command, size: fn() -> (u16, u
     }
 }
 
-/// Connects us with the command until it ends, and says with what, as shells do.
+/// Where the output goes: whether it is that for errors, and what there is.
+pub type Output<'a> = dyn FnMut(bool, &[u8]) -> io::Result<()> + 'a;
+
+/// Connects `input` and `output` with the command until it ends, and says with what, as shells do.
+/// A thread may wait for more input after that.
 pub fn run<S: Stream>(
     line: Arc<Line<S>>,
     command: &Command,
+    input: Box<dyn Read + Send>,
+    output: &mut Output,
     events: Receiver<Event>,
     size: fn() -> (u16, u16),
 ) -> Result<i32> {
@@ -364,10 +370,13 @@ pub fn run<S: Stream>(
                     let signal = if terminal { "HUP" } else { signal };
                     let _ = to.send(SIGNAL, 1, signal.as_bytes());
                     if !std::mem::replace(&mut asked, true) {
-                        let to = to.clone();
+                        // Nothing of the box is kept longer than it is there.
+                        let to = Arc::downgrade(&to);
                         std::thread::spawn(move || {
                             std::thread::sleep(grace);
-                            if to.is_running() {
+                            if let Some(to) = to.upgrade()
+                                && to.is_running()
+                            {
                                 let _ = to.send(SIGNAL, 1, b"KILL");
                             }
                         });
@@ -377,29 +386,26 @@ pub fn run<S: Stream>(
         }
     });
     if (command.terminal || command.stdin) && !line.stdin_over.load(Ordering::SeqCst) {
-        let to = line.clone();
+        let to = Arc::downgrade(&line);
         std::thread::spawn(move || {
-            let mut stdin = io::stdin().lock();
+            let mut input = input;
             let mut piece = [0; PIECE];
-            while let Ok(count) = stdin.read(&mut piece) {
+            while let Ok(count) = input.read(&mut piece) {
+                let Some(to) = to.upgrade() else { return };
                 if count == 0 || to.send(DATA, 0, &piece[..count]).is_err() {
                     break;
                 }
             }
-            let _ = to.send(STDIN_END, 0, &[]);
+            if let Some(to) = to.upgrade() {
+                let _ = to.send(STDIN_END, 0, &[]);
+            }
         });
     }
 
     let result = loop {
         match line.receive() {
             Ok((kind @ (DATA | STDERR), data)) => {
-                let written = if kind == DATA {
-                    let mut out = io::stdout().lock();
-                    out.write_all(&data).and_then(|()| out.flush())
-                } else {
-                    io::stderr().lock().write_all(&data)
-                };
-                if let Err(e) = written {
+                if let Err(e) = output(kind == STDERR, &data) {
                     break Err(format_err!("cannot pass the output on: {e}"));
                 }
             }
@@ -433,117 +439,10 @@ pub fn code_of(error: &str) -> u8 {
     }
 }
 
-/// From here on, what would end this process comes as events. If they do not help, the third
-/// time it ends as it would have. `size` is that of the terminal.
-pub fn events(size: fn() -> (u16, u16)) -> (Sender<Event>, Receiver<Event>) {
-    let (sender, receiver) = channel();
-    system::listen(sender.clone(), size);
-    (sender, receiver)
-}
-
-#[cfg(unix)]
-mod system {
-    use super::{Event, GRACE, Sender};
-
-    pub fn listen(sender: Sender<Event>, _size: fn() -> (u16, u16)) {
-        // SAFETY: only valid signals, and a set and an action that are initialised.
-        let set = unsafe {
-            let mut set: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGWINCH] {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                libc::sigaction(signal, std::ptr::null(), &mut action);
-                // Whoever started us, `nohup` for one, may not want us to hear of it.
-                if action.sa_sigaction != libc::SIG_IGN {
-                    libc::sigaddset(&mut set, signal);
-                }
-            }
-            // All threads that are started from now on have it so too.
-            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-            set
-        };
-        std::thread::spawn(move || {
-            let mut stops = 0;
-            loop {
-                let mut signal = 0;
-                // SAFETY: as above.
-                if unsafe { libc::sigwait(&set, &mut signal) } != 0 {
-                    return;
-                }
-                let name = match signal {
-                    libc::SIGTERM => "TERM",
-                    libc::SIGINT => "INT",
-                    libc::SIGHUP => "HUP",
-                    _ => {
-                        let _ = sender.send(Event::Resize);
-                        continue;
-                    }
-                };
-                stops += 1;
-                if stops == 3 {
-                    std::process::exit(128 + signal);
-                }
-                let _ = sender.send(Event::Stop(name, GRACE));
-            }
-        });
-    }
-}
-
-#[cfg(windows)]
-mod system {
-    use super::{Event, GRACE, Sender};
-    use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
-    }
-
-    static SENDER: OnceLock<Sender<Event>> = OnceLock::new();
-    static STOPS: AtomicU32 = AtomicU32::new(0);
-
-    extern "system" fn handle(kind: u32) -> i32 {
-        // Ctrl+C and Ctrl+Break; the others are the end of the console or of the session.
-        let key = kind < 2;
-        if key && STOPS.fetch_add(1, Ordering::Relaxed) == 2 {
-            return 0;
-        }
-        if let Some(sender) = SENDER.get() {
-            let name = if key { "INT" } else { "TERM" };
-            let _ = sender.send(Event::Stop(name, if key { GRACE } else { GRACE / 4 }));
-        }
-        if !key {
-            // The process ends as soon as this returns.
-            std::thread::sleep(GRACE);
-        }
-        1
-    }
-
-    pub fn listen(sender: Sender<Event>, size: fn() -> (u16, u16)) {
-        if SENDER.set(sender.clone()).is_ok() {
-            // SAFETY: the handler is there as long as the process.
-            unsafe { SetConsoleCtrlHandler(handle, 1) };
-        }
-        // Windows says so only among the keys, which are read as text.
-        std::thread::spawn(move || {
-            let mut last = size();
-            loop {
-                std::thread::sleep(Duration::from_millis(250));
-                let now = size();
-                if now != last && sender.send(Event::Resize).is_err() {
-                    return;
-                }
-                last = now;
-            }
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::channel;
 
     /// The guest's side of a command that is over before we say that it gets no input.
     struct Quick(Mutex<Vec<u8>>, AtomicBool);
@@ -590,6 +489,8 @@ mod tests {
         let size = || (80, 24);
         start(&line, &command, size).unwrap();
         let (_events, receiver) = channel();
-        assert_eq!(run(line, &command, receiver, size).unwrap(), 7);
+        let input = Box::new(io::empty());
+        let code = run(line, &command, input, &mut |_, _| Ok(()), receiver, size);
+        assert_eq!(code.unwrap(), 7);
     }
 }

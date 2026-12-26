@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -215,35 +215,27 @@ fn side_by_side<T: Send>(count: usize, each: impl Fn(usize) -> Result<T> + Sync)
     Ok(done.into_inner().unwrap().into_values().collect())
 }
 
-/// Tells somebody who waits how far it is.
-struct Progress {
+/// Is told how many bytes of how many are done, from any thread.
+pub type Watch<'a> = dyn Fn(u64, u64) + Sync + 'a;
+
+struct Progress<'a> {
     all: u64,
     done: AtomicU64,
-    shown: bool,
+    watch: &'a Watch<'a>,
 }
 
-impl Progress {
-    fn new(all: u64) -> Self {
+impl<'a> Progress<'a> {
+    fn new(all: u64, watch: &'a Watch<'a>) -> Self {
         Self {
             all: all.max(1),
             done: AtomicU64::new(0),
-            shown: io::stderr().is_terminal(),
+            watch,
         }
     }
 
     fn add(&self, bytes: u64) {
         let done = self.done.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        if self.shown {
-            eprint!("\r{:3} %", done * 100 / self.all);
-        }
-    }
-}
-
-impl Drop for Progress {
-    fn drop(&mut self) {
-        if self.shown {
-            eprint!("\r      \r");
-        }
+        (self.watch)(done, self.all);
     }
 }
 
@@ -257,13 +249,18 @@ struct Last {
 
 fn last_file(s3: &S3, start: &str, id: &str) -> Result<PathBuf> {
     let place = hex(&Sha256::digest(format!("{} {start} {id}", s3.name())));
-    let dir = crate::private::data_dir()?.join("backups");
+    let dir = crate::places::data_dir()?.join("backups");
     Ok(dir.join(&place[..32]).with_extension("json"))
 }
 
 /// Puts the box under `place`, into a folder with its name, and deletes all but the last `keep`
 /// backups of it there. Says where it is and how much of it had to be sent.
-pub fn make(path: &Path, place: &str, keep: Option<usize>) -> Result<(String, u64, u64)> {
+pub fn make(
+    path: &Path,
+    place: &str,
+    keep: Option<usize>,
+    watch: &Watch,
+) -> Result<(String, u64, u64)> {
     let name = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -306,7 +303,7 @@ pub fn make(path: &Path, place: &str, keep: Option<usize>) -> Result<(String, u6
                 let same = |b: &Backup| b.name == last.name && b.etag == last.etag;
                 there.iter().any(same)
             });
-            let (last, sent) = upload(s3, start, &name, &file, len, last)?;
+            let (last, sent) = upload(s3, start, &name, &file, len, last, watch)?;
             // Without it the next one is sent as a whole.
             let _ = std::fs::create_dir_all(known.parent().unwrap())
                 .and_then(|()| std::fs::write(&known, serde_json::to_vec(&last)?));
@@ -354,6 +351,7 @@ fn upload(
     file: &File,
     len: u64,
     last: Option<Last>,
+    watch: &Watch,
 ) -> Result<(Last, u64)> {
     let key = format!("{start}{name}");
     let parts = Parts::of(file, len, Parts::size_for(len))?;
@@ -362,7 +360,7 @@ fn upload(
     let answer = text(s3.request("POST", &key, &[("uploads", "")], &headers, &[])??)?;
     let id = element(&answer, "UploadId")
         .ok_or_else(|| format_err!("the storage did not start an upload"))?;
-    let (sent, progress) = (AtomicU64::new(0), Progress::new(len));
+    let (sent, progress) = (AtomicU64::new(0), Progress::new(len, watch));
 
     let part = |i: usize| -> Result<String> {
         let number = (i + 1).to_string();
@@ -432,7 +430,7 @@ pub fn list(place: &str) -> Result<Vec<Backup>> {
 }
 
 /// Gets the backup, or the newest one if `from` is where those of a box are.
-pub fn fetch(from: &str, to: Option<PathBuf>) -> Result<PathBuf> {
+pub fn fetch(from: &str, to: Option<PathBuf>, watch: &Watch) -> Result<PathBuf> {
     let from = from.trim_end_matches(['/', std::path::MAIN_SEPARATOR]);
     let split = |text: &str| {
         let (start, end) = text.rsplit_once(['/', std::path::MAIN_SEPARATOR])?;
@@ -487,6 +485,7 @@ pub fn fetch(from: &str, to: Option<PathBuf>) -> Result<PathBuf> {
                 &format!("{start}{}", backup.name),
                 &backup,
                 new.as_file(),
+                watch,
             )?;
             if !is_one(new.path()) {
                 bail!("{from} is damaged");
@@ -497,7 +496,7 @@ pub fn fetch(from: &str, to: Option<PathBuf>) -> Result<PathBuf> {
     Ok(to)
 }
 
-fn download(s3: &S3, key: &str, backup: &Backup, file: &File) -> Result<()> {
+fn download(s3: &S3, key: &str, backup: &Backup, file: &File, watch: &Watch) -> Result<()> {
     let len = backup.size;
     let head = s3.request("HEAD", key, &[], &[], &[])??;
     let content = head.header(CONTENT).map(String::from);
@@ -506,7 +505,7 @@ fn download(s3: &S3, key: &str, backup: &Backup, file: &File) -> Result<()> {
         .and_then(|c| c.split('-').next()?.parse().ok())
         .filter(|size| (PART..=1 << 30).contains(size))
         .unwrap_or(PART);
-    let progress = Progress::new(len);
+    let progress = Progress::new(len, watch);
     let hashes = side_by_side(len.div_ceil(size) as usize, |i| {
         let at = i as u64 * size;
         let end = (at + size).min(len);

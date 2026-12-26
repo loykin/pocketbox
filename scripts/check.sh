@@ -30,7 +30,7 @@ tests() {
 }
 # The command, and the VM library with our engine, which it does not prefer by itself.
 machines() {
-	tests "$@" --test cli
+	tests "$@" --test cli --test library
 	(
 		export POCKETBOX_JIT=1
 		tests "$@" --test integration --test lab_switch --test custom_net_device -- \

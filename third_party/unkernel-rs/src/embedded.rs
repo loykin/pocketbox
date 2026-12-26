@@ -27,17 +27,19 @@ pub fn provide_root(image: Arc<dyn Image>) {
     *ROOT.lock().unwrap() = Some(image);
 }
 
-type InFile = (Arc<File>, Arc<dyn Image>);
-static DATA: Mutex<Option<InFile>> = Mutex::new(None);
-
-/// Makes VMs that boot from now on use `image`, which is in `file`, as their data disk. Snapshots
-/// of a VM do not know it.
-pub fn provide_data(file: Arc<File>, image: Arc<dyn Image>) {
-    *DATA.lock().unwrap() = Some((file, image));
+/// Disks for one VM that the program brings itself.
+#[derive(Clone)]
+pub struct Disks {
+    /// Labelled `kwroot`, instead of the Alpine image.
+    pub root: Arc<dyn Image>,
+    /// The data disk, and the file it is in. Snapshots of a VM do not know it.
+    pub data: (Arc<File>, Arc<dyn Image>),
 }
 
-pub(crate) fn data() -> Option<InFile> {
-    DATA.lock().unwrap().clone()
+impl std::fmt::Debug for Disks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Disks").finish_non_exhaustive()
+    }
 }
 
 pub(crate) fn root() -> Option<Arc<dyn Image>> {

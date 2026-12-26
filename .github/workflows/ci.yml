@@ -106,7 +106,7 @@ jobs:
         run: cargo test --release --locked --workspace --lib --bins --no-fail-fast
       - name: Command
         if: ${{ !cancelled() }}
-        run: cargo test --release --locked --workspace --test cli
+        run: cargo test --release --locked --workspace --test cli --test library
       # The storage in the tests is ours too: this one knows S3 from others.
       - name: Backups to SeaweedFS
         if: ${{ !cancelled() && runner.os == 'Linux' }}

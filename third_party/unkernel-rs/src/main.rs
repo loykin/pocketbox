@@ -365,6 +365,7 @@ impl CommonVmArgs {
             data_disk_snapshot: self.disk_snapshot,
             data_disk_snapshot_state: None,
             private_disk: None,
+            disks: None,
             workspace_snapshots: Vec::new(),
             net: NetConfig {
                 enabled: net_enabled,

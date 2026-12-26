@@ -32,8 +32,9 @@ pub struct Info {
     pub publish: Vec<String>,
 }
 
+/// What the file says: where to knock, and what to say.
 #[derive(Serialize, Deserialize)]
-struct Door {
+struct Key {
     port: u16,
     secret: String,
 }
@@ -42,7 +43,7 @@ struct Door {
 #[serde(rename_all = "kebab-case")]
 enum Request {
     Status,
-    /// To end within so many milliseconds. The connection ends with the process.
+    /// To end within so many milliseconds. The connection ends with the box.
     Stop(u64),
     /// Answered with a line that says what went wrong, or nothing.
     Pause,
@@ -53,7 +54,7 @@ enum Request {
 fn door_file(path: &Path) -> Result<PathBuf> {
     let path = path.canonicalize()?;
     let name = hex(&Sha256::digest(path.as_os_str().as_encoded_bytes()));
-    let dir = crate::private::data_dir()?.join("running");
+    let dir = crate::places::data_dir()?.join("running");
     Ok(dir.join(&name[..32]).with_extension("json"))
 }
 
@@ -129,10 +130,30 @@ impl Guests {
 /// Keeps the box as it is now and ends its run.
 pub type Pause = dyn Fn() -> Result<()> + Send + Sync;
 
+/// What those need who get at the box, as long as it is there.
+#[derive(Clone)]
+struct Inside {
+    vm: Arc<Vm>,
+    pause: Arc<Pause>,
+}
+
+/// Those who wait until the box is gone. None: it is.
+type Waiting = Mutex<Option<Vec<TcpStream>>>;
+
+struct Door {
+    port: u16,
+    secret: String,
+    info: Info,
+    events: Mutex<Option<Sender<Event>>>,
+    guests: Guests,
+    inside: Mutex<Option<Inside>>,
+    waiting: Waiting,
+}
+
 /// While there is one, others can get at the box.
 pub struct Host {
     file: PathBuf,
-    guests: Arc<Guests>,
+    door: Arc<Door>,
 }
 
 impl Host {
@@ -144,7 +165,7 @@ impl Host {
         pause: Arc<Pause>,
     ) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let door = Door {
+        let key = Key {
             port: listener.local_addr()?.port(),
             secret: question(),
         };
@@ -152,91 +173,134 @@ impl Host {
         let dir = file.parent().unwrap();
         std::fs::create_dir_all(dir)?;
         let mut new = tempfile::NamedTempFile::new_in(dir)?;
-        new.write_all(&serde_json::to_vec(&door)?)?;
+        new.write_all(&serde_json::to_vec(&key)?)?;
         new.persist(&file)?;
-        let guests = Arc::new(Guests::default());
-        let there = guests.clone();
+        let door = Arc::new(Door {
+            port: key.port,
+            secret: key.secret,
+            info,
+            events: Mutex::new(Some(events)),
+            guests: Guests::default(),
+            inside: Mutex::new(Some(Inside { vm, pause })),
+            waiting: Mutex::new(Some(Vec::new())),
+        });
+        let there = door.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (vm, info, events) = (vm.clone(), info.clone(), events.clone());
-                let (guests, pause) = (there.clone(), pause.clone());
-                let secret = door.secret.clone();
+                if there.waiting.lock().unwrap().is_none() {
+                    return;
+                }
+                let door = there.clone();
                 std::thread::spawn(move || {
-                    let _ = answer(stream, &secret, &vm, &info, &events, &guests, &*pause);
+                    let _ = answer(stream, &door);
                 });
             }
         });
-        Ok(Self { file, guests })
+        Ok(Self { file, door })
     }
 
     /// Asks the commands of others to end, too.
     pub fn stop(&self, grace: Duration) {
-        self.guests.signal("TERM");
+        self.door.guests.signal("TERM");
         // A shell with a terminal ends only with this.
-        self.guests.signal("HUP");
-        let guests = self.guests.clone();
+        self.door.guests.signal("HUP");
+        let door = self.door.clone();
         std::thread::spawn(move || {
             std::thread::sleep(grace);
-            guests.signal("KILL");
+            door.guests.signal("KILL");
         });
     }
 
-    /// Waits for the commands of others, and lets no more in.
-    pub fn close(&self) {
-        let mut streams = self.guests.streams.lock().unwrap();
+    /// Waits for the commands of others, and lets no more in. If there are some, it calls `waits`.
+    pub fn close(&self, waits: impl FnOnce()) {
+        let guests = &self.door.guests;
+        let mut streams = guests.streams.lock().unwrap();
         if !streams.to.is_empty() {
-            eprintln!("The box runs until the other commands in it have ended.");
+            waits();
         }
         while !streams.to.is_empty() {
-            streams = self.guests.changed.wait(streams).unwrap();
+            streams = guests.changed.wait(streams).unwrap();
         }
         streams.closed = true;
     }
 
-    /// Nobody needs to look for it any more.
-    pub fn forget(&self) {
+    /// Lets go of the VM, and nobody finds it any more. This is to be before its file is free:
+    /// the next one who has that is found in the same way.
+    pub fn leave(&self) {
         let _ = std::fs::remove_file(&self.file);
+        self.door.inside.lock().unwrap().take();
+        self.door.events.lock().unwrap().take();
+    }
+
+    /// The box is gone, for those who wait for that.
+    pub fn forget(&self) {
+        let waiting = self.door.waiting.lock().unwrap().take();
+        for stream in waiting.into_iter().flatten() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        // So that the listener sees it, too.
+        let address = (Ipv4Addr::LOCALHOST, self.door.port).into();
+        let _ = TcpStream::connect_timeout(&address, PATIENCE);
     }
 }
 
-fn answer(
-    mut stream: TcpStream,
-    secret: &str,
-    vm: &Vm,
-    info: &Info,
-    events: &Sender<Event>,
-    guests: &Guests,
-    pause: &Pause,
-) -> Result<()> {
+/// Returns when the box is gone, or whoever has the other end.
+fn wait(mut stream: TcpStream, waiting: &Waiting) -> Result<()> {
+    if let Some(waiting) = &mut *waiting.lock().unwrap() {
+        waiting.push(stream.try_clone()?);
+    } else {
+        return Ok(());
+    }
+    let _ = stream.read(&mut [0]);
+    Ok(())
+}
+
+fn answer(mut stream: TcpStream, door: &Door) -> Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(PATIENCE))?;
     let asked = read_line(&mut stream)?;
     let ours = question();
-    let shown = proof(secret, &asked, "host");
+    let shown = proof(&door.secret, &asked, "host");
     write_line(&mut stream, &format!("{ours} {shown}"))?;
-    if read_line(&mut stream)? != proof(secret, &ours, "user") {
+    if read_line(&mut stream)? != proof(&door.secret, &ours, "user") {
         return Ok(());
     }
     let request = serde_json::from_str(&read_line(&mut stream)?)?;
     if let Request::Session = request {
-        return pass(stream, vm, info, guests);
+        return pass(stream, door);
     }
-    write_line(&mut stream, &serde_json::to_string(info)?)?;
+    write_line(&mut stream, &serde_json::to_string(&door.info)?)?;
     stream.set_read_timeout(None)?;
     if let Request::Stop(millis) = request {
-        let _ = events.send(Event::Stop("TERM", Duration::from_millis(millis)));
-        let _ = stream.read(&mut [0]);
+        let stop = Event::Stop("TERM", Duration::from_millis(millis));
+        if let Some(events) = &*door.events.lock().unwrap() {
+            let _ = events.send(stop);
+        }
+        wait(stream, &door.waiting)?;
     } else if let Request::Pause = request {
-        let error = pause().err().map(|e| format!("{e:#}").replace('\n', " "));
-        write_line(&mut stream, &error.unwrap_or_default())?;
-        let _ = stream.read(&mut [0]);
+        let Some(inside) = door.inside.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        let error = (inside.pause)().err();
+        let error = error.map(|e| format!("{e:#}").replace('\n', " "));
+        let written = write_line(&mut stream, &error.unwrap_or_default());
+        // The box waits for this before it is gone.
+        drop(inside);
+        written?;
+        wait(stream, &door.waiting)?;
     }
     Ok(())
 }
 
 /// Connects somebody with the terminal server.
-fn pass(mut stream: TcpStream, vm: &Vm, info: &Info, guests: &Guests) -> Result<()> {
-    let mut guest = connect(vm)?;
+fn pass(mut stream: TcpStream, door: &Door) -> Result<()> {
+    let guests = &door.guests;
+    let mut guest = {
+        let Some(inside) = door.inside.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        connect(&inside.vm)?
+    };
     let to = Arc::new(Mutex::new(guest.clone()));
     let id = {
         let mut streams = guests.streams.lock().unwrap();
@@ -249,7 +313,7 @@ fn pass(mut stream: TcpStream, vm: &Vm, info: &Info, guests: &Guests) -> Result<
         id
     };
     let both = || -> Result<()> {
-        write_line(&mut stream, &serde_json::to_string(info)?)?;
+        write_line(&mut stream, &serde_json::to_string(&door.info)?)?;
         stream.set_read_timeout(None)?;
         let mut from = stream.try_clone()?;
         std::thread::spawn(move || {
@@ -282,7 +346,7 @@ fn ask(path: &Path, request: &Request) -> Result<Option<(TcpStream, Info)>> {
     };
     // One that was killed left it.
     let try_it = || -> Result<(TcpStream, Info)> {
-        let door: Door = serde_json::from_slice(&door)?;
+        let door: Key = serde_json::from_slice(&door)?;
         let address = (Ipv4Addr::LOCALHOST, door.port).into();
         let mut stream = TcpStream::connect_timeout(&address, PATIENCE)?;
         stream.set_nodelay(true)?;
