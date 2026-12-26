@@ -74,7 +74,7 @@ jobs:
           cat > target/x86-guest/SOURCES.txt <<EOF
           unkernel.wasm is Linux, GPL-2.0-only, with the emulator of unkernel, GPL-2.0-or-later.
           Its source: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/experiments/x86,
-          where kernel.sh gets and builds it. x86.ext4 is Alpine Linux 3.25, whose packages have
+          where kernel.sh gets and builds it. The two .ext4 are Alpine Linux 3.25, whose packages have
           their sources at https://gitlab.alpinelinux.org/alpine/aports.
           EOF
       # Only for the jobs below
@@ -123,3 +123,6 @@ jobs:
       - name: Test
         if: ${{ !cancelled() }}
         run: experiments/x86/test.sh target/release/unkernel-rs target/x86-guest
+      - name: Compare with arm64
+        if: ${{ !cancelled() }}
+        run: experiments/x86/compare.sh target/release/unkernel-rs target/x86-guest
