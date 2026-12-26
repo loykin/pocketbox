@@ -17,6 +17,7 @@ Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and w
 - `host.rs`: the CPUs are gone before the memory
 - `host.rs`: shutdown without waiting for the guest's init
 - `host.rs`, `host/frozen.rs`, `vsock.rs`, `vsock/saved.rs`, `fs9p.rs`, `fs9p/saved.rs`, `limits.rs`, `lib.rs`: a guest stands still where its memory was taken, and goes on elsewhere with its connections and mounts
+- `host.rs`: x86-64 tasks on our engine, for the kernel of `experiments/x86`
 - `Cargo.toml`: the dependency, and no profile, which belongs to the workspace
 
 `src/main.rs` of pocketbox began as its command line, used under its MIT licence.

@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: pocketbox <pocketbox@localhost>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+Subject: [PATCH] wasm: let the host run x86-64 tasks
+
+The host gets the registers and the page tables before the emulator does,
+and says what is left for the emulator. It is told about changed page
+tables, written code and raised interrupts.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
+index f245df77c..1690dfd92 100644
+--- a/arch/wasm/include/asm/kwcpu.h
++++ b/arch/wasm/include/asm/kwcpu.h
+@@ -20,4 +20,23 @@ void kw_cpu_start(void);
+ extern struct kw_cpu *const wasm_kw_cpu;
+ #endif
+ 
++/* pocketbox: the host may run x86 tasks itself (KW_HOST_*: it did not). */
++#define KW_HOST_NONE	0x100
++#define KW_HOST_ONE	0x101
++u32 kw_host_x64_run(struct kw_cpu *cpu, struct kw_x64_regs *regs)
++	__attribute__((import_module("unkernel_rs"), import_name("x64_run")));
++void kw_host_x64_flush(u64 start, u64 end)
++	__attribute__((import_module("unkernel_rs"), import_name("x64_flush")));
++void kw_host_x64_wrote(u64 at, u64 len)
++	__attribute__((import_module("unkernel_rs"), import_name("x64_wrote")));
++void kw_host_x64_kick(void)
++	__attribute__((import_module("unkernel_rs"), import_name("x64_kick")));
++#define kw_flush_tlb_all(cpu) \
++	do { kw_host_x64_flush(0, ~0ULL); (kw_flush_tlb_all)(cpu); } while (0)
++#define kw_set_pgd(cpu, pgd) \
++	do { kw_host_x64_flush(0, ~0ULL); (kw_set_pgd)(cpu, pgd); } while (0)
++#define kw_flush_tlb_range(cpu, start, end) \
++	do { u64 __s = (start), __e = (end); kw_host_x64_flush(__s, __e); \
++	     (kw_flush_tlb_range)(cpu, __s, __e); } while (0)
++
+ #endif /* _ASM_WASM_KWCPU_H */
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+index 72a245b8c..b04e383ff 100644
+--- a/arch/wasm/kernel/irq.c
++++ b/arch/wasm/kernel/irq.c
+@@ -18,6 +18,7 @@
+ #include <linux/atomic.h>
+ #include <linux/export.h>
+ #include <asm/irq.h>
++#include <asm/kwcpu.h>
+ #include <asm/irq_regs.h>
+ #include <asm/kwprof.h>
+ #include <asm/park.h>
+@@ -57,6 +58,7 @@ void kw_irq_raise(int cpu, u32 bits)
+ 	atomic_or(bits, (atomic_t *)word);
+ 	/* Ends an idle wait: memory.atomic.wait32 there, Atomics.waitAsync on CPU 0. */
+ 	__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
++	kw_host_x64_kick();
+ }
+ 
+ /*
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+index 404434a21..f7691dee3 100644
+--- a/arch/wasm/kernel/traps.c
++++ b/arch/wasm/kernel/traps.c
+@@ -516,7 +516,25 @@ void x86_user_mode_loop(struct pt_regs *regs)
+ #else
+ 		local_irq_enable();
+ #endif
+-		ev = kw_x64_run_stacked(cpu, regs->x86);
++		for (;;) {
++			u64 rest;
++
++			ev = step ? KW_HOST_NONE : kw_host_x64_run(cpu, regs->x86);
++			if (ev < KW_HOST_NONE)
++				break;
++			/* Code may have been written meanwhile: check it again. */
++			(kw_flush_tlb_all)(cpu);
++			if (ev == KW_HOST_NONE) {
++				ev = kw_x64_run_stacked(cpu, regs->x86);
++				break;
++			}
++			rest = cpu->budget - 1;
++			cpu->budget = 1;
++			ev = kw_x64_run_stacked(cpu, regs->x86);
++			cpu->budget += rest;
++			if (ev != KW_EV_BUDGET || !cpu->budget)
++				break;
++		}
+ 		local_irq_disable();
+ 
+ 		if (unlikely(prof) && kw_prof_leave(cpu, regs, ev, prof_rest))
+@@ -580,7 +598,8 @@ void x86_user_mode_loop(struct pt_regs *regs)
+ 		case KW_EV_BUDGET:
+ 		case KW_EV_INTERRUPT:
+ 			do_user_interrupt(regs);
+-			cpu->budget = shadow_again ? KW_SHADOW_SLICE : KW_SLICE;
++			/* On the host it counts nanoseconds. */
++			cpu->budget = shadow_again ? KW_SHADOW_SLICE : 10 * KW_SLICE;
+ 			break;
+ 		case KW_EV_ILLEGAL:
+ 			x86_do_user_trap(regs, SIGILL, ILL_ILLOPN, regs->x86->rip, 6, 0);
+diff --git a/arch/wasm/kernel/x86_cpu.c b/arch/wasm/kernel/x86_cpu.c
+index aebc1228c..7e0bd24e8 100644
+--- a/arch/wasm/kernel/x86_cpu.c
++++ b/arch/wasm/kernel/x86_cpu.c
+@@ -109,6 +109,7 @@ void kw_x86_code_written(const void *p, unsigned long len)
+ {
+ 	preempt_disable();
+ 	kw_x64_code_written(wasm_kw_cpu, (unsigned long)p, len);
++	kw_host_x64_wrote((unsigned long)p, len);
+ 	preempt_enable();
+ }
+ 
+-- 
+pocketbox

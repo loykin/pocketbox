@@ -15,6 +15,10 @@ pub mod patch;
 #[cfg(target_arch = "aarch64")]
 mod simd;
 mod soft;
+#[cfg(target_arch = "x86_64")]
+pub mod x86;
+#[cfg(target_arch = "x86_64")]
+mod x86dec;
 
 /// Without a hypervisor to use.
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]

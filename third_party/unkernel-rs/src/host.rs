@@ -1511,6 +1511,8 @@ impl VmState {
 
     /// Interrupts the CPUs in user code that have an interrupt pending.
     fn kick_cpus(&self) {
+        #[cfg(target_arch = "x86_64")]
+        pocketbox_cpu::x86::kick();
         for cpu in &self.cpus {
             if let Some(kick) = &cpu.kick {
                 kick.check();
@@ -2252,6 +2254,45 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "direct_kick",
         |caller: Caller<'_, TaskStore>| caller.data().vm.kick_cpus(),
     )?;
+
+    linker.func_wrap("unkernel", "wasm_sync_begin", || {})?;
+    linker.func_wrap("unkernel", "wasm_sync_end", || {})?;
+    // Experiment: x86-64 tasks on our JIT (only a kernel built for it imports these)
+    #[cfg(target_arch = "x86_64")]
+    {
+        linker.func_wrap(
+            "unkernel_rs",
+            "x64_run",
+            |caller: Caller<'_, TaskStore>, cpu: i64, regs: i64| -> Result<i32> {
+                let data = caller.data();
+                if data.vm.exited.load(Ordering::SeqCst) || !data.vm.pause.wait_if_paused() {
+                    return Err(format_err!("vm_exited"));
+                }
+                let base = data.vm.memory.data().as_ptr() as *mut u8;
+                // SAFETY: the experiment has one VM, whose memory stays.
+                Ok(unsafe {
+                    pocketbox_cpu::x86::run(
+                        base,
+                        data.vm.memory_bytes,
+                        data.cpu_id,
+                        cpu as u64,
+                        regs as u64,
+                    )
+                })
+            },
+        )?;
+        linker.func_wrap(
+            "unkernel_rs",
+            "x64_flush",
+            |caller: Caller<'_, TaskStore>, start: i64, end: i64| {
+                pocketbox_cpu::x86::flush(caller.data().cpu_id, start as u64, end as u64);
+            },
+        )?;
+        linker.func_wrap("unkernel_rs", "x64_kick", pocketbox_cpu::x86::kick)?;
+        linker.func_wrap("unkernel_rs", "x64_wrote", |at: i64, len: i64| {
+            pocketbox_cpu::x86::wrote(at as u64, len as u64)
+        })?;
+    }
 
     // 6. Disabled air-gapped headless stubs (fb, virtio, shm, net, input, sound)
     linker.func_wrap("unkernel", "wasm_driver_fb_init", || -> i64 {
