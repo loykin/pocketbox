@@ -1,8 +1,13 @@
-//! A box that runs in this process, from its start until its file is free again.
+//! A box that runs in this process, from its start until its file is free again, and its commands,
+//! with a terminal or without. Another process can start more of them, and stop or pause it.
 
-use super::session::{self, Command, Event, Line, Output};
-use super::{Open, Settings, control, paused};
+pub use super::session::{Command, Event, GRACE, Output, code_of};
+
+use super::session::{self, Line};
+use super::{Open, RunInfo, Settings, control, paused};
+use crate::error::outside;
 use std::io::Read;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -19,11 +24,13 @@ pub struct Plan {
     pub settings: Settings,
     /// The folder it sees at /work.
     pub work: Option<PathBuf>,
+    /// Whether it cannot change that.
     pub read_only: bool,
     /// Whether it goes on where it was paused, with the command and settings it had then.
     pub resume: bool,
 }
 
+/// A box that runs. It ends when this is dropped, or better with [`end`](Self::end).
 pub struct Running {
     inside: Option<Inside>,
     host: Arc<control::Host>,
@@ -49,6 +56,16 @@ impl Running {
     /// Starts the box at `path`, which is `open`, for `command`. What comes from `events` is for
     /// it, and others who get at the box use `sender`.
     pub fn start(
+        path: &Path,
+        open: Open,
+        plan: Plan,
+        command: Command,
+        events: (Sender<Event>, Receiver<Event>),
+    ) -> crate::Result<Self> {
+        outside(|| Self::start_it(path, open, plan, command, events))
+    }
+
+    fn start_it(
         path: &Path,
         open: Open,
         plan: Plan,
@@ -91,7 +108,7 @@ impl Running {
         };
         let (line, open) = (Arc::new(line), Arc::new(open));
         let since = now();
-        let info = control::Info {
+        let info = RunInfo {
             pid: std::process::id(),
             since,
             command: command.program.clone(),
@@ -100,8 +117,8 @@ impl Running {
             publish: settings.publish.clone(),
         };
         let pause = {
-            let info = paused::Info {
-                version: paused::Info::version(),
+            let info = paused::PauseInfo {
+                version: paused::PauseInfo::version(),
                 engine: pocketbox_cpu::enabled(),
                 since,
                 command: command.program.clone(),
@@ -155,6 +172,15 @@ impl Running {
         input: Box<dyn Read + Send>,
         output: &mut Output,
         size: Size,
+    ) -> crate::Result<i32> {
+        outside(|| self.run_it(input, output, size))
+    }
+
+    fn run_it(
+        &mut self,
+        input: Box<dyn Read + Send>,
+        output: &mut Output,
+        size: Size,
     ) -> Result<i32> {
         let (Some(Inside { line, open, .. }), Some(events)) = (&self.inside, self.events.take())
         else {
@@ -181,8 +207,8 @@ impl Running {
 
     /// Ends the box, after the commands of others in it; if there are some, it calls `waits`
     /// before. Then its file is free for the next one.
-    pub fn end(mut self, waits: impl FnOnce()) -> Result<()> {
-        self.finish(waits)
+    pub fn end(mut self, waits: impl FnOnce()) -> crate::Result<()> {
+        outside(|| self.finish(waits))
     }
 
     fn finish(&mut self, waits: impl FnOnce()) -> Result<()> {
@@ -199,7 +225,7 @@ impl Running {
         self.host.leave();
         open.drop_with((vm, line));
         self.host.forget();
-        closed
+        Ok(closed?)
     }
 }
 
@@ -209,12 +235,47 @@ impl Drop for Running {
     }
 }
 
+/// A connection with a box that runs, maybe in another process, for one more command in it.
+pub struct Attached {
+    stream: TcpStream,
+    info: RunInfo,
+}
+
+impl Attached {
+    /// None if the box at `path` does not run, or belongs to another user.
+    pub fn new(path: &Path) -> crate::Result<Option<Self>> {
+        let found = outside(|| control::session(path))?;
+        Ok(found.map(|(stream, info)| Self { stream, info }))
+    }
+
+    /// What there is to know about that box.
+    pub fn info(&self) -> &RunInfo {
+        &self.info
+    }
+
+    /// Runs the command, and says with what it ended.
+    pub fn run(
+        self,
+        command: &Command,
+        input: Box<dyn Read + Send>,
+        output: &mut Output,
+        events: Receiver<Event>,
+        size: Size,
+    ) -> crate::Result<i32> {
+        outside(|| {
+            let line = Arc::new(Line::new(self.stream, Default::default()));
+            session::start(&line, command, size)?;
+            session::run(line, command, input, output, events, size)
+        })
+    }
+}
+
 /// Keeps the box as it is now in its file, and ends the VM. If that fails, the box goes on.
 fn pause(
     vm: &Vm,
     line: &Line<VsockStream>,
     open: &Open,
-    mut info: paused::Info,
+    mut info: paused::PauseInfo,
     settings: &Settings,
 ) -> Result<()> {
     let end = Instant::now() + Duration::from_secs(5);

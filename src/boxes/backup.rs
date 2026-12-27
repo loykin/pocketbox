@@ -58,9 +58,13 @@ fn iso_of(day: &str, time: &str) -> String {
     format!("{y}-{m}-{d}T{}:{}:{}Z", &time[..2], &time[2..4], &time[4..])
 }
 
+/// A box as it was, in a file or an object.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Backup {
     /// The file or the object without what is before it: the time and the start of the box's id.
     pub name: String,
+    /// Its bytes.
     pub size: u64,
     etag: String,
 }
@@ -80,6 +84,7 @@ impl Backup {
         })
     }
 
+    /// When it was made, as [`iso`] has it.
     pub fn made(&self) -> String {
         iso_of(&self.name[..8], &self.name[9..15])
     }
@@ -253,14 +258,21 @@ fn last_file(s3: &S3, start: &str, id: &str) -> Result<PathBuf> {
     Ok(dir.join(&place[..32]).with_extension("json"))
 }
 
+/// A backup that was just made.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Sent {
+    /// Where it is, as [`fetch`](super::fetch) takes it.
+    pub to: String,
+    /// Its bytes.
+    pub size: u64,
+    /// How many of them had to be sent: the place had the others from the last one.
+    pub sent: u64,
+}
+
 /// Puts the box under `place`, into a folder with its name, and deletes all but the last `keep`
 /// backups of it there. Says where it is and how much of it had to be sent.
-pub fn make(
-    path: &Path,
-    place: &str,
-    keep: Option<usize>,
-    watch: &Watch,
-) -> Result<(String, u64, u64)> {
+pub fn make(path: &Path, place: &str, keep: Option<usize>, watch: &Watch) -> Result<Sent> {
     let name = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -317,7 +329,11 @@ pub fn make(
             place.delete(old)?;
         }
     }
-    Ok((format!("{to}/{name}"), len, sent))
+    Ok(Sent {
+        to: format!("{to}/{name}"),
+        size: len,
+        sent,
+    })
 }
 
 /// Copies to a file that has its name only when it is complete.

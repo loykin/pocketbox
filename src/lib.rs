@@ -1,16 +1,26 @@
 //! Boxes for other programs: a Linux in one file, that runs inside the process which opens it.
 //!
-//! [`Machine`] is the short way to use one; [`boxes`] has all of it. This is what the command `pocketbox` is made of. Nothing in here uses the terminal, waits for
-//! signals or ends the process. The interface is not settled yet.
+//! [`Machine`] is the short way to use one; [`boxes`] has what there is to do with their files, and
+//! commands with a terminal. The command `pocketbox` is made of this. Nothing in here uses the
+//! terminal, waits for signals or ends the process. The interface is not settled yet.
+//!
+//! What it is made of itself does not show: of other libraries, only the traits of serde are part of
+//! the interface.
+
+#![warn(missing_docs)]
 
 pub mod boxes;
-pub mod embedded;
+mod embedded;
+mod error;
 pub mod machine;
 pub mod places;
 
+#[doc(hidden)]
+pub use embedded::files as guest_files;
+pub use error::{Error, ErrorKind, Result};
 pub use machine::{Machine, Output, Process};
-pub use wasmtime::{Error, Result};
 
+/// The version of this library.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Has faults on macOS found with signals, before the first VM. Programs signed by Apple, such as

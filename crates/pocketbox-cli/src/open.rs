@@ -2,11 +2,11 @@
 
 use crate::args::BoxArgs;
 use crate::terminal::{RawModeGuard, events, terminal_size};
-use pocketbox::boxes::session::{self, Command};
-use pocketbox::boxes::{self, Open, Plan, Running, Settings, control};
+use pocketbox::ErrorKind;
+use pocketbox::boxes::running::{Attached, Command, Plan, Running};
+use pocketbox::boxes::{Open, Settings};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wasmtime::{Result, bail, format_err};
 
@@ -89,7 +89,18 @@ pub fn ask_for_network(open: &Open, path: &Path, settings: &Settings) -> Result<
             "not allowed; `pocketbox set {name} --no-hosts --no-ports` makes it a box without network"
         );
     }
-    open.trust(settings)
+    Ok(open.trust(settings)?)
+}
+
+/// The folder a box sees when none is named: the current one, unless that is far more than a
+/// project.
+fn work_folder() -> Result<Option<PathBuf>> {
+    let dir = std::env::current_dir()?;
+    let real = dir.canonicalize()?;
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .and_then(|home| Path::new(&home).canonicalize().ok());
+    let too_much = real.parent().is_none() || home.is_some_and(|home| home.starts_with(&real));
+    Ok((!too_much).then_some(dir))
 }
 
 pub fn cmd_open(file: &Path, start: Start, mut command: Command) -> Result<i32> {
@@ -105,8 +116,8 @@ pub fn cmd_open(file: &Path, start: Start, mut command: Command) -> Result<i32> 
     let open = loop {
         match Open::new(file) {
             Ok(open) => break open,
-            Err(e) if e.downcast_ref::<boxes::Busy>().is_some() => {
-                if let Some((stream, info)) = control::session(file)? {
+            Err(e) if e.kind() == ErrorKind::Busy => {
+                if let Some(running) = Attached::new(file)? {
                     if start.start.is_some()
                         || start.work.is_some()
                         || start.read_only
@@ -118,7 +129,8 @@ pub fn cmd_open(file: &Path, start: Start, mut command: Command) -> Result<i32> 
                             file.display()
                         );
                     }
-                    if let Some(work) = info.work.filter(|_| !start.no_work) {
+                    let work = running.info().work.clone();
+                    if let Some(work) = work.filter(|_| !start.no_work) {
                         if std::env::current_dir().ok().as_ref() != Some(&work) {
                             eprintln!("It is running already, with {} at /work.", work.display());
                         }
@@ -126,28 +138,20 @@ pub fn cmd_open(file: &Path, start: Start, mut command: Command) -> Result<i32> 
                     }
                     check_terminal(&command)?;
                     let _raw = command.terminal.then(RawModeGuard::enter);
-                    let line = Arc::new(session::Line::new(stream, Default::default()));
-                    session::start(&line, &command, terminal_size)?;
                     let input = Box::new(io::stdin());
-                    return session::run(
-                        line,
-                        &command,
-                        input,
-                        &mut pass_on,
-                        events,
-                        terminal_size,
-                    );
+                    let code = running.run(&command, input, &mut pass_on, events, terminal_size)?;
+                    return Ok(code);
                 }
                 // It may be about to start, or to end.
                 if Instant::now() > end {
-                    return Err(e);
+                    return Err(e.into());
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     };
-    let paused = open.memory.info()?;
+    let paused = open.paused()?;
     let paused = if start.anew { None } else { paused };
     if let Some(info) = &paused {
         info.check().map_err(|e| {
@@ -180,7 +184,7 @@ pub fn cmd_open(file: &Path, start: Start, mut command: Command) -> Result<i32> 
         Some(dir) => Some(std::path::absolute(dir)?),
         None if had_work == Some(false) => None,
         None => {
-            let dir = boxes::work_folder()?;
+            let dir = work_folder()?;
             if dir.is_none() && had_work.is_some() {
                 bail!("it was paused with a folder at /work: `--work DIR` says which one it gets");
             }
@@ -232,7 +236,7 @@ pub fn cmd_open(file: &Path, start: Start, mut command: Command) -> Result<i32> 
         );
     }
     running.end(|| eprintln!("The box runs until the other commands in it have ended."))?;
-    if paused { Ok(PAUSED) } else { result }
+    if paused { Ok(PAUSED) } else { Ok(result?) }
 }
 
 /// The exit status of a run that was paused: as if a signal had stopped it (SIGSTOP).

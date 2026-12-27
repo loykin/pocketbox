@@ -21,7 +21,7 @@ mod vm;
 use args::{BoxArgs, Cli, Commands};
 use clap::Parser;
 use open::{Start, cmd_open, guest_env};
-use pocketbox::boxes::session;
+use pocketbox::boxes::running;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
             let text = format!("{e:#}");
             eprintln!("pocketbox error: {text}");
             ExitCode::from(if RUNS_COMMAND.load(Ordering::Relaxed) {
-                session::code_of(&text)
+                running::code_of(&text)
             } else {
                 1
             })
@@ -102,7 +102,7 @@ fn run() -> Result<i32> {
                 trust,
                 anew,
             },
-            session::Command {
+            running::Command {
                 program: cmd,
                 user,
                 cwd: None,
@@ -130,7 +130,7 @@ fn run() -> Result<i32> {
                     trust,
                     anew: false,
                 },
-                session::Command {
+                running::Command {
                     program: vec![],
                     user: None,
                     cwd: None,

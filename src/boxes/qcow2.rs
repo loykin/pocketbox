@@ -10,6 +10,7 @@
 //! snapshot is there: the disk gets a new place for a cluster when it is written, and a new
 //! second-level table with it.
 
+use crate::error::{ErrorKind, known};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::io;
@@ -60,10 +61,14 @@ struct Table {
     entries: Box<[u64]>,
 }
 
-#[derive(Clone)]
+/// What a box was at some time.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Snapshot {
-    pub id: String,
+    pub(super) id: String,
+    /// What it was called.
     pub name: String,
+    /// When it was made.
     pub made: SystemTime,
     l1_at: u64,
 }
@@ -156,18 +161,6 @@ fn read_table(file: &File, at: u64, entries: usize) -> io::Result<Box<[u64]>> {
     Ok((0..entries).map(|i| be64(&bytes, i * 8)).collect())
 }
 
-/// Another process has the file.
-#[derive(Debug)]
-pub struct Busy(String);
-
-impl std::fmt::Display for Busy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} is in use by another run; try again after it", self.0)
-    }
-}
-
-impl std::error::Error for Busy {}
-
 /// Whether another process has the file.
 pub fn is_busy(path: &Path) -> Result<bool> {
     let file = File::options().read(true).write(true).open(path)?;
@@ -182,7 +175,9 @@ fn locked(lock: std::result::Result<(), TryLockError>, path: &Path) -> Result<()
     match lock {
         Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => {
-            Err(wasmtime::Error::new(Busy(path.display().to_string())))
+            let path = path.display();
+            let why = format!("{path} is in use by another run; try again after it");
+            Err(known(ErrorKind::Busy, why))
         }
         Err(TryLockError::Error(e)) => bail!("{}: {e}", path.display()),
     }

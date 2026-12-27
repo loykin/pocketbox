@@ -1,6 +1,6 @@
 //! The terminal of the command, and the signals it gets.
 
-use pocketbox::boxes::session::{Event, GRACE};
+use pocketbox::boxes::running::{Event, GRACE};
 use std::io::{self, IsTerminal};
 use std::sync::mpsc::{Receiver, Sender, channel};
 

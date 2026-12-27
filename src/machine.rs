@@ -13,8 +13,10 @@
 //! # Ok(()) }
 //! ```
 
+use crate::Error;
 use crate::boxes::session::{self, Event, Line};
 use crate::boxes::{ALL_HOSTS, Open, Settings, control};
+use crate::error::{ErrorKind, known, outside};
 use std::io::{self, Cursor};
 use std::net::{Ipv4Addr, TcpListener};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -111,7 +113,11 @@ impl Start {
     }
 
     /// Starts it, and returns when it can run commands.
-    pub fn start(self) -> Result<Machine> {
+    pub fn start(self) -> crate::Result<Machine> {
+        outside(|| self.start_it())
+    }
+
+    fn start_it(self) -> Result<Machine> {
         crate::prepare();
         let open = match &self.file {
             Some(file) if self.temporary => Some(Open::temporary(file)?),
@@ -123,11 +129,12 @@ impl Start {
             settings.clone_from(&open.settings);
             let new = open.not_allowed(&settings)?;
             if !self.trust && !new.is_empty() {
-                bail!(
+                let why = format!(
                     "{} wants the network ({}), which was not allowed on this computer yet",
                     file.display(),
                     new.join(", ").escape_default()
                 );
+                return Err(known(ErrorKind::NotAllowed, why));
             }
         }
         settings.mem = self.memory.or(settings.mem);
@@ -233,20 +240,23 @@ impl Machine {
         let stopped = || self.inside.lock().unwrap().is_none();
         match vm {
             Some(vm) => control::connect_unless(&vm, stopped),
-            None => bail!("the machine was stopped"),
+            None => Err(known(ErrorKind::Stopped, "the machine was stopped")),
         }
     }
 
     /// The port of this computer that leads to `port` in the machine.
-    pub fn port(&self, port: u16) -> Result<u16> {
+    pub fn port(&self, port: u16) -> crate::Result<u16> {
         let found = self.ports.iter().find(|(guest, _)| *guest == port);
         found
             .map(|(_, host)| *host)
-            .ok_or_else(|| format_err!("port {port} of the machine is not published"))
+            .ok_or_else(|| Error::other(format!("port {port} of the machine is not published")))
     }
 
     /// Runs a command until it ends. The first part is the program.
-    pub fn run<S: Into<String>>(&self, parts: impl IntoIterator<Item = S>) -> Result<Output> {
+    pub fn run<S: Into<String>>(
+        &self,
+        parts: impl IntoIterator<Item = S>,
+    ) -> crate::Result<Output> {
         self.command(parts).output()
     }
 
@@ -268,7 +278,7 @@ impl Machine {
     }
 
     /// Waits until a program in the machine listens on `port`, where others can reach it.
-    pub fn wait_for_port(&self, port: u16, timeout: Duration) -> Result<()> {
+    pub fn wait_for_port(&self, port: u16, timeout: Duration) -> crate::Result<()> {
         // Not one that listens for the machine itself only.
         let script = format!(
             "until cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | \
@@ -276,10 +286,14 @@ impl Machine {
              grep -q ':{port:04X} 0*:0000 0A '; do sleep 0.05; done"
         );
         let waited = self.command(["sh", "-c", &script]).timeout(timeout);
-        match waited.wait()? {
-            Some(output) => output.success().map(drop),
-            None => bail!("nothing listens on port {port} of the machine after {timeout:?}"),
-        }
+        outside(|| match waited.wait()? {
+            Some(output) => Ok(output.success().map(drop)?),
+            None => {
+                let why =
+                    format!("nothing listens on port {port} of the machine after {timeout:?}");
+                Err(known(ErrorKind::TimedOut, why))
+            }
+        })
     }
 
     /// Runs a command again and again until it succeeds.
@@ -287,8 +301,12 @@ impl Machine {
         &self,
         parts: impl IntoIterator<Item = S>,
         timeout: Duration,
-    ) -> Result<()> {
-        let parts: Vec<String> = parts.into_iter().map(Into::into).collect();
+    ) -> crate::Result<()> {
+        let parts = parts.into_iter().map(Into::into).collect();
+        outside(|| self.try_until(parts, timeout))
+    }
+
+    fn try_until(&self, parts: Vec<String>, timeout: Duration) -> Result<()> {
         let end = Instant::now() + timeout;
         let mut last = String::new();
         loop {
@@ -300,10 +318,9 @@ impl Machine {
                 None => {}
             }
             if Instant::now() >= end {
-                bail!(
-                    "{} does not succeed after {timeout:?}{last}",
-                    parts.join(" ")
-                );
+                let parts = parts.join(" ");
+                let why = format!("{parts} does not succeed after {timeout:?}{last}");
+                return Err(known(ErrorKind::TimedOut, why));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -311,7 +328,7 @@ impl Machine {
 
     /// Stops it and all that runs in it, also for other threads that wait for that. Then the file
     /// of its box is complete, and free.
-    pub fn stop(&self) -> Result<()> {
+    pub fn stop(&self) -> crate::Result<()> {
         let Some((vm, open)) = self.inside.lock().unwrap().take() else {
             return Ok(());
         };
@@ -374,13 +391,14 @@ impl Command<'_> {
     }
 
     /// Runs it until it ends.
-    pub fn output(self) -> Result<Output> {
+    pub fn output(self) -> crate::Result<Output> {
         let (name, timeout) = (self.command.program.join(" "), self.timeout);
-        self.wait()?.ok_or_else(|| {
-            format_err!(
-                "{name} did not end within {:?}",
-                timeout.unwrap_or_default()
-            )
+        outside(|| {
+            self.wait()?.ok_or_else(|| {
+                let timeout = timeout.unwrap_or_default();
+                let why = format!("{name} did not end within {timeout:?}");
+                known(ErrorKind::TimedOut, why)
+            })
         })
     }
 
@@ -389,7 +407,7 @@ impl Command<'_> {
         let timeout = self.timeout;
         let process = self.spawn()?;
         let Some(timeout) = timeout else {
-            return process.wait().map(Some);
+            return Ok(Some(process.wait()?));
         };
         let done = process.wait_timeout(timeout)?;
         if done.is_none() {
@@ -400,7 +418,11 @@ impl Command<'_> {
     }
 
     /// Starts it, and lets it run while the program goes on.
-    pub fn spawn(self) -> Result<Process> {
+    pub fn spawn(self) -> crate::Result<Process> {
+        outside(|| self.spawn_it())
+    }
+
+    fn spawn_it(self) -> Result<Process> {
         let Self {
             machine,
             mut command,
@@ -435,7 +457,8 @@ impl Command<'_> {
                 // Whoever waits is always told.
                 let end = catch_unwind(AssertUnwindSafe(run))
                     .unwrap_or_else(|_| Err(format_err!("the connection to it broke")));
-                shared.said.lock().unwrap().end = Some(end.map_err(|e| format!("{e:#}")));
+                let end = outside(|| end).map_err(|e| (e.kind(), format!("{e:#}")));
+                shared.said.lock().unwrap().end = Some(end);
                 shared.more.notify_all();
             });
         }
@@ -461,7 +484,7 @@ struct Said {
     output: Unread,
     errors: Unread,
     /// Its exit status, or why there is none, once it is over.
-    end: Option<Result<i32, String>>,
+    end: Option<Result<i32, (ErrorKind, String)>>,
 }
 
 /// What nobody has read yet.
@@ -535,14 +558,14 @@ impl Process {
     }
 
     /// Waits until it ends, and returns what was not read of its output.
-    pub fn wait(&self) -> Result<Output> {
+    pub fn wait(&self) -> crate::Result<Output> {
         let said = self.shared.said.lock().unwrap();
         let runs = |said: &mut Said| said.end.is_none();
         Self::ended(&mut self.shared.more.wait_while(said, runs).unwrap())
     }
 
     /// None if it still runs after `time`.
-    pub fn wait_timeout(&self, time: Duration) -> Result<Option<Output>> {
+    pub fn wait_timeout(&self, time: Duration) -> crate::Result<Option<Output>> {
         let said = self.shared.said.lock().unwrap();
         let runs = |said: &mut Said| said.end.is_none();
         let waited = self.shared.more.wait_timeout_while(said, time, runs);
@@ -553,15 +576,15 @@ impl Process {
         }
     }
 
-    fn ended(said: &mut Said) -> Result<Output> {
+    fn ended(said: &mut Said) -> crate::Result<Output> {
         match &said.end {
             Some(Ok(code)) => Ok(Output {
                 code: *code,
                 stdout: said.output.take(),
                 stderr: said.errors.take(),
             }),
-            Some(Err(why)) => bail!("{why}"),
-            None => bail!("it still runs"),
+            Some(Err((kind, why))) => outside(|| Err(known(*kind, why))),
+            None => Err(Error::other("it still runs")),
         }
     }
 }
@@ -571,23 +594,31 @@ impl Process {
 pub struct Output {
     /// Its exit status; 128 and the number of the signal, if one ended it.
     pub code: i32,
+    /// What it wrote to its output.
     pub stdout: Vec<u8>,
+    /// What it wrote to its output for errors.
     pub stderr: Vec<u8>,
 }
 
 impl Output {
     /// An error with what it said, unless its exit status is 0.
-    pub fn success(self) -> Result<Self> {
+    pub fn success(self) -> crate::Result<Self> {
         if self.code != 0 {
-            bail!("exit status {}: {}", self.code, self.errors().trim());
+            let (code, errors) = (self.code, self.errors());
+            return Err(Error::other(format!(
+                "exit status {code}: {}",
+                errors.trim()
+            )));
         }
         Ok(self)
     }
 
+    /// Its output as text.
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into()
     }
 
+    /// Its output for errors as text.
     pub fn errors(&self) -> String {
         String::from_utf8_lossy(&self.stderr).into()
     }

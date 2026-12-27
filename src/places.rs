@@ -1,7 +1,7 @@
 //! Where things are kept on this computer.
 
+use crate::{Error, Result};
 use std::path::{Path, PathBuf};
-use wasmtime::{Result, format_err};
 
 /// Where the user's data goes: `$POCKETBOX_DATA_DIR`, else `pocketbox` where the system has it.
 pub fn data_dir() -> Result<PathBuf> {
@@ -20,7 +20,7 @@ pub fn data_dir() -> Result<PathBuf> {
             .or_else(|| var("HOME").map(|home| Path::new(&home).join(".local/share")))
     };
     dir.map(|dir| dir.join("pocketbox"))
-        .ok_or_else(|| format_err!("no home directory; set POCKETBOX_DATA_DIR"))
+        .ok_or_else(|| Error::other("no home directory; set POCKETBOX_DATA_DIR"))
 }
 
 /// Where downloads go: `$POCKETBOX_CACHE_DIR`, else `pocketbox` in the user's cache directory.

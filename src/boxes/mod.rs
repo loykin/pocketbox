@@ -1,19 +1,22 @@
 //! Boxes: a Linux with all that was done in it, in one qcow2 file. It has three parts: how the box
 //! starts, the Linux it was made from, which stays as it is, and a file system with all changes.
 
-pub mod backup;
-pub mod control;
+mod backup;
+pub(crate) mod control;
 mod overlay;
 mod parts;
-pub mod paused;
+mod paused;
 mod qcow2;
 pub mod running;
 mod s3;
-pub mod session;
+pub(crate) mod session;
 
-pub use qcow2::{Busy, Snapshot, is_busy, is_one};
-pub use running::{Plan, Running};
+pub use backup::{Backup, Sent, Watch, iso};
+pub use control::RunInfo;
+pub use paused::PauseInfo;
+pub use qcow2::{Snapshot, is_one};
 
+use crate::error::{ErrorKind, known, outside};
 use parts::{MARGIN, Part};
 use qcow2::Qcow2;
 use serde::{Deserialize, Serialize};
@@ -32,17 +35,21 @@ const SETTINGS_SIZE: u64 = 1 << 20;
 /// How a box starts. The guest cannot get at it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
 pub struct Settings {
     /// How the box is made, for later versions of this program. The first ones did not say it.
     #[serde(default = "format")]
-    pub format: u32,
+    pub(crate) format: u32,
+    /// Memory in MiB, 48 to 2048, if not 1024.
     #[serde(default)]
     pub mem: Option<u32>,
+    /// Processors, if not 4.
     #[serde(default)]
     pub cpus: Option<u32>,
+    /// Hosts it can connect to, with those under them, or [`ALL_HOSTS`].
     #[serde(default)]
     pub allow_hosts: Vec<String>,
-    /// Ports of this computer that lead into the box.
+    /// Ports of this computer that lead into the box, as `8080:80`.
     #[serde(default)]
     pub publish: Vec<String>,
 }
@@ -73,7 +80,7 @@ impl Default for Settings {
 
 impl Settings {
     /// A VM with these, that has no disks of a box yet.
-    pub fn vm_config(&self) -> Result<VmConfig> {
+    pub(crate) fn vm_config(&self) -> Result<VmConfig> {
         let mut cfg = VmConfig {
             memory_mib: self.mem.unwrap_or(1024),
             // The same number on every host, so that what one pauses can go on on another.
@@ -102,23 +109,30 @@ impl Settings {
     }
 }
 
+/// The file of a box that does not run. Nobody else has it until this is dropped.
 pub struct Open {
     disk: Arc<Qcow2>,
     id: String,
     settings_at: u64,
     /// For the VM.
     pub(crate) disks: Disks,
+    /// How it starts. What is changed here counts after [`save`](Self::save).
     pub settings: Settings,
     /// Of the guest, if it was paused.
-    pub memory: Arc<paused::Memory>,
+    pub(crate) memory: Arc<paused::Memory>,
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Makes a box at `path` that has the Linux of this executable.
-pub fn create(path: &Path, size: u64, settings: &Settings) -> Result<()> {
+/// Makes a box at `path` that has the Linux of this executable, and room for `size` bytes. Its
+/// file has only what is used of them.
+pub fn create(path: &Path, size: u64, settings: &Settings) -> crate::Result<()> {
+    outside(|| make(path, size, settings))
+}
+
+fn make(path: &Path, size: u64, settings: &Settings) -> Result<()> {
     crate::prepare();
     let (file, image, template) = Vm::disk_sources(&settings.vm_config()?)?;
     let linux: Arc<dyn Image> = match image {
@@ -188,18 +202,94 @@ fn write_settings(disk: &Qcow2, at: u64, settings: &Settings) -> Result<()> {
     Ok(())
 }
 
-/// What a box that does not run was doing when it was paused, if it was.
-pub fn paused(path: &Path) -> Result<Option<paused::Info>> {
-    paused::Memory::new(Arc::new(Qcow2::open(path, false)?)).info()
+/// What a box is doing.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum State {
+    /// Nothing.
+    Stopped,
+    /// It runs, in this process or another one of the same user.
+    Running(RunInfo),
+    /// It was doing something, which can go on.
+    Paused(PauseInfo),
+    /// Something else has its file: a snapshot or a backup, or another user.
+    Busy,
+}
+
+/// What the box at `path` is doing.
+pub fn state(path: &Path) -> crate::Result<State> {
+    outside(|| {
+        if let Some(info) = control::status(path)? {
+            return Ok(State::Running(info));
+        }
+        if qcow2::is_busy(path)? {
+            return Ok(State::Busy);
+        }
+        let memory = paused::Memory::new(Arc::new(Qcow2::open(path, false)?));
+        Ok(memory.info()?.map_or(State::Stopped, State::Paused))
+    })
+}
+
+/// Tries it until the box at `path` runs. One whose file is in use may be about to.
+fn when_it_runs(path: &Path, ask: impl Fn() -> Result<bool>) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(3);
+    while !ask()? {
+        let path_shown = path.display();
+        if !qcow2::is_busy(path)? {
+            let why = format!("{path_shown} is not running");
+            return Err(known(ErrorKind::NotRunning, why));
+        }
+        if Instant::now() > end {
+            let why = format!("{path_shown} is in use, but not by a run of yours");
+            return Err(known(ErrorKind::Busy, why));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Keeps the box that runs at `path` as it is now, with its memory, in its file, and ends its run.
+/// [`Plan::resume`](running::Plan::resume) lets it go on, also on another computer.
+pub fn pause(path: &Path) -> crate::Result<()> {
+    outside(|| when_it_runs(path, || control::pause(path)))
+}
+
+/// Ends the box that runs at `path`: its commands are asked to, and get `grace` for it. Its file
+/// is free when this returns.
+pub fn stop(path: &Path, grace: Duration) -> crate::Result<()> {
+    outside(|| when_it_runs(path, || control::stop(path, grace)))
+}
+
+/// Puts a copy of the box at `path` under `place`, a folder or `s3://BUCKET/PATH`, into a folder
+/// with its name, and deletes all but the last `keep` copies of it there.
+pub fn backup(path: &Path, place: &str, keep: Option<usize>, watch: &Watch) -> crate::Result<Sent> {
+    outside(|| backup::make(path, place, keep, watch))
+}
+
+/// The backups at `place`, the oldest first.
+pub fn backups(place: &str) -> crate::Result<Vec<Backup>> {
+    outside(|| backup::list(place))
+}
+
+/// Gets the backup `from`, or the newest one if that is where those of a box are, and says where
+/// it is now: at `to`, or in the current folder.
+pub fn fetch(from: &str, to: Option<PathBuf>, watch: &Watch) -> crate::Result<PathBuf> {
+    outside(|| backup::fetch(from, to, watch))
 }
 
 impl Open {
-    pub fn new(path: &Path) -> Result<Self> {
-        Self::with(path, Qcow2::open(path, true)?)
+    /// Opens it. Its settings can be changed, and it can run.
+    pub fn new(path: &Path) -> crate::Result<Self> {
+        outside(|| Self::with(path, Qcow2::open(path, true)?))
+    }
+
+    /// What it was doing when it was paused, if it was.
+    pub fn paused(&self) -> crate::Result<Option<PauseInfo>> {
+        outside(|| self.memory.info())
     }
 
     /// Opens it for a run whose changes are forgotten. Many can have it so at the same time.
-    pub fn temporary(path: &Path) -> Result<Self> {
+    pub(crate) fn temporary(path: &Path) -> Result<Self> {
         let mut open = Self::with(path, Qcow2::open_shared(path)?)?;
         let data = &mut open.disks.data.1;
         *data = Arc::new(overlay::Overlay::new(data.clone())?);
@@ -258,27 +348,31 @@ impl Open {
     }
 
     /// Changes the settings, which the user of this computer wants so.
-    pub fn save(&self) -> Result<()> {
-        write_settings(&self.disk, self.settings_at, &self.settings)?;
-        grant(&self.id, &self.settings.wants())
+    pub fn save(&self) -> crate::Result<()> {
+        outside(|| {
+            write_settings(&self.disk, self.settings_at, &self.settings)?;
+            grant(&self.id, &self.settings.wants())
+        })
     }
 
     /// The user of this computer wants it to have what `settings` ask for, too.
-    pub fn trust(&self, settings: &Settings) -> Result<()> {
-        let mut all = grants()?.remove(&self.id).unwrap_or_default();
-        for want in settings.wants() {
-            if !all.contains(&want) {
-                all.push(want);
+    pub fn trust(&self, settings: &Settings) -> crate::Result<()> {
+        outside(|| {
+            let mut all = grants()?.remove(&self.id).unwrap_or_default();
+            for want in settings.wants() {
+                if !all.contains(&want) {
+                    all.push(want);
+                }
             }
-        }
-        grant(&self.id, &all)
+            grant(&self.id, &all)
+        })
     }
 
     /// What `settings` ask for that the user of this computer did not allow yet. Whoever made a
     /// box elsewhere, or a guest that could write to its file, may have put anything into it, so
     /// `trust` is to be called only after they did.
-    pub fn not_allowed(&self, settings: &Settings) -> Result<Vec<String>> {
-        let granted = grants()?.remove(&self.id).unwrap_or_default();
+    pub fn not_allowed(&self, settings: &Settings) -> crate::Result<Vec<String>> {
+        let granted = outside(grants)?.remove(&self.id).unwrap_or_default();
         let mut wants = settings.wants();
         wants.retain(|want| !granted.contains(want));
         Ok(wants)
@@ -289,15 +383,18 @@ impl Open {
         self.disk.snapshots()
     }
 
-    pub fn snapshot(&self, name: &str) -> Result<()> {
-        if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
-            bail!("a snapshot needs a name of up to 100 letters");
-        }
-        if self.snapshots().iter().any(|s| s.name == name) {
-            bail!("there is a snapshot {name} already");
-        }
-        self.disk.snapshot(name)?;
-        Ok(())
+    /// Keeps what it is now under this name.
+    pub fn snapshot(&self, name: &str) -> crate::Result<()> {
+        outside(|| {
+            if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
+                bail!("a snapshot needs a name of up to 100 letters");
+            }
+            if self.snapshots().iter().any(|s| s.name == name) {
+                bail!("there is a snapshot {name} already");
+            }
+            self.disk.snapshot(name)?;
+            Ok(())
+        })
     }
 
     fn find(&self, name: &str) -> Result<String> {
@@ -307,13 +404,18 @@ impl Open {
         }
     }
 
-    pub fn delete_snapshot(&self, name: &str) -> Result<()> {
-        self.disk.delete(&self.find(name)?)
+    /// Forgets the snapshot, and frees what only that had.
+    pub fn delete_snapshot(&self, name: &str) -> crate::Result<()> {
+        outside(|| self.disk.delete(&self.find(name)?))
     }
 
     /// Makes the box what it was, but for its settings: what it may do now is not for its past to
-    /// say. What it is now becomes the snapshot `BEFORE_RESTORE`, in place of the last one.
-    pub fn restore(&self, name: &str) -> Result<()> {
+    /// say. What it is now becomes the snapshot [`BEFORE_RESTORE`], in place of the last one.
+    pub fn restore(&self, name: &str) -> crate::Result<()> {
+        outside(|| self.go_back(name))
+    }
+
+    fn go_back(&self, name: &str) -> Result<()> {
         let id = self.find(name)?;
         // More than one if this was killed before.
         let mut old = self.snapshots();
@@ -327,8 +429,10 @@ impl Open {
         Ok(())
     }
 
-    pub fn close(&self) -> Result<()> {
-        self.disk.close()
+    /// Makes sure that all of it is in the file. Without it, the file is still a whole one, maybe
+    /// without the last changes.
+    pub fn close(&self) -> crate::Result<()> {
+        outside(|| self.disk.close())
     }
 }
 
@@ -358,17 +462,6 @@ fn grant(id: &str, wanted: &[String]) -> Result<()> {
     file.write_all(&serde_json::to_vec_pretty(&all)?)?;
     file.persist(&path)?;
     Ok(())
-}
-
-/// The folder a box sees when none is named: the current one, unless that is far more than a
-/// project.
-pub fn work_folder() -> Result<Option<PathBuf>> {
-    let dir = std::env::current_dir()?;
-    let real = dir.canonicalize()?;
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .and_then(|home| Path::new(&home).canonicalize().ok());
-    let too_much = real.parent().is_none() || home.is_some_and(|home| home.starts_with(&real));
-    Ok((!too_much).then_some(dir))
 }
 
 struct Plain {

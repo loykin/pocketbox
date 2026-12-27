@@ -3,6 +3,7 @@
 
 use super::hex;
 use super::session::{Event, PORT, SIGNAL, frame, read_frame};
+use crate::error::{ErrorKind, known};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -11,7 +12,7 @@ use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use unkernel_rs::{Vm, VsockStream};
 use wasmtime::{Result, bail, format_err};
 
@@ -19,17 +20,29 @@ const PATIENCE: Duration = Duration::from_secs(5);
 const MAX_LINE: usize = 1 << 16;
 
 /// What there is to know about a box that runs.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct Info {
+#[non_exhaustive]
+pub struct RunInfo {
+    /// The process it runs in.
     pub pid: u32,
     /// In seconds since 1970.
-    pub since: u64,
+    pub(super) since: u64,
+    /// What it was started for; nothing is a shell.
     pub command: Vec<String>,
     /// The folder of the host at /work.
     pub work: Option<PathBuf>,
+    /// What it can connect to.
     pub allow_hosts: Vec<String>,
+    /// The ports of this computer that lead into it.
     pub publish: Vec<String>,
+}
+
+impl RunInfo {
+    /// When it was started.
+    pub fn since(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(self.since)
+    }
 }
 
 /// What the file says: where to knock, and what to say.
@@ -99,7 +112,9 @@ pub(crate) fn connect_unless(vm: &Vm, stopped: impl Fn() -> bool) -> Result<Vsoc
     loop {
         match vm.vsock_connect(PORT, Duration::from_secs(30)) {
             Ok(stream) => return Ok(stream),
-            Err(_) if stopped() => bail!("the machine was stopped"),
+            Err(_) if stopped() => {
+                return Err(known(ErrorKind::Stopped, "the machine was stopped"));
+            }
             Err(e) if Instant::now() > end => return Err(e),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
@@ -149,7 +164,7 @@ type Waiting = Mutex<Option<Vec<TcpStream>>>;
 struct Door {
     port: u16,
     secret: String,
-    info: Info,
+    info: RunInfo,
     events: Mutex<Option<Sender<Event>>>,
     guests: Guests,
     inside: Mutex<Option<Inside>>,
@@ -166,7 +181,7 @@ impl Host {
     pub fn new(
         path: &Path,
         vm: Arc<Vm>,
-        info: Info,
+        info: RunInfo,
         events: Sender<Event>,
         pause: Arc<Pause>,
     ) -> Result<Self> {
@@ -346,12 +361,12 @@ fn pass(mut stream: TcpStream, door: &Door) -> Result<()> {
 }
 
 /// Asks the process that has the box. None if there is none that lets us in.
-fn ask(path: &Path, request: &Request) -> Result<Option<(TcpStream, Info)>> {
+fn ask(path: &Path, request: &Request) -> Result<Option<(TcpStream, RunInfo)>> {
     let Ok(door) = std::fs::read(door_file(path)?) else {
         return Ok(None);
     };
     // One that was killed left it.
-    let try_it = || -> Result<(TcpStream, Info)> {
+    let try_it = || -> Result<(TcpStream, RunInfo)> {
         let door: Key = serde_json::from_slice(&door)?;
         let address = (Ipv4Addr::LOCALHOST, door.port).into();
         let mut stream = TcpStream::connect_timeout(&address, PATIENCE)?;
@@ -377,11 +392,11 @@ fn ask(path: &Path, request: &Request) -> Result<Option<(TcpStream, Info)>> {
     Ok(try_it().ok())
 }
 
-pub fn status(path: &Path) -> Result<Option<Info>> {
+pub fn status(path: &Path) -> Result<Option<RunInfo>> {
     Ok(ask(path, &Request::Status)?.map(|(_, info)| info))
 }
 
-pub fn session(path: &Path) -> Result<Option<(TcpStream, Info)>> {
+pub fn session(path: &Path) -> Result<Option<(TcpStream, RunInfo)>> {
     ask(path, &Request::Session)
 }
 

@@ -1,8 +1,8 @@
 //! What the command does, by a program that does not end with its box.
 
-use pocketbox::Machine;
-use pocketbox::boxes::session::{Command, Event};
-use pocketbox::boxes::{self, Open, Plan, Running, Settings, control};
+use pocketbox::boxes::running::{Command, Event, Plan, Running};
+use pocketbox::boxes::{self, Open, Settings, State};
+use pocketbox::{ErrorKind, Machine};
 use std::io::{Cursor, Read, empty};
 use std::path::Path;
 use std::sync::mpsc::channel;
@@ -11,11 +11,8 @@ use std::time::{Duration, Instant};
 fn command(script: &str) -> Command {
     Command {
         program: ["sh", "-c", script].map(String::from).to_vec(),
-        user: None,
-        cwd: None,
-        env: Vec::new(),
-        terminal: false,
         stdin: true,
+        ..Command::default()
     }
 }
 
@@ -43,13 +40,14 @@ fn run(running: &mut Running, input: impl Read + Send + 'static) -> (i32, String
     (code, String::from_utf8(out).unwrap())
 }
 
+fn is_stopped(path: &Path) -> bool {
+    matches!(boxes::state(path).unwrap(), State::Stopped)
+}
+
 fn new_box(dir: &Path, name: &str) -> std::path::PathBuf {
     let path = dir.join(name);
-    let settings = Settings {
-        mem: Some(256),
-        cpus: Some(2),
-        ..Settings::default()
-    };
+    let mut settings = Settings::default();
+    (settings.mem, settings.cpus) = (Some(256), Some(2));
     boxes::create(&path, 8 << 30, &settings).unwrap();
     path
 }
@@ -83,7 +81,7 @@ fn boxes_run_side_by_side_and_leave_their_files() {
 
     // Their files are free at once, and each has what its own box wrote.
     for (path, name) in paths.iter().zip(["one\n", "two\n"]) {
-        assert!(!boxes::is_busy(path).unwrap());
+        assert!(is_stopped(path));
         let mut again = start(path, "cat ~/name", false);
         assert_eq!(run(&mut again, empty()), (0, name.into()));
         again.end(|| {}).unwrap();
@@ -101,11 +99,10 @@ fn a_box_is_stopped_paused_and_resumed_in_one_process() {
     let mut running = start(&path, script, false);
     let there = path.clone();
     let pause = std::thread::spawn(move || {
-        while !control::pause(&there).unwrap() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert!(matches!(boxes::state(&there).unwrap(), State::Running(_)));
+        boxes::pause(&there).unwrap();
         // It is gone when this returns.
-        boxes::paused(&there).unwrap().is_some()
+        matches!(boxes::state(&there).unwrap(), State::Paused(_))
     });
     let mut said = Vec::new();
     let result = running.run(
@@ -116,7 +113,8 @@ fn a_box_is_stopped_paused_and_resumed_in_one_process() {
         },
         || (80, 24),
     );
-    assert!(result.is_err() && running.is_paused());
+    assert!(running.is_paused());
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Stopped);
     running.end(|| {}).unwrap();
     assert!(pause.join().unwrap());
 
@@ -129,13 +127,15 @@ fn a_box_is_stopped_paused_and_resumed_in_one_process() {
     let mut running = start(&path, "sleep 100", false);
     let there = path.clone();
     let stop = std::thread::spawn(move || {
-        assert!(control::stop(&there, Duration::from_secs(5)).unwrap());
-        boxes::is_busy(&there).unwrap()
+        boxes::stop(&there, Duration::from_secs(5)).unwrap();
+        is_stopped(&there)
     });
     let since = Instant::now();
     assert_eq!(run(&mut running, empty()).0, 128 + 15);
     running.end(|| {}).unwrap();
-    assert!(!stop.join().unwrap());
+    assert!(stop.join().unwrap());
+    let again = boxes::stop(&path, Duration::ZERO).unwrap_err();
+    assert_eq!(again.kind(), ErrorKind::NotRunning);
     assert!(since.elapsed() < Duration::from_secs(20));
 }
 
@@ -166,7 +166,8 @@ fn a_plain_machine_runs_commands() {
 
     let since = Instant::now();
     let slow = machine.command(["sleep", "50"]);
-    assert!(slow.timeout(Duration::from_millis(300)).output().is_err());
+    let slow = slow.timeout(Duration::from_millis(300)).output();
+    assert_eq!(slow.unwrap_err().kind(), ErrorKind::TimedOut);
     let process = machine.command(["sh", "-c", "echo up; sleep 50"]).spawn();
     let process = process.unwrap();
     while process.text() != "up\n" {
@@ -176,7 +177,7 @@ fn a_plain_machine_runs_commands() {
     assert_eq!(process.wait().unwrap().code, 128 + 15);
     assert!(since.elapsed() < Duration::from_secs(20));
     let never = machine.wait_for(["false"], Duration::from_millis(200));
-    assert!(never.is_err());
+    assert_eq!(never.unwrap_err().kind(), ErrorKind::TimedOut);
     // There is no network that was not asked for.
     let links = machine.run(["ls", "/sys/class/net"]).unwrap().text();
     assert!(!links.contains("eth0"), "{links}");
@@ -202,8 +203,9 @@ fn a_plain_machine_runs_commands() {
         let wait = scope.spawn(|| process.wait());
         std::thread::sleep(Duration::from_millis(300));
         machine.stop().unwrap();
-        assert!(run.join().unwrap().is_err());
-        assert!(wait.join().unwrap().is_err());
+        for result in [run.join().unwrap(), wait.join().unwrap()] {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Stopped);
+        }
     });
     assert!(since.elapsed() < Duration::from_secs(10));
     assert!(machine.run(["true"]).is_err());
@@ -219,7 +221,8 @@ fn temporary_machines_share_a_box_and_leave_it_as_it_was() {
         .success()
         .unwrap();
     // While one can change it, nobody else has it.
-    assert!(Machine::open(&path).temporary().start().is_err());
+    let other = Machine::open(&path).temporary().start().err().unwrap();
+    assert_eq!(other.kind(), ErrorKind::Busy);
     let files = made.run(["ls", "/home/user"]).unwrap().text();
     made.stop().unwrap();
     let before = std::fs::read(&path).unwrap();
@@ -264,5 +267,5 @@ fn temporary_machines_share_a_box_and_leave_it_as_it_was() {
     let again = Machine::open(&path).start().unwrap();
     assert_eq!(again.run(["ls", "/home/user"]).unwrap().text(), files);
     again.stop().unwrap();
-    assert!(!boxes::is_busy(&path).unwrap());
+    assert!(is_stopped(&path));
 }

@@ -2,6 +2,7 @@
 //! speaks with the terminal server of the guest, over a stream that may lead through another
 //! process.
 
+use crate::error::{ErrorKind, known};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -226,11 +227,16 @@ impl<S: Stream> Line<S> {
     }
 }
 
+/// A command for a box.
+#[derive(Clone, Debug, Default)]
 pub struct Command {
     /// None is the user's shell.
     pub program: Vec<String>,
+    /// Who runs it, if not `user`.
     pub user: Option<String>,
+    /// The folder it starts in, if not their home.
     pub cwd: Option<String>,
+    /// Variables for it.
     pub env: Vec<(String, String)>,
     /// Whether it has a terminal, or else pipes.
     pub terminal: bool,
@@ -296,9 +302,12 @@ pub fn read_frame(stream: &mut impl Read) -> io::Result<(u8, u8, Vec<u8>)> {
     Ok((head[0], head[1], data))
 }
 
+/// What happens to a command that runs, from outside.
+#[derive(Clone, Copy, Debug)]
 pub enum Event {
-    /// The command is to end, after this time by force.
+    /// The command is to end: it gets this signal, such as `TERM`, and after this time `KILL`.
     Stop(&'static str, Duration),
+    /// Its terminal has another size.
     Resize,
 }
 
@@ -321,7 +330,10 @@ pub fn start<S: Stream>(line: &Line<S>, command: &Command, size: fn() -> (u16, u
 }
 
 fn gone(e: io::Error) -> wasmtime::Error {
-    format_err!("the box was stopped or paused: {e}")
+    known(
+        ErrorKind::Stopped,
+        format!("the box was stopped or paused: {e}"),
+    )
 }
 
 /// Goes on with a command that was started before, for a new terminal.

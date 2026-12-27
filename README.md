@@ -184,6 +184,7 @@ let there = valkey.run(["valkey-cli", "DBSIZE"])?.success()?.text();
 - `Machine::open` starts a box and keeps what changes in it. With `temporary` that is forgotten, and many can start from the same file at the same time. `Machine::plain` needs no file.
 - `publish` finds a free port of this computer, which `port` tells. A machine reaches only the hosts of its box and those named with `allow_host`.
 - It stops with `stop`, or when it is dropped.
+- `pocketbox::boxes` has what the command does with the files of boxes: make them, snapshots, backups, pause. The `kind` of an error says whether a box is in use, for one.
 - The Linux is not in this repository. `pocketbox embed-files guest` writes that of a release to a folder, and with `POCKETBOX_EMBED` naming it your build includes it. Take the library of the same version. Whoever passes such a program on has to provide the source of the parts under the GPL, see [Licence](#licence).
 - On macOS the program needs the entitlement in `scripts/pocketbox.entitlements` to use the hypervisor; without it the JIT runs the guest.
 - The interface may still change.

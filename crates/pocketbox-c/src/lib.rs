@@ -61,7 +61,7 @@ unsafe fn text(text: *const c_char, what: &str) -> std::result::Result<String, S
 /// # Safety
 /// It is NULL or came from here and was not freed.
 unsafe fn known<'a, T>(pointer: *const T, what: &str) -> Result<&'a T> {
-    unsafe { pointer.as_ref() }.ok_or_else(|| Error::msg(format!("the {what} is NULL")))
+    unsafe { pointer.as_ref() }.ok_or_else(|| Error::other(format!("the {what} is NULL")))
 }
 
 /// The result of `work`, or `failed` and the reason in `error`. No panic gets to the caller.
@@ -246,7 +246,7 @@ pub unsafe extern "C" fn pocketbox_start(
         told(error, null_mut(), || {
             // Nobody else has the wasmtime in here.
             pocketbox::use_signals();
-            let start = known(options, "options")?.0.clone().map_err(Error::msg)?;
+            let start = known(options, "options")?.0.clone().map_err(Error::other)?;
             start.start().map(boxed)
         })
     }
@@ -413,7 +413,7 @@ unsafe fn command<'a>(
 ) -> Result<pocketbox::machine::Command<'a>> {
     let machine = unsafe { known(machine, "machine") }?;
     let parts = unsafe { known(command, "command") }?.0.as_ref();
-    let parts = parts.map_err(|e| Error::msg(e.clone()))?;
+    let parts = parts.map_err(|e| Error::other(e.clone()))?;
     let mut command = machine.command(parts.program.clone());
     if let Some(user) = &parts.user {
         command = command.user(user);

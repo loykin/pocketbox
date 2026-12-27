@@ -5,12 +5,14 @@
 
 use super::qcow2::Qcow2;
 use super::session::Rest;
+use crate::error::outside;
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc, read::DeflateDecoder};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use unkernel_rs::embedded::Image;
 use unkernel_rs::{RamSnapshot, VmConfig};
 use wasmtime::{Result, bail, format_err};
@@ -21,32 +23,48 @@ const VERSION: u32 = 2;
 const HEAD: usize = 1 << 16;
 const BLOCK: usize = 1 << 20;
 
-/// What there is to know about it before it goes on.
+/// What there is to know about a paused box before it goes on.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub struct Info {
-    pub version: u32,
+#[non_exhaustive]
+pub struct PauseInfo {
+    pub(super) version: u32,
     /// Whether our engine ran it: the other one keeps what programs do elsewhere.
-    pub engine: bool,
+    pub(super) engine: bool,
     /// In seconds since 1970.
-    pub since: u64,
+    pub(super) since: u64,
+    /// What it was started for; nothing is a shell.
     pub command: Vec<String>,
+    /// Whether that has a terminal, which it needs to go on.
     pub terminal: bool,
     /// Whether it had a folder at /work.
     pub work: bool,
+    /// As in the [`Settings`](super::Settings), that it ran with.
     pub mem: Option<u32>,
+    /// As in the [`Settings`](super::Settings), that it ran with.
     pub cpus: Option<u32>,
+    /// As in the [`Settings`](super::Settings), that it ran with.
     pub allow_hosts: Vec<String>,
+    /// As in the [`Settings`](super::Settings), that it ran with.
     pub publish: Vec<String>,
 }
 
-impl Info {
-    pub fn version() -> u32 {
+impl PauseInfo {
+    pub(super) fn version() -> u32 {
         VERSION
     }
 
-    /// Why it cannot go on here.
-    pub fn check(&self) -> Result<()> {
+    /// When it was paused.
+    pub fn since(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(self.since)
+    }
+
+    /// An error that says why it cannot go on here, if it cannot.
+    pub fn check(&self) -> crate::Result<()> {
+        outside(|| self.can_go_on())
+    }
+
+    fn can_go_on(&self) -> Result<()> {
         if self.version != VERSION {
             bail!("it was paused by a pocketbox with another kernel, which it needs to go on");
         }
@@ -74,7 +92,7 @@ impl Memory {
         }
     }
 
-    pub fn info(&self) -> Result<Option<Info>> {
+    pub fn info(&self) -> Result<Option<PauseInfo>> {
         let mut head = vec![0; HEAD];
         self.disk.read_after(&mut head, 0)?;
         let Some(rest) = head.strip_prefix(MAGIC) else {
@@ -86,7 +104,7 @@ impl Memory {
             .map_err(|e| format_err!("its memory is damaged: {e}"))
     }
 
-    pub fn write(&self, info: &Info, rest: &Rest, snapshot: &RamSnapshot) -> Result<()> {
+    pub fn write(&self, info: &PauseInfo, rest: &Rest, snapshot: &RamSnapshot) -> Result<()> {
         let mut head = MAGIC.to_vec();
         head.extend(serde_json::to_vec(info)?);
         if head.len() >= HEAD {

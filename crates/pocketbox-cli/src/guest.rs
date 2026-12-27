@@ -88,7 +88,7 @@ pub fn images(cache_dir: Option<PathBuf>) -> Result<i32> {
 
 /// `pocketbox embed-files`: the Linux of this executable, or that in the cache.
 pub fn embed_files(vm: CommonVmArgs, dir: PathBuf) -> Result<i32> {
-    if let Some(files) = pocketbox::embedded::files() {
+    if let Some(files) = pocketbox::guest_files() {
         std::fs::create_dir_all(&dir)?;
         for (name, bytes) in files {
             std::fs::write(dir.join(name), bytes)?;

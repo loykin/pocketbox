@@ -42,6 +42,7 @@ machines() {
 step Lints
 cargo fmt --all -- --check
 cargo clippy --release --locked --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --release --locked --no-deps -p pocketbox --lib
 
 step Build
 scripts/kernel.sh
