@@ -1146,7 +1146,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pocketbox"
-version = "0.0.1-dev.1"
+version = "0.0.1-dev.2"
 dependencies = [
  "flate2",
  "pocketbox-cpu",
@@ -1161,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "pocketbox-c"
-version = "0.0.1-dev.1"
+version = "0.0.1-dev.2"
 dependencies = [
  "pocketbox",
  "serde_json",
@@ -1169,7 +1169,7 @@ dependencies = [
 
 [[package]]
 name = "pocketbox-cli"
-version = "0.0.1-dev.1"
+version = "0.0.1-dev.2"
 dependencies = [
  "clap",
  "flate2",
