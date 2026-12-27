@@ -17,11 +17,12 @@ use crate::boxes::session::{self, Event, Line};
 use crate::boxes::{ALL_HOSTS, Open, Settings, control};
 use std::io::{self, Cursor};
 use std::net::{Ipv4Addr, TcpListener};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use unkernel_rs::{MountSpec, PortForward, Vm, VmConfig};
+use unkernel_rs::{MountSpec, PortForward, Vm, VmConfig, VsockStream};
 use wasmtime::{Result, bail, format_err};
 
 /// How a [`Machine`] is to start.
@@ -164,11 +165,11 @@ impl Start {
         cfg.disks = open.as_ref().map(|open| open.disks.clone());
         let (vm, ports) = boot(cfg, ports)?;
         let machine = Machine {
-            inside: Some((Arc::new(vm), open)),
+            inside: Mutex::new(Some((Arc::new(vm), open))),
             ports,
         };
         // It is there when this is.
-        control::connect(machine.vm()?)?.close();
+        machine.connect()?.close();
         Ok(machine)
     }
 }
@@ -207,7 +208,7 @@ fn boot(mut cfg: VmConfig, mut ports: Vec<(PortForward, bool)>) -> Result<(Vm, V
 
 /// A Linux that runs in this process, until it is stopped or dropped.
 pub struct Machine {
-    inside: Option<(Arc<Vm>, Option<Open>)>,
+    inside: Mutex<Option<(Arc<Vm>, Option<Open>)>>,
     /// In the machine, and on this computer.
     ports: Vec<(u16, u16)>,
 }
@@ -227,9 +228,11 @@ impl Machine {
         Start::default()
     }
 
-    fn vm(&self) -> Result<&Arc<Vm>> {
-        match &self.inside {
-            Some((vm, _)) => Ok(vm),
+    fn connect(&self) -> Result<VsockStream> {
+        let vm = self.inside.lock().unwrap().as_ref().map(|i| i.0.clone());
+        let stopped = || self.inside.lock().unwrap().is_none();
+        match vm {
+            Some(vm) => control::connect_unless(&vm, stopped),
             None => bail!("the machine was stopped"),
         }
     }
@@ -306,13 +309,10 @@ impl Machine {
         }
     }
 
-    /// Stops it and all that runs in it. Then the file of its box is complete, and free.
-    pub fn stop(mut self) -> Result<()> {
-        self.finish()
-    }
-
-    fn finish(&mut self) -> Result<()> {
-        let Some((vm, open)) = self.inside.take() else {
+    /// Stops it and all that runs in it, also for other threads that wait for that. Then the file
+    /// of its box is complete, and free.
+    pub fn stop(&self) -> Result<()> {
+        let Some((vm, open)) = self.inside.lock().unwrap().take() else {
             return Ok(());
         };
         vm.shutdown();
@@ -329,7 +329,7 @@ impl Machine {
 
 impl Drop for Machine {
     fn drop(&mut self) {
-        let _ = self.finish();
+        let _ = self.stop();
     }
 }
 
@@ -391,15 +391,12 @@ impl Command<'_> {
         let Some(timeout) = timeout else {
             return process.wait().map(Some);
         };
-        match process.over.recv_timeout(timeout) {
-            Ok(code) => process.ended(code).map(Some),
-            Err(RecvTimeoutError::Timeout) => {
-                process.kill();
-                let _ = process.over.recv_timeout(Duration::from_secs(5));
-                Ok(None)
-            }
-            Err(RecvTimeoutError::Disconnected) => bail!("the machine was stopped"),
+        let done = process.wait_timeout(timeout)?;
+        if done.is_none() {
+            process.kill();
+            let _ = process.wait_timeout(Duration::from_secs(5));
         }
+        Ok(done)
     }
 
     /// Starts it, and lets it run while the program goes on.
@@ -414,54 +411,117 @@ impl Command<'_> {
             bail!("there is no command to run");
         }
         command.stdin = input.is_some();
-        let line = Arc::new(Line::new(
-            control::connect(machine.vm()?)?,
-            Default::default(),
-        ));
+        let line = Arc::new(Line::new(machine.connect()?, Default::default()));
         let size = || (80, 24);
         session::start(&line, &command, size)?;
-        let said = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let shared = Arc::new(Shared::default());
         let (signals, events) = channel();
-        let (sender, over) = channel();
         {
-            let said = said.clone();
+            let shared = shared.clone();
             std::thread::spawn(move || {
                 let mut output = |errors: bool, bytes: &[u8]| {
-                    let said = &mut *said.lock().unwrap();
-                    let to = if errors { &mut said.1 } else { &mut said.0 };
-                    to.extend(bytes);
+                    let said = &mut *shared.said.lock().unwrap();
+                    let to = if errors {
+                        &mut said.errors
+                    } else {
+                        &mut said.output
+                    };
+                    to.bytes.extend(bytes);
+                    shared.more.notify_all();
                     Ok(())
                 };
                 let input = Box::new(Cursor::new(input.unwrap_or_default()));
-                let code = session::run(line, &command, input, &mut output, events, size);
-                let _ = sender.send(code);
+                let run = || session::run(line, &command, input, &mut output, events, size);
+                // Whoever waits is always told.
+                let end = catch_unwind(AssertUnwindSafe(run))
+                    .unwrap_or_else(|_| Err(format_err!("the connection to it broke")));
+                shared.said.lock().unwrap().end = Some(end.map_err(|e| format!("{e:#}")));
+                shared.more.notify_all();
             });
         }
-        Ok(Process {
-            said,
-            signals,
-            over,
-        })
+        Ok(Process { shared, signals })
     }
 }
 
 /// A command that runs in a [`Machine`]. It goes on if this is dropped, until the machine stops.
 pub struct Process {
-    /// Its output and that for errors.
-    said: Arc<Mutex<(Vec<u8>, Vec<u8>)>>,
+    shared: Arc<Shared>,
     signals: Sender<Event>,
-    over: Receiver<Result<i32>>,
+}
+
+/// What a command says, and who waits for more.
+#[derive(Default)]
+struct Shared {
+    said: Mutex<Said>,
+    more: Condvar,
+}
+
+#[derive(Default)]
+struct Said {
+    output: Unread,
+    errors: Unread,
+    /// Its exit status, or why there is none, once it is over.
+    end: Option<Result<i32, String>>,
+}
+
+/// What nobody has read yet.
+#[derive(Default)]
+struct Unread {
+    bytes: Vec<u8>,
+    /// Those before are read.
+    from: usize,
+}
+
+impl Unread {
+    fn left(&self) -> &[u8] {
+        &self.bytes[self.from..]
+    }
+
+    fn read(&mut self, to: &mut [u8]) -> usize {
+        let count = to.len().min(self.left().len());
+        to[..count].copy_from_slice(&self.left()[..count]);
+        self.from += count;
+        // Not each time, which would move all the rest for every little piece.
+        if self.from > self.bytes.len() / 2 {
+            self.bytes.drain(..self.from);
+            self.from = 0;
+        }
+        count
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        let Self { mut bytes, from } = std::mem::take(self);
+        bytes.drain(..from);
+        bytes
+    }
 }
 
 impl Process {
-    /// What it has written to its output so far.
+    /// What it has written to its output so far, without what was [`read`](Self::read).
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.said.lock().unwrap().0).into()
+        String::from_utf8_lossy(self.shared.said.lock().unwrap().output.left()).into()
     }
 
-    /// What it has written to its output for errors so far.
+    /// What it has written to its output for errors so far, as [`text`](Self::text).
     pub fn errors(&self) -> String {
-        String::from_utf8_lossy(&self.said.lock().unwrap().1).into()
+        String::from_utf8_lossy(self.shared.said.lock().unwrap().errors.left()).into()
+    }
+
+    /// Waits for output and takes it from what is kept here. 0 is its end.
+    pub fn read(&self, to: &mut [u8]) -> usize {
+        self.take(to, |said| &mut said.output)
+    }
+
+    /// As [`read`](Self::read), of its output for errors.
+    pub fn read_errors(&self, to: &mut [u8]) -> usize {
+        self.take(to, |said| &mut said.errors)
+    }
+
+    fn take(&self, to: &mut [u8], which: fn(&mut Said) -> &mut Unread) -> usize {
+        let said = self.shared.said.lock().unwrap();
+        let nothing = |said: &mut Said| said.end.is_none() && which(said).left().is_empty();
+        let mut said = self.shared.more.wait_while(said, nothing).unwrap();
+        which(&mut said).read(to)
     }
 
     /// Asks it to end (SIGTERM), and kills it if it does not within `grace`.
@@ -474,22 +534,35 @@ impl Process {
         let _ = self.signals.send(Event::Stop("KILL", Duration::ZERO));
     }
 
-    /// Waits until it ends.
-    pub fn wait(self) -> Result<Output> {
-        match self.over.recv() {
-            Ok(code) => self.ended(code),
-            Err(_) => bail!("the machine was stopped"),
+    /// Waits until it ends, and returns what was not read of its output.
+    pub fn wait(&self) -> Result<Output> {
+        let said = self.shared.said.lock().unwrap();
+        let runs = |said: &mut Said| said.end.is_none();
+        Self::ended(&mut self.shared.more.wait_while(said, runs).unwrap())
+    }
+
+    /// None if it still runs after `time`.
+    pub fn wait_timeout(&self, time: Duration) -> Result<Option<Output>> {
+        let said = self.shared.said.lock().unwrap();
+        let runs = |said: &mut Said| said.end.is_none();
+        let waited = self.shared.more.wait_timeout_while(said, time, runs);
+        let (mut said, _) = waited.unwrap();
+        match said.end {
+            Some(_) => Self::ended(&mut said).map(Some),
+            None => Ok(None),
         }
     }
 
-    fn ended(&self, code: Result<i32>) -> Result<Output> {
-        let code = code?;
-        let (stdout, stderr) = std::mem::take(&mut *self.said.lock().unwrap());
-        Ok(Output {
-            code,
-            stdout,
-            stderr,
-        })
+    fn ended(said: &mut Said) -> Result<Output> {
+        match &said.end {
+            Some(Ok(code)) => Ok(Output {
+                code: *code,
+                stdout: said.output.take(),
+                stderr: said.errors.take(),
+            }),
+            Some(Err(why)) => bail!("{why}"),
+            None => bail!("it still runs"),
+        }
     }
 }
 

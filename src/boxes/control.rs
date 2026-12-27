@@ -90,10 +90,16 @@ fn write_line(stream: &mut impl Write, line: &str) -> io::Result<()> {
 
 /// Connects to the terminal server, which is there soon after the start.
 pub fn connect(vm: &Vm) -> Result<VsockStream> {
+    connect_unless(vm, || false)
+}
+
+/// Gives up when the machine was `stopped` by somebody else.
+pub(crate) fn connect_unless(vm: &Vm, stopped: impl Fn() -> bool) -> Result<VsockStream> {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
         match vm.vsock_connect(PORT, Duration::from_secs(30)) {
             Ok(stream) => return Ok(stream),
+            Err(_) if stopped() => bail!("the machine was stopped"),
             Err(e) if Instant::now() > end => return Err(e),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }

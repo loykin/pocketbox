@@ -180,6 +180,33 @@ fn a_plain_machine_runs_commands() {
     // There is no network that was not asked for.
     let links = machine.run(["ls", "/sys/class/net"]).unwrap().text();
     assert!(!links.contains("eth0"), "{links}");
+
+    // Its output as it comes.
+    let process = machine
+        .command(["sh", "-c", "echo a; sleep 0.3; echo b; echo c >&2; exit 4"])
+        .spawn()
+        .unwrap();
+    let (mut said, mut piece) = (Vec::new(), [0; 1]);
+    while process.read(&mut piece) != 0 {
+        said.extend(piece);
+    }
+    assert_eq!(said, b"a\nb\n");
+    let end = process.wait().unwrap();
+    assert_eq!((end.code, &*end.text(), &*end.errors()), (4, "", "c\n"));
+
+    // Another thread stops it, and whoever waits is told.
+    let process = machine.command(["sleep", "50"]).spawn().unwrap();
+    let since = Instant::now();
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| machine.run(["sleep", "50"]));
+        let wait = scope.spawn(|| process.wait());
+        std::thread::sleep(Duration::from_millis(300));
+        machine.stop().unwrap();
+        assert!(run.join().unwrap().is_err());
+        assert!(wait.join().unwrap().is_err());
+    });
+    assert!(since.elapsed() < Duration::from_secs(10));
+    assert!(machine.run(["true"]).is_err());
 }
 
 #[test]
