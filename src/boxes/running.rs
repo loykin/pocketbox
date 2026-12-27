@@ -294,19 +294,22 @@ impl Attached {
 
 /// What the guest has written so far is on its disk then.
 pub(crate) fn sync(vm: &Vm) -> Result<()> {
-    as_root(vm, "sync", &[])
+    if as_root(vm, "sync", &[])? != Some(0) {
+        bail!("the guest could not write all to its disk");
+    }
+    Ok(())
 }
 
 /// The guest's clock stood still while it was paused.
 pub(crate) fn set_clock(vm: &Vm) -> Result<()> {
-    as_root(vm, "date", &["-s", &format!("@{}", now())])
+    as_root(vm, "date", &["-s", &format!("@{}", now())])?;
+    Ok(())
 }
 
-fn as_root(vm: &Vm, program: &str, args: &[&str]) -> Result<()> {
+fn as_root(vm: &Vm, program: &str, args: &[&str]) -> Result<Option<i32>> {
     let mut options = ExecOptions::new(program, args.iter().copied());
     options.user = Some("root".into());
-    vm.exec(&options)?;
-    Ok(())
+    Ok(vm.exec(&options)?.exit_code)
 }
 
 /// Keeps the box as it is now in its file, with the connections `lines` and `what` it is to be

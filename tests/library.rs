@@ -490,3 +490,51 @@ fn a_command_that_does_not_take_its_input_can_be_ended() {
     let left = machine.run(["pgrep", "sleep"]).unwrap();
     assert_eq!(left.text(), "");
 }
+
+// Windows does not let anybody rename a file that is open.
+#[cfg(unix)]
+#[test]
+fn a_backup_is_of_the_box_that_runs_whatever_its_name_is_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_box(dir.path(), "a.qcow2");
+    let machine = Machine::open(&path).start().unwrap();
+    machine.snapshot("original").unwrap();
+    std::fs::rename(&path, dir.path().join("moved.qcow2")).unwrap();
+    new_box(dir.path(), "a.qcow2");
+    let place = dir.path().join("backups");
+    std::fs::create_dir(&place).unwrap();
+    let sent = machine.backup(place.to_str().unwrap(), None, &|_, _| {});
+    let copy = dir.path().join("copy.qcow2");
+    boxes::fetch(&sent.unwrap().to, Some(copy.clone()), &|_, _| {}).unwrap();
+    let snapshots = Open::new(&copy).unwrap().snapshots();
+    assert!(snapshots.len() == 1 && snapshots[0].name == "original");
+    machine.stop().unwrap();
+
+    // The last one stays, and one that nobody may change can be a box again.
+    use std::os::unix::fs::PermissionsExt;
+    let sent = boxes::backup(&copy, place.to_str().unwrap(), Some(0), &|_, _| {}).unwrap();
+    std::fs::set_permissions(&sent.to, PermissionsExt::from_mode(0o444)).unwrap();
+    let again = dir.path().join("again.qcow2");
+    boxes::fetch(&sent.to, Some(again.clone()), &|_, _| {}).unwrap();
+    Machine::open(again).start().unwrap().stop().unwrap();
+}
+
+#[test]
+fn whoever_stops_a_machine_waits_until_it_is_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_box(dir.path(), "a.qcow2");
+    for _ in 0..3 {
+        let machine = Machine::open(&path).start().unwrap();
+        // Who looks has the file for a moment.
+        let look = std::sync::Mutex::new(());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    machine.stop().unwrap();
+                    let _one = look.lock().unwrap();
+                    assert!(is_stopped(&path));
+                });
+            }
+        });
+    }
+}

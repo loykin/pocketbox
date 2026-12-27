@@ -255,9 +255,11 @@ impl Start {
             inside: Mutex::new(Some(Inside {
                 vm: vm.clone(),
                 open,
-                file: self.file.unwrap_or_default(),
+                // The program may go to another folder.
+                file: std::path::absolute(self.file.unwrap_or_default()).unwrap_or_default(),
                 temporary: self.temporary,
             })),
+            stopping: Mutex::default(),
             ports,
             settings,
             has_work,
@@ -394,6 +396,8 @@ fn boot(
 /// A Linux that runs in this process, until it is stopped or dropped.
 pub struct Machine {
     inside: Mutex<Option<Inside>>,
+    /// Held by who stops it, and why that went wrong.
+    stopping: Mutex<Option<(ErrorKind, String)>>,
     /// In the machine, and on this computer.
     ports: Vec<(u16, u16)>,
     /// With which it started, for when it is paused.
@@ -560,10 +564,10 @@ impl Machine {
         outside(|| {
             let (_dir, copy) = self.while_still(|inside| {
                 let open = inside.kept()?;
-                let file = std::path::absolute(&inside.file)?;
+                let file = &inside.file;
                 // On the same disk many systems need no time and room for it.
-                let dir = tempfile::tempdir_in(file.parent().unwrap_or(&file))?;
-                let copy = copy_of(&file, open, dir.path())?;
+                let dir = tempfile::tempdir_in(file.parent().unwrap_or(file))?;
+                let copy = copy_of(file, open, dir.path())?;
                 Ok((dir, copy))
             })?;
             Ok(boxes::backup(&copy, place, keep, watch)?)
@@ -620,7 +624,8 @@ impl Machine {
     }
 
     /// The commands that ran in the box when it was paused, in the order they were started, if
-    /// it was [`resumed`](Start::resume). They are given once, and go on without that too.
+    /// it was [`resumed`](Start::resume). They are given once, and go on without that too. What they
+    /// say is kept until then.
     pub fn resumed(&self) -> Vec<Process> {
         std::mem::take(&mut *self.resumed.lock().unwrap())
     }
@@ -634,8 +639,17 @@ impl Machine {
     /// Stops it and all that runs in it, also for other threads that wait for that. Then the file
     /// of its box is complete, and free.
     pub fn stop(&self) -> crate::Result<()> {
+        // Whoever comes second waits for the first, and is told the same.
+        let mut wrong = self.stopping.lock().unwrap();
         let inside = self.inside.lock().unwrap().take();
-        outside(|| inside.map_or(Ok(()), Inside::end))
+        if let Some(inside) = inside {
+            let ended = outside(|| inside.end());
+            *wrong = ended.err().map(|e| (e.kind(), format!("{e:#}")));
+        }
+        match &*wrong {
+            Some((kind, why)) => outside(|| Err(known(*kind, why))),
+            None => Ok(()),
+        }
     }
 
     /// Lets a command go on that was started, and keeps what it says.
@@ -656,14 +670,7 @@ impl Machine {
             let shared = shared.clone();
             std::thread::spawn(move || {
                 let mut output = |errors: bool, bytes: &[u8]| {
-                    let said = &mut *shared.said.lock().unwrap();
-                    let to = if errors {
-                        &mut said.errors
-                    } else {
-                        &mut said.output
-                    };
-                    to.bytes.extend(bytes);
-                    shared.more.notify_all();
+                    shared.add(errors, bytes);
                     Ok(())
                 };
                 let input = Box::new(Cursor::new(input));
@@ -784,7 +791,8 @@ impl Command<'_> {
     }
 }
 
-/// A command that runs in a [`Machine`]. It goes on if this is dropped, until the machine stops.
+/// A command that runs in a [`Machine`]. What it says is kept here until it is read. It goes on if
+/// this is dropped, until the machine stops, and what it says then is lost.
 pub struct Process {
     shared: Arc<Shared>,
     signals: Sender<Event>,
@@ -798,8 +806,36 @@ struct Shared {
     more: Condvar,
 }
 
+impl Shared {
+    fn add(&self, errors: bool, bytes: &[u8]) {
+        let said = &mut *self.said.lock().unwrap();
+        if said.unwanted {
+            return;
+        }
+        let to = if errors {
+            &mut said.errors
+        } else {
+            &mut said.output
+        };
+        to.bytes.extend(bytes);
+        self.more.notify_all();
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // The command may go on for long.
+        let said = &mut *self.shared.said.lock().unwrap();
+        said.unwanted = true;
+        said.output.take();
+        said.errors.take();
+    }
+}
+
 #[derive(Default)]
 struct Said {
+    /// Nobody can read it any more.
+    unwanted: bool,
     output: Unread,
     errors: Unread,
     /// Its exit status, or why there is none, once it is over.
@@ -945,5 +981,33 @@ impl Output {
     /// Its output for errors as text.
     pub fn errors(&self) -> String {
         String::from_utf8_lossy(&self.stderr).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_kept_of_what_nobody_can_read() {
+        let shared = Arc::new(Shared::default());
+        let process = Process {
+            shared: shared.clone(),
+            signals: channel().0,
+            program: Vec::new(),
+        };
+        shared.add(false, b"out");
+        shared.add(true, b"err");
+        assert_eq!(
+            (process.text(), process.errors()),
+            ("out".into(), "err".into())
+        );
+        drop(process);
+        shared.add(false, b"more");
+        let said = shared.said.lock().unwrap();
+        assert_eq!(
+            said.output.bytes.capacity() + said.errors.bytes.capacity(),
+            0
+        );
     }
 }

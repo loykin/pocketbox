@@ -457,7 +457,10 @@ fn grant(id: &str, change: impl FnOnce(Vec<String>) -> Vec<String>) -> Result<()
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir)?;
     // One at a time, or what others allow meanwhile would be lost.
-    let one = std::fs::File::create(path.with_extension("lock"))?;
+    let mut options = std::fs::File::options();
+    // Not made empty, which Windows may refuse while another has it.
+    let options = options.write(true).create(true).truncate(false);
+    let one = options.open(path.with_extension("lock"))?;
     one.lock()?;
     let mut all = grants()?;
     let before = all.remove(id).unwrap_or_default();

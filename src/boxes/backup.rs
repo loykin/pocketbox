@@ -303,7 +303,7 @@ pub fn make(path: &Path, place: &str, keep: Option<usize>, watch: &Watch) -> Res
     let sent = match &place {
         Place::Folder(dir) => {
             std::fs::create_dir_all(dir)?;
-            copy(path, &file, len, &dir.join(&name))?;
+            copy(&file, len, &dir.join(&name))?;
             len
         }
         Place::S3 { s3, start } => {
@@ -325,7 +325,8 @@ pub fn make(path: &Path, place: &str, keep: Option<usize>, watch: &Watch) -> Res
     if let Some(keep) = keep {
         let mut ours = place.list()?;
         ours.retain(|b| b.id() == id);
-        for old in &ours[..ours.len().saturating_sub(keep)] {
+        // The one that was just made stays in any case.
+        for old in &ours[..ours.len().saturating_sub(keep.max(1))] {
             place.delete(old)?;
         }
     }
@@ -337,38 +338,52 @@ pub fn make(path: &Path, place: &str, keep: Option<usize>, watch: &Watch) -> Res
 }
 
 /// Puts a box that stands still, but is open here, into a folder: the copy can be backed up while
-/// the box goes on.
+/// the box goes on. `path` only says what it is called.
 pub fn copy_of(path: &Path, open: &Open, dir: &Path) -> Result<PathBuf> {
     let name = path.file_name();
     let to = dir.join(name.ok_or_else(|| format_err!("the box needs a name"))?);
     // It stays marked as open, which whoever opens the copy sets right.
     unkernel_rs::embedded::Image::flush(&*open.disk)?;
     let file = open.disk.file()?;
-    copy(path, &file, file.metadata()?.len(), &to)?;
+    copy(&file, file.metadata()?.len(), &to)?;
     Ok(to)
 }
 
-/// Copies to a file that has its name only when it is complete.
-fn copy(path: &Path, file: &File, len: u64, to: &Path) -> Result<()> {
-    let new = tempfile::NamedTempFile::new_in(to.parent().unwrap())?;
-    if cfg!(windows) {
-        // The lock is for every other handle.
-        let mut part = vec![0; PART as usize];
-        for at in (0..len).step_by(part.len()) {
-            let part = &mut part[..(len - at).min(PART) as usize];
-            read_or_zeros(file, part, at)?;
-            write_all(new.as_file(), part, at)?;
+/// Copies `file`, whatever is at its path by now, to one that has its name only when it is
+/// complete.
+fn copy(file: &File, len: u64, to: &Path) -> Result<()> {
+    let folder = match to.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    #[cfg(unix)]
+    {
+        use std::io::{Seek, SeekFrom};
+        use std::os::fd::AsRawFd;
+        // The system may do without a copy of the data. On macOS this has the position of `file`.
+        (&*file).seek(SeekFrom::Start(0))?;
+        let from = format!("/dev/fd/{}", file.as_raw_fd());
+        let quick = tempfile::tempdir_in(folder)?;
+        let path = quick.path().join("copy");
+        if std::fs::copy(from, &path).is_ok_and(|count| count == len) {
+            // Nobody may be allowed to write to it.
+            File::open(&path)?.sync_all()?;
+            tempfile::TempPath::try_from_path(path)?.persist_noclobber(to)?;
+            return Ok(());
         }
-        new.as_file().sync_all()?;
-        new.persist_noclobber(to)?;
-    } else {
-        // The system may do without a copy of the data.
-        let new = new.into_temp_path();
-        std::fs::remove_file(&new)?;
-        std::fs::copy(path, &new)?;
-        File::open(&new)?.sync_all()?;
-        new.persist_noclobber(to)?;
     }
+    let new = tempfile::NamedTempFile::new_in(folder)?;
+    let mut part = vec![0; PART as usize];
+    for at in (0..len).step_by(part.len()) {
+        let part = &mut part[..(len - at).min(PART) as usize];
+        read_or_zeros(file, part, at)?;
+        write_all(new.as_file(), part, at)?;
+    }
+    #[cfg(unix)]
+    new.as_file()
+        .set_permissions(file.metadata()?.permissions())?;
+    new.as_file().sync_all()?;
+    new.persist_noclobber(to)?;
     Ok(())
 }
 
@@ -504,7 +519,14 @@ pub fn fetch(from: &str, to: Option<PathBuf>, watch: &Watch) -> Result<PathBuf> 
             if !is_one(&path) {
                 bail!("{} is damaged", path.display());
             }
-            copy(&path, &file, backup.size, &to)?;
+            copy(&file, file.metadata()?.len(), &to)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // A backup may be one that nobody is to change, but a box has to be written to.
+                let mode = std::fs::metadata(&to)?.permissions().mode();
+                std::fs::set_permissions(&to, PermissionsExt::from_mode(mode | 0o200))?;
+            }
         }
         Place::S3 { s3, start } => {
             let new = tempfile::NamedTempFile::new_in(folder)?;
