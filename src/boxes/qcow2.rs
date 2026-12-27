@@ -232,27 +232,29 @@ impl Qcow2 {
 
     /// Opens one to read it, while nobody can write to it.
     pub fn open_shared(path: &Path) -> Result<Self> {
-        let disk = Self::open(path, false)?;
-        locked(disk.file.try_lock_shared(), path)?;
-        // It may have been written before that.
-        let mut header = [0; HEADER];
-        read_or_zeros(&disk.file, &mut header, 0)?;
-        *disk.state.write().unwrap() = State::load(&disk.file, header, false)
-            .map_err(|e| format_err!("{} {e}", path.display()))?;
-        Ok(disk)
+        Self::open_with(path, false, File::try_lock_shared)
     }
 
     /// Opens one, for this process only if it is to be written.
     pub fn open(path: &Path, writable: bool) -> Result<Self> {
+        let lock = |file: &File| if writable { file.try_lock() } else { Ok(()) };
+        Self::open_with(path, writable, lock)
+    }
+
+    fn open_with(
+        path: &Path,
+        writable: bool,
+        lock: impl FnOnce(&File) -> std::result::Result<(), TryLockError>,
+    ) -> Result<Self> {
         let name = path.display();
         let file = File::options()
             .read(true)
             .write(writable)
             .open(path)
             .map_err(|e| format_err!("{name}: {e}"))?;
-        if writable {
-            locked(file.try_lock(), path)?;
-        }
+        // Before it is read: others may write it until then, and Windows lets nobody read what
+        // another has locked.
+        locked(lock(&file), path)?;
         let mut header = [0; HEADER];
         read_or_zeros(&file, &mut header, 0)?;
         if &header[..4] != MAGIC {
