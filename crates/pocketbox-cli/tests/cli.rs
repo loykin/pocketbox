@@ -733,6 +733,15 @@ fn a_box_that_runs_can_be_reached() {
         assert_eq!(child.wait().unwrap().code(), Some(128 + 15));
     }
 
+    // Nobody reads what it says, such as after `| head`.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let unread = run(&["status", &file]).stdout(writer).output().unwrap();
+    assert_eq!(
+        (unread.status.code(), &unread.stderr[..]),
+        (Some(0), &b""[..])
+    );
+
     #[cfg(unix)]
     {
         let (mut server, _out) =

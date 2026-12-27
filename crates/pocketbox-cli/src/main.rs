@@ -1,5 +1,8 @@
 //! The command `pocketbox`: what the library does, with a terminal.
 
+#[macro_use]
+mod print;
+
 mod args;
 mod audit;
 mod bench;
