@@ -2,7 +2,9 @@
 //! and has what one needs to know to be let in in a file that only its user can read.
 
 use super::hex;
-use super::session::{Event, PORT, SIGNAL, frame, read_frame};
+use super::session::{
+    Another, DATA, Event, OPEN, PORT, SIGNAL, frame, pid_of, read_frame, signal_aside,
+};
 use crate::error::{ErrorKind, known};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,6 +12,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -121,6 +124,38 @@ pub(crate) fn connect_unless(vm: &Vm, stopped: impl Fn() -> bool) -> Result<Vsoc
     }
 }
 
+/// How to connect once more, as long as the machine is there.
+pub(crate) fn another(vm: &Arc<Vm>) -> Another<VsockStream> {
+    let vm = Arc::downgrade(vm);
+    Box::new(move || {
+        let vm = vm.upgrade().ok_or_else(|| format_err!("it is gone"))?;
+        vm.vsock_connect(PORT, PATIENCE)
+    })
+}
+
+/// A command of somebody else.
+struct Guest {
+    to: Mutex<VsockStream>,
+    another: Another<VsockStream>,
+    /// 0 until it runs.
+    pid: AtomicU32,
+    had_input: AtomicBool,
+}
+
+impl Guest {
+    /// Not behind input that it may never take, as for our own command.
+    fn signal(&self, name: &str) {
+        let pid = self.pid.load(Ordering::SeqCst);
+        let aside = pid != 0 && self.had_input.load(Ordering::SeqCst);
+        if aside && (self.another)().is_ok_and(|stream| signal_aside(stream, pid, name)) {
+            return;
+        }
+        if let Ok(frame) = frame(SIGNAL, 1, name.as_bytes()) {
+            let _ = self.to.lock().unwrap().write_all(&frame);
+        }
+    }
+}
+
 /// The commands of others in the box.
 #[derive(Default)]
 struct Guests {
@@ -131,7 +166,7 @@ struct Guests {
 #[derive(Default)]
 struct Streams {
     next: u64,
-    to: HashMap<u64, Arc<Mutex<VsockStream>>>,
+    to: HashMap<u64, Arc<Guest>>,
     /// No more are let in: the box is about to stop, and whoever comes starts it again.
     closed: bool,
 }
@@ -139,11 +174,8 @@ struct Streams {
 impl Guests {
     fn signal(&self, signal: &str) {
         let all: Vec<_> = self.streams.lock().unwrap().to.values().cloned().collect();
-        let Ok(frame) = frame(SIGNAL, 1, signal.as_bytes()) else {
-            return;
-        };
-        for stream in all {
-            let _ = stream.lock().unwrap().write_all(&frame);
+        for guest in all {
+            guest.signal(signal);
         }
     }
 }
@@ -316,13 +348,18 @@ fn answer(mut stream: TcpStream, door: &Door) -> Result<()> {
 /// Connects somebody with the terminal server.
 fn pass(mut stream: TcpStream, door: &Door) -> Result<()> {
     let guests = &door.guests;
-    let mut guest = {
+    let (mut guest, another) = {
         let Some(inside) = door.inside.lock().unwrap().clone() else {
             return Ok(());
         };
-        connect(&inside.vm)?
+        (connect(&inside.vm)?, another(&inside.vm))
     };
-    let to = Arc::new(Mutex::new(guest.clone()));
+    let to = Arc::new(Guest {
+        to: Mutex::new(guest.clone()),
+        another,
+        pid: AtomicU32::new(0),
+        had_input: AtomicBool::new(false),
+    });
     let id = {
         let mut streams = guests.streams.lock().unwrap();
         if streams.closed {
@@ -337,18 +374,28 @@ fn pass(mut stream: TcpStream, door: &Door) -> Result<()> {
         write_line(&mut stream, &serde_json::to_string(&door.info)?)?;
         stream.set_read_timeout(None)?;
         let mut from = stream.try_clone()?;
+        let one = to.clone();
         std::thread::spawn(move || {
             // Whole frames, as ours may come between them.
             while let Ok((kind, flags, data)) = read_frame(&mut from) {
+                if kind == DATA {
+                    to.had_input.store(true, Ordering::SeqCst);
+                }
                 let sent = frame(kind, flags, &data)
-                    .is_ok_and(|frame| to.lock().unwrap().write_all(&frame).is_ok());
+                    .is_ok_and(|frame| to.to.lock().unwrap().write_all(&frame).is_ok());
                 if !sent {
                     break;
                 }
             }
             // Nobody is there any more, so the guest ends the command.
-            to.lock().unwrap().close();
+            to.to.lock().unwrap().close();
         });
+        // The first thing it says is that the command runs, or why not.
+        let (kind, flags, data) = read_frame(&mut guest)?;
+        if kind == OPEN {
+            one.pid.store(pid_of(&data), Ordering::SeqCst);
+        }
+        stream.write_all(&frame(kind, flags, &data)?)?;
         io::copy(&mut guest, &mut stream)?;
         Ok(())
     };

@@ -708,6 +708,31 @@ fn a_box_that_runs_can_be_reached() {
     assert_eq!(say(&["stop", &file, "-t", "1"]).0, 0);
     assert_eq!(deaf.wait().unwrap().code(), Some(128 + 9));
 
+    // Those that never take their input, ours and that of somebody else.
+    let much = dir.path().join("much");
+    std::fs::write(&much, vec![b'a'; 4 << 20]).unwrap();
+    let begin = || {
+        let mut command = run(&[
+            &file,
+            "--no-work",
+            "-i",
+            "sh",
+            "-c",
+            "echo up; exec sleep 600",
+        ]);
+        command.stdin(std::fs::File::open(&much).unwrap());
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        out.read_line(&mut String::new()).unwrap();
+        (child, out)
+    };
+    let mut both = [begin(), begin()];
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(say(&["stop", &file, "-t", "60"]).0, 0);
+    for (child, _) in &mut both {
+        assert_eq!(child.wait().unwrap().code(), Some(128 + 15));
+    }
+
     #[cfg(unix)]
     {
         let (mut server, _out) =

@@ -454,3 +454,39 @@ fn boxes_are_made_at_the_same_time() {
     });
     assert!(sums.iter().all(|sum| *sum == sums[0]), "{sums:?}");
 }
+
+#[test]
+fn a_command_that_does_not_take_its_input_can_be_ended() {
+    let machine = Machine::plain().memory(256).start().unwrap();
+    let much = || vec![b'a'; 4 << 20];
+    let begin = |script: &str| {
+        let process = machine.command(["sh", "-c", script]).input(much()).spawn();
+        let process = process.unwrap();
+        while process.text().is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        process
+    };
+    let soon = Duration::from_secs(10);
+    let killed = begin("echo up; exec sleep 100");
+    killed.kill();
+    let ended = killed.wait_timeout(soon).unwrap().expect("it still runs");
+    assert_eq!(ended.code, 128 + 9);
+    // It is asked first, and has its time to end.
+    let asked = begin("trap 'exit 9' TERM; echo up; while :; do sleep 0.1; done");
+    asked.stop(Duration::from_secs(60));
+    let ended = asked.wait_timeout(soon).unwrap().expect("it still runs");
+    assert_eq!(ended.code, 9);
+    let deaf = begin("trap '' TERM; echo up; while :; do sleep 0.1; done");
+    deaf.stop(Duration::from_millis(300));
+    let ended = deaf.wait_timeout(soon).unwrap().expect("it still runs");
+    assert_eq!(ended.code, 128 + 9);
+
+    let start = std::time::Instant::now();
+    let slow = machine.command(["sleep", "100"]).input(much());
+    let error = slow.timeout(Duration::from_millis(300)).output();
+    assert_eq!(error.unwrap_err().kind(), ErrorKind::TimedOut);
+    assert!(start.elapsed() < Duration::from_secs(4));
+    let left = machine.run(["pgrep", "sleep"]).unwrap();
+    assert_eq!(left.text(), "");
+}

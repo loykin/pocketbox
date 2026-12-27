@@ -97,14 +97,18 @@ impl Running {
                 bail!("its memory is damaged: there is no command");
             };
             set_clock(&vm)?;
-            (
-                Arc::new(vm),
-                Line::new(stream, serde_json::from_slice(&rest)?),
-            )
+            let vm = Arc::new(vm);
+            let line = Line::new(
+                stream,
+                control::another(&vm),
+                serde_json::from_slice(&rest)?,
+            );
+            (vm, line)
         } else {
             let vm = Arc::new(Vm::boot(cfg)?);
             let stream = control::connect(&vm)?;
-            (vm, Line::new(stream, Default::default()))
+            let line = Line::new(stream, control::another(&vm), Rest::default());
+            (vm, line)
         };
         let (line, open) = (Arc::new(line), Arc::new(open));
         let since = now();
@@ -247,6 +251,7 @@ impl Drop for Running {
 
 /// A connection with a box that runs, maybe in another process, for one more command in it.
 pub struct Attached {
+    path: PathBuf,
     stream: TcpStream,
     info: RunInfo,
 }
@@ -255,7 +260,8 @@ impl Attached {
     /// None if the box at `path` does not run, or belongs to another user.
     pub fn new(path: &Path) -> crate::Result<Option<Self>> {
         let found = outside(|| control::session(path))?;
-        Ok(found.map(|(stream, info)| Self { stream, info }))
+        let path = path.to_path_buf();
+        Ok(found.map(|(stream, info)| Self { path, stream, info }))
     }
 
     /// What there is to know about that box.
@@ -273,7 +279,13 @@ impl Attached {
         size: Size,
     ) -> crate::Result<i32> {
         outside(|| {
-            let line = Arc::new(Line::new(self.stream, Default::default()));
+            let path = self.path;
+            let another = move || match control::session(&path)? {
+                Some((stream, _)) => Ok(stream),
+                None => bail!("the box does not run"),
+            };
+            let line = Line::new(self.stream, Box::new(another), Rest::default());
+            let line = Arc::new(line);
             session::start(&line, command, size)?;
             session::run(line, command, input, output, events, size)
         })

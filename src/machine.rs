@@ -250,9 +250,10 @@ impl Start {
         if streams.len() != before.len() {
             bail!("its memory is damaged: some commands are not there");
         }
+        let vm = Arc::new(vm);
         let machine = Machine {
             inside: Mutex::new(Some(Inside {
-                vm: Arc::new(vm),
+                vm: vm.clone(),
                 open,
                 file: self.file.unwrap_or_default(),
                 temporary: self.temporary,
@@ -265,7 +266,7 @@ impl Start {
             resumed: Mutex::default(),
         };
         for (stream, ran) in streams.into_iter().zip(before) {
-            let line = Arc::new(Line::new(stream, ran.rest));
+            let line = Arc::new(Line::new(stream, control::another(&vm), ran.rest));
             let command = session::Command {
                 program: ran.program,
                 ..session::Command::default()
@@ -274,17 +275,19 @@ impl Start {
             let process = machine.follow(line, command, Vec::new());
             machine.resumed.lock().unwrap().push(process);
         }
-        if let Some(Inside { vm, open, .. }) = &*machine.inside.lock().unwrap() {
-            if paused.is_some() {
-                set_clock(vm)?;
-            }
-            if let Some(open) = open.as_ref().filter(|_| !self.temporary) {
-                // It runs: nobody can want to go back to then.
-                open.memory.free()?;
-            }
+        if paused.is_some() {
+            set_clock(&vm)?;
+        }
+        // The machine has it alone, to end it.
+        drop(vm);
+        if let Some(Inside { open, .. }) = &*machine.inside.lock().unwrap()
+            && let Some(open) = open.as_ref().filter(|_| !self.temporary)
+        {
+            // It runs: nobody can want to go back to then.
+            open.memory.free()?;
         }
         // It is there when this is.
-        machine.connect()?.close();
+        machine.connect()?.stream.close();
         Ok(machine)
     }
 
@@ -454,13 +457,12 @@ impl Machine {
         Start::default()
     }
 
-    fn connect(&self) -> Result<VsockStream> {
+    fn connect(&self) -> Result<Line<VsockStream>> {
         let vm = self.inside.lock().unwrap().as_ref().map(|i| i.vm.clone());
         let gone = || self.inside.lock().unwrap().is_none();
-        match vm {
-            Some(vm) => control::connect_unless(&vm, gone),
-            None => Err(stopped()),
-        }
+        let vm = vm.ok_or_else(stopped)?;
+        let stream = control::connect_unless(&vm, gone)?;
+        Ok(Line::new(stream, control::another(&vm), Rest::default()))
     }
 
     /// The port of this computer that leads to `port` in the machine.
@@ -776,7 +778,7 @@ impl Command<'_> {
         }
         command.stdin = input.is_some();
         let _starting = machine.starting.read().unwrap();
-        let line = Arc::new(Line::new(machine.connect()?, Default::default()));
+        let line = Arc::new(machine.connect()?);
         session::start(&line, &command, SIZE)?;
         Ok(machine.follow(line, command, input.unwrap_or_default()))
     }

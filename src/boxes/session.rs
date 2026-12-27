@@ -6,8 +6,8 @@ use crate::error::{ErrorKind, known};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unkernel_rs::VsockStream;
@@ -15,8 +15,8 @@ use wasmtime::{Result, bail, format_err};
 
 /// The port of the terminal server, and what it is sent and sends.
 pub const PORT: u32 = 1022;
-const OPEN: u8 = 1;
-const DATA: u8 = 2;
+pub const OPEN: u8 = 1;
+pub const DATA: u8 = 2;
 const RESIZE: u8 = 3;
 const EXIT: u8 = 4;
 const ERROR: u8 = 5;
@@ -75,7 +75,13 @@ pub struct Rest {
     out: Vec<u8>,
     input: Vec<u8>,
     pub stdin_over: bool,
+    /// Which process of the guest it is; 0 if an older version paused it.
+    #[serde(default)]
+    pid: u32,
 }
+
+/// Makes one more connection with the same terminal server.
+pub type Another<S> = Box<dyn Fn() -> Result<S> + Send + Sync>;
 
 const FREE: u8 = 0;
 const HELD: u8 = 1;
@@ -84,6 +90,10 @@ const OVER: u8 = 2;
 /// A connection with the terminal server, that can be held and go on in another process.
 pub struct Line<S> {
     pub stream: S,
+    another: Another<S>,
+    pid: AtomicU32,
+    /// Whether it may have got input that it has not taken.
+    had_input: AtomicBool,
     /// What the other side had no room for yet.
     out: Mutex<Vec<u8>>,
     /// What was not taken yet.
@@ -97,9 +107,12 @@ pub struct Line<S> {
 }
 
 impl<S: Stream> Line<S> {
-    pub fn new(stream: S, rest: Rest) -> Self {
+    pub fn new(stream: S, another: Another<S>, rest: Rest) -> Self {
         Self {
             stream,
+            another,
+            pid: AtomicU32::new(rest.pid),
+            had_input: AtomicBool::new(rest.pid != 0),
             out: Mutex::new(rest.out),
             input: Mutex::new(rest.input),
             stdin_over: AtomicBool::new(rest.stdin_over),
@@ -124,6 +137,16 @@ impl<S: Stream> Line<S> {
     fn send(&self, kind: u8, flags: u8, data: &[u8]) -> io::Result<()> {
         let frame = frame(kind, flags, data).map_err(|_| io::ErrorKind::InvalidInput)?;
         self.push(frame, kind == STDIN_END)
+    }
+
+    /// Sends the command a signal. The guest reads it only after all input before it, which a
+    /// command may never take: then it goes another way.
+    fn signal(&self, name: &str) {
+        let pid = self.pid.load(Ordering::SeqCst);
+        let aside = pid != 0 && self.had_input.load(Ordering::SeqCst);
+        if !(aside && (self.another)().is_ok_and(|stream| signal_aside(stream, pid, name))) {
+            let _ = self.send(SIGNAL, 1, name.as_bytes());
+        }
     }
 
     /// Sends what is there from before, and this.
@@ -218,6 +241,7 @@ impl<S: Stream> Line<S> {
             out: self.out.lock().unwrap().clone(),
             input,
             stdin_over: self.stdin_over.load(Ordering::SeqCst),
+            pid: self.pid.load(Ordering::SeqCst),
         })
     }
 
@@ -325,7 +349,10 @@ pub fn start<S: Stream>(line: &Line<S>, command: &Command, size: fn() -> (u16, u
     line.send(OPEN, 0, &open).map_err(gone)?;
     loop {
         match line.receive().map_err(gone)? {
-            (OPEN, _) => break,
+            (OPEN, data) => {
+                line.pid.store(pid_of(&data), Ordering::SeqCst);
+                break;
+            }
             (ERROR, text) => bail!("{}", String::from_utf8_lossy(&text).escape_debug()),
             _ => {}
         }
@@ -335,6 +362,35 @@ pub fn start<S: Stream>(line: &Line<S>, command: &Command, size: fn() -> (u16, u
         let _ = line.send(STDIN_END, 0, &[]);
     }
     Ok(())
+}
+
+/// The process of a command, from what the guest says when it has started.
+pub fn pid_of(opened: &[u8]) -> u32 {
+    opened
+        .get(6..10)
+        .map_or(0, |pid| u32::from_le_bytes(pid.try_into().unwrap()))
+}
+
+/// Sends the process `pid` of the guest a signal with a command of its own, on a new connection.
+/// Says whether that worked.
+pub fn signal_aside<S: Stream>(stream: S, pid: u32, name: &str) -> bool {
+    let line = Line::new(stream, Box::new(|| bail!("one is enough")), Rest::default());
+    let kill = format!("kill -s {name} {pid}");
+    let command = Command {
+        program: ["sh", "-c", &kill].map(String::from).into(),
+        user: Some("root".into()),
+        ..Command::default()
+    };
+    let done = start(&line, &command, || (80, 24)).is_ok()
+        && loop {
+            match line.receive() {
+                Ok((EXIT, data)) => break data.starts_with(&[0, 0]),
+                Ok((ERROR, _)) | Err(_) => break false,
+                Ok(_) => {}
+            }
+        };
+    line.stream.end();
+    done
 }
 
 fn gone(e: io::Error) -> wasmtime::Error {
@@ -376,20 +432,29 @@ pub fn run<S: Stream>(
     line.set_running();
     let (to, terminal) = (line.clone(), command.terminal);
     std::thread::spawn(move || {
-        let mut asked = false;
-        for event in events {
-            match event {
-                Event::Resize if terminal => {
+        // This may wait behind input, and signals must not wait for it.
+        let (resized, sizes) = channel();
+        if terminal {
+            let to = to.clone();
+            std::thread::spawn(move || {
+                for () in sizes {
                     let (columns, rows) = size();
                     let numbers = [rows, columns, 0, 0].map(u16::to_le_bytes);
                     let _ = to.send(RESIZE, 0, numbers.as_flattened());
                 }
-                Event::Resize => {}
+            });
+        }
+        let mut asked = false;
+        for event in events {
+            match event {
+                Event::Resize => {
+                    let _ = resized.send(());
+                }
                 Event::Stop(signal, grace) => {
                     // A shell with a terminal does not end for others.
                     let signal = if terminal { "HUP" } else { signal };
-                    let _ = to.send(SIGNAL, 1, signal.as_bytes());
-                    if !std::mem::replace(&mut asked, true) {
+                    to.signal(signal);
+                    if signal != "KILL" && !std::mem::replace(&mut asked, true) {
                         // Nothing of the box is kept longer than it is there.
                         let to = Arc::downgrade(&to);
                         std::thread::spawn(move || {
@@ -397,7 +462,7 @@ pub fn run<S: Stream>(
                             if let Some(to) = to.upgrade()
                                 && to.is_running()
                             {
-                                let _ = to.send(SIGNAL, 1, b"KILL");
+                                to.signal("KILL");
                             }
                         });
                     }
@@ -412,6 +477,7 @@ pub fn run<S: Stream>(
             let mut piece = [0; PIECE];
             while let Ok(count) = input.read(&mut piece) {
                 let Some(to) = to.upgrade() else { return };
+                to.had_input.store(true, Ordering::SeqCst);
                 if count == 0 || to.send(DATA, 0, &piece[..count]).is_err() {
                     break;
                 }
@@ -496,6 +562,7 @@ mod tests {
         .concat();
         let line = Arc::new(Line::new(
             Quick(Mutex::new(said), AtomicBool::new(false)),
+            Box::new(|| bail!("there is one only")),
             Rest::default(),
         ));
         let command = Command {
