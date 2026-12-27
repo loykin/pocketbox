@@ -51,7 +51,7 @@ jobs:
       - name: Compare the tag with the version
         if: github.ref_type == 'tag'
         run: |
-          version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r')
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r')
           if [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::the tag is $GITHUB_REF_NAME, Cargo.toml has $version"
             exit 1
@@ -67,7 +67,7 @@ jobs:
           path: target/guest/v0.3.0-261222-a7fd3fa
       - name: Build the self-contained executable
         env:
-          POCKETBOX_NOTICES: target/notices/pocketbox-notices.txt
+          POCKETBOX_NOTICES: ${{ github.workspace }}/target/notices/pocketbox-notices.txt
         run: |
           scripts/pack.sh
           mkdir release

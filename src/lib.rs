@@ -5,10 +5,8 @@
 
 pub mod boxes;
 pub mod embedded;
-pub mod lock;
 pub mod machine;
 pub mod places;
-pub mod private;
 
 pub use machine::{Machine, Output, Process};
 pub use wasmtime::{Error, Result};

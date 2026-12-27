@@ -1,6 +1,6 @@
 //! `pocketbox open` and `resume`: a box with our terminal.
 
-use crate::BoxArgs;
+use crate::args::BoxArgs;
 use crate::terminal::{RawModeGuard, events, terminal_size};
 use pocketbox::boxes::session::{self, Command};
 use pocketbox::boxes::{self, Open, Plan, Running, Settings, control};

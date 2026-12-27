@@ -1,9 +1,9 @@
 [package]
 name = "pocketbox-c"
-version = "0.0.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "pocketbox for C, and for the languages that can call it"
-license = "MIT"
+license.workspace = true
 publish = false
 
 [lib]

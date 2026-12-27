@@ -44,7 +44,7 @@ def crates(targets):
     while building (build scripts, procedural macros) are not in it."""
     found = {}
     for target in targets:
-        tree = run("cargo", "tree", "--locked", "--package", "pocketbox", "--target", target,
+        tree = run("cargo", "tree", "--locked", "--package", "pocketbox-cli", "--target", target,
                    "--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}")
         for line in tree.splitlines():
             name, version = line.split()[:2]

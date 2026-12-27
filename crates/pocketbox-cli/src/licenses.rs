@@ -9,7 +9,10 @@ static NOTICES: Option<&str> = include!(concat!(env!("OUT_DIR"), "/notices.rs"))
 /// `packed`: whether the Linux inside is one that `pocketbox pack` made.
 fn text(notices: Option<&str>, packed: bool) -> String {
     let version = env!("CARGO_PKG_VERSION");
-    let mut out = format!("pocketbox {version}\n\n{}\n", include_str!("../LICENSE"));
+    let mut out = format!(
+        "pocketbox {version}\n\n{}\n",
+        include_str!("../../../LICENSE")
+    );
     if packed {
         out += "This executable was made with `pocketbox pack`. What that added to its Linux is not listed\n\
                 here; whoever made the executable knows it.\n\n";
@@ -26,7 +29,7 @@ fn text(notices: Option<&str>, packed: bool) -> String {
             out += "This executable was not made by a release of pocketbox and lacks the full texts of the\n\
                     licences below. Whoever passes it on has to add them, and the source of the parts under\n\
                     the GPL.\n\n";
-            out += include_str!("../THIRD-PARTY.md");
+            out += include_str!("../../../THIRD-PARTY.md");
         }
     }
     out

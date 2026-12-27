@@ -236,7 +236,7 @@ pub fn sign(path: &Path, identity: &str) -> Result<()> {
         bail!("an executable for macOS can only be made on macOS, which signs it");
     }
     let mut entitlements = tempfile::NamedTempFile::new()?;
-    entitlements.write_all(include_bytes!("../../scripts/pocketbox.entitlements"))?;
+    entitlements.write_all(include_bytes!("../../../../scripts/pocketbox.entitlements"))?;
     let out = std::process::Command::new("/usr/bin/codesign")
         .args(["--force", "--sign", identity, "--entitlements"])
         .args([entitlements.path(), path])

@@ -221,7 +221,8 @@ A release is a tag: pushing `v` and the version in `Cargo.toml` has `.github/wor
 
 ## Layout
 
-- `src/`: a library for boxes with the guest that goes into the executable (`lib.rs`), and the `pocketbox` command with `pack` (`main.rs`)
+- `src/`: the library, with the guest that goes into programs
+- `crates/pocketbox-cli/`: the command `pocketbox`, with `pack`
 - `crates/pocketbox-c/`: the library for C, over that of Rust
 - `crates/pocketbox-cpu/`: the engine that runs guest code fast, with JITs for arm64 and x86-64 and a hypervisor backend
 - `scripts/release/`: the sources and notices that go with a release

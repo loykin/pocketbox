@@ -7,7 +7,9 @@ mod recipe;
 
 pub use recipe::Recipe;
 
+use crate::args::CommonVmArgs;
 use erofs::{Kind, Node, Tree};
+use pocketbox::places::cache_dir;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::fs::File;
@@ -492,3 +494,35 @@ fn open<'a>(content: &'a Content, archive: &'a File) -> io::Result<Box<dyn Read 
 
 #[cfg(test)]
 mod tests;
+
+/// What the command line and the recipe say together.
+pub fn command(mut vm: CommonVmArgs, file: Option<PathBuf>, mut options: Options) -> Result<i32> {
+    if !vm.private.is_empty() {
+        bail!("--private is for how the executable starts: give it after `--`, or start.private");
+    }
+    let given = !options.output.as_os_str().is_empty();
+    if file.is_some() || !given {
+        let recipe = Recipe::read(&file.unwrap_or_else(|| "pocketbox.toml".into()))?;
+        vm.mem = recipe.build.mem.unwrap_or(vm.mem);
+        vm.cpus = recipe.build.cpus.or(vm.cpus);
+        vm.allow_hosts.extend(recipe.build.allow_hosts);
+        // What the command line has goes on top of the recipe.
+        options.run.splice(0..0, recipe.run);
+        options.add.splice(0..0, recipe.add);
+        options.from = options.from.or(recipe.from);
+        if !given {
+            options.output = recipe.output;
+        }
+        if let Some(start) = recipe.start
+            && options.args.is_empty()
+        {
+            options.args = start.args();
+        }
+    }
+    if options.into.is_none() && cfg!(windows) && options.output.extension().is_none() {
+        options.output.set_extension("exe");
+    }
+    let cache = vm.cache_dir.clone().unwrap_or_else(cache_dir);
+    options.cache = Some(cache.join("packs"));
+    run(vm.to_vm_config()?, options)
+}

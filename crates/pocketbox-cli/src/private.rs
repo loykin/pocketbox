@@ -4,7 +4,7 @@
 //! They are on a disk of their own, not in a shared folder: programs keep databases beside their
 //! logins, and those need shared memory and locks that a shared folder does not have.
 
-use crate::places::data_dir;
+use pocketbox::places::data_dir;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use unkernel_rs::{ExecOptions, PRIVATE_LABEL, Vm};

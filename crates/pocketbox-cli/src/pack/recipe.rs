@@ -93,7 +93,7 @@ impl Recipe {
                 bail!("start.state is the name of a file beside the executable");
             }
             for guest in &start.private {
-                pocketbox::private::check(guest)?;
+                crate::private::check(guest)?;
             }
         }
         Ok(recipe)
