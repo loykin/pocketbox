@@ -3196,8 +3196,11 @@ fn load_cached_artifacts(
         bundle_pin: std::env::var("UNKERNEL_RS_BUNDLE_SHA256").ok(),
     };
 
+    // Until it is there: VMs that start at the same time would each load a kernel, and all but one
+    // be dropped, which takes macOS many seconds.
+    let mut cache = cache.lock().unwrap();
     if !cfg.rebuild_cache
-        && let Some(hit) = cache.lock().unwrap().get(&key).cloned()
+        && let Some(hit) = cache.get(&key).cloned()
     {
         return Ok((hit, 0));
     }
@@ -3223,7 +3226,7 @@ fn load_cached_artifacts(
         cmdline: resolved.cmdline,
         distro_disk: resolved.distro_path.zip(resolved.distro_disk),
     };
-    cache.lock().unwrap().insert(key, entry.clone());
+    cache.insert(key, entry.clone());
     Ok((entry, load_ms))
 }
 
