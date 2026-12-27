@@ -20,6 +20,7 @@ Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and w
 - `fs9p.rs`: no links that lead out of a shared folder by another link or by a move
 - `host.rs`: the CPUs are gone before the memory
 - `host.rs`: VMs that start at the same time load the kernel once
+- `host.rs`, `lib.rs`: faults on macOS can be found with signals, so that programs signed by Apple can use the library for C
 - `host.rs`: shutdown without waiting for the guest's init
 - `host.rs`, `host/frozen.rs`, `vsock.rs`, `vsock/saved.rs`, `fs9p.rs`, `fs9p/saved.rs`, `limits.rs`, `lib.rs`: a guest stands still where its memory was taken, and goes on elsewhere with its connections and mounts
 - `Cargo.toml`: the dependency, and no profile, which belongs to the workspace

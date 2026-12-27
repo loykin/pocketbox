@@ -1,0 +1,144 @@
+/*
+ * A Linux to use from a program: start it, run commands in it, connect to its ports.
+ *
+ *     char *error = NULL;
+ *     pocketbox_options *options = pocketbox_open("web.qcow2");
+ *     pocketbox_set_temporary(options);
+ *     pocketbox_publish(options, 80);
+ *     pocketbox_machine *web = pocketbox_start(options, &error);
+ *     pocketbox_options_free(options);
+ *     if (!web) { puts(error); pocketbox_string_free(error); return 1; }
+ *
+ * Text is UTF-8 and ends with a zero byte; it is copied, so that it need not be kept. What a
+ * function returns as a pointer is freed with the function for its type, which takes NULL too.
+ *
+ * Functions that can fail return NULL, false or -1 then. They have a last parameter for the reason,
+ * to be freed with pocketbox_string_free; it is set only if they fail, and may be NULL. A mistake in
+ * options or in a command, such as text that is not UTF-8, is told when they are used.
+ *
+ * Machines and processes can be used by several threads at the same time, options and commands by
+ * one. Nothing may be used by anybody when it is freed, or later.
+ *
+ * The interface may still change: compare pocketbox_version() with POCKETBOX_VERSION.
+ */
+#ifndef POCKETBOX_H
+#define POCKETBOX_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define POCKETBOX_VERSION "0.0.1-dev.1"
+
+/* How a machine is to start. */
+typedef struct pocketbox_options pocketbox_options;
+/* A Linux that runs in this process, until it is stopped or freed. */
+typedef struct pocketbox_machine pocketbox_machine;
+/* A command to run. */
+typedef struct pocketbox_command pocketbox_command;
+/* A command that runs in a machine. */
+typedef struct pocketbox_process pocketbox_process;
+
+/* How a command ended, and what it said. Each text has a zero byte after its end. */
+typedef struct pocketbox_output {
+    /* Its exit status; 128 and the number of the signal, if one ended it. */
+    int32_t code;
+    char *out;
+    size_t out_size;
+    /* What it wrote to its output for errors. */
+    char *err;
+    size_t err_size;
+} pocketbox_output;
+
+/* The version of the library. Not to be freed. */
+const char *pocketbox_version(void);
+void pocketbox_string_free(char *text);
+
+/* A machine with the box in this file, which `pocketbox new` made. What changes in it stays,
+ * unless it is temporary. */
+pocketbox_options *pocketbox_open(const char *file);
+/* A machine with nothing but the Linux of pocketbox. Its files are in its memory. */
+pocketbox_options *pocketbox_plain(void);
+void pocketbox_options_free(pocketbox_options *options);
+
+/* Forgets at the end what was changed in the box. Its file is only read, so that many machines can
+ * start from it at the same time. */
+void pocketbox_set_temporary(pocketbox_options *options);
+/* Lets the box have the hosts and ports it asks for in its file, though the user of this computer
+ * did not allow them. Whoever made the box may have asked for anything. */
+void pocketbox_set_trust(pocketbox_options *options);
+/* Memory in MiB, 48 to 2048, instead of what the box has, or of 1024. */
+void pocketbox_set_memory(pocketbox_options *options, uint32_t mib);
+/* Processors, instead of what the box has, or of 4. */
+void pocketbox_set_cpus(pocketbox_options *options, uint32_t count);
+/* Lets it connect to this host and those under it. */
+void pocketbox_allow_host(pocketbox_options *options, const char *host);
+/* Lets it connect to the whole internet. */
+void pocketbox_allow_internet(pocketbox_options *options);
+/* Leads a free port of this computer to `port` in the machine. pocketbox_port tells which. */
+void pocketbox_publish(pocketbox_options *options, uint16_t port);
+/* Leads the port `from` of this computer to `port` in the machine. */
+void pocketbox_publish_at(pocketbox_options *options, uint16_t from, uint16_t port);
+/* Shows a folder of this computer in the machine at `at`. */
+void pocketbox_share(pocketbox_options *options, const char *folder, const char *at,
+                     bool read_only);
+
+/* Starts a machine, and returns when it can run commands. The options can be used again. */
+pocketbox_machine *pocketbox_start(const pocketbox_options *options, char **error);
+/* The port of this computer that leads to `port` in the machine, or -1. */
+int32_t pocketbox_port(const pocketbox_machine *machine, uint16_t port, char **error);
+/* Waits until a program in the machine listens on `port`, where others can reach it. */
+bool pocketbox_wait_for_port(const pocketbox_machine *machine, uint16_t port, uint64_t timeout_ms,
+                             char **error);
+/* Stops it and all that runs in it, also for other threads that wait for that. Then the file of its
+ * box is complete, and free. */
+bool pocketbox_stop(const pocketbox_machine *machine, char **error);
+/* Stops it too, if that was not done. */
+void pocketbox_machine_free(pocketbox_machine *machine);
+
+/* A command: the program and what it gets, and NULL after the last. It runs as the user `user` in
+ * their home, and gets no input. */
+pocketbox_command *pocketbox_command_new(const char *const *parts);
+void pocketbox_command_free(pocketbox_command *command);
+/* Who runs it, such as "root". */
+void pocketbox_command_user(pocketbox_command *command, const char *name);
+/* The folder it starts in. */
+void pocketbox_command_folder(pocketbox_command *command, const char *path);
+/* A variable of its environment. */
+void pocketbox_command_env(pocketbox_command *command, const char *name, const char *value);
+/* What it reads from its standard input. */
+void pocketbox_command_input(pocketbox_command *command, const void *bytes, size_t size);
+/* Has pocketbox_run kill it, and fail, if it takes longer than this. */
+void pocketbox_command_timeout(pocketbox_command *command, uint64_t timeout_ms);
+
+/* Runs a command until it ends. That its exit status is not 0 is no failure of this. */
+pocketbox_output *pocketbox_run(const pocketbox_machine *machine, const pocketbox_command *command,
+                                char **error);
+void pocketbox_output_free(pocketbox_output *output);
+
+/* Starts a command, and lets it run while the program goes on. */
+pocketbox_process *pocketbox_spawn(const pocketbox_machine *machine,
+                                   const pocketbox_command *command, char **error);
+/* Waits for output, puts up to `size` bytes of it to `to`, and returns how many. 0 is its end. What
+ * nobody reads is kept until the process is freed. */
+size_t pocketbox_process_read(const pocketbox_process *process, void *to, size_t size);
+/* The same of its output for errors. */
+size_t pocketbox_process_read_errors(const pocketbox_process *process, void *to, size_t size);
+/* Asks it to end (SIGTERM), and kills it if it does not within this time. */
+void pocketbox_process_stop(const pocketbox_process *process, uint64_t grace_ms);
+/* Ends it at once. */
+void pocketbox_process_kill(const pocketbox_process *process);
+/* Waits until it ends, and returns what was not read of its output. */
+pocketbox_output *pocketbox_process_wait(const pocketbox_process *process, char **error);
+/* The process goes on, until the machine stops. */
+void pocketbox_process_free(pocketbox_process *process);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

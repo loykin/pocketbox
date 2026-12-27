@@ -32,8 +32,8 @@ pub use cache::{
 pub use disk::{DiskSnapshot, PRIVATE_LABEL};
 pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
 pub use host::{
-    BootTimings, Frozen, Links, MountSpec, RamSnapshot, RestoreOptions, Vm, VmConfig, VmPool,
-    VmSnapshot,
+    BootTimings, FAULTS_AS_SIGNALS, Frozen, Links, MountSpec, RamSnapshot, RestoreOptions, Vm,
+    VmConfig, VmPool, VmSnapshot,
 };
 pub use jit::JitStats;
 pub use kwtty::{ExecOptions, ExecResult};

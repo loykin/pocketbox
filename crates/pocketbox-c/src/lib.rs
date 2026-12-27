@@ -1,0 +1,541 @@
+//! [`pocketbox::Machine`] for C. `include/pocketbox.h` says what the functions do and what callers
+//! have to keep to; it and this file have to agree.
+//!
+//! Text for the reason of a failure goes to a pointer of the caller rather than to a variable of
+//! the thread, as Go moves its functions between threads.
+
+// What callers have to keep to is in the header, once for all functions.
+#![allow(clippy::missing_safety_doc)]
+
+use pocketbox::machine::Start;
+use pocketbox::{Error, Machine, Output, Process, Result, VERSION as VERSION_TEXT};
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::mem::take;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::null_mut;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+/// How a machine is to start, or what is wrong with that.
+pub struct Options(std::result::Result<Start, String>);
+
+/// As [`Options`], of a command.
+pub struct Command(std::result::Result<Parts, String>);
+
+#[derive(Default)]
+struct Parts {
+    program: Vec<String>,
+    user: Option<String>,
+    folder: Option<String>,
+    env: Vec<(String, String)>,
+    input: Option<Vec<u8>>,
+    timeout: Option<Duration>,
+}
+
+#[repr(C)]
+pub struct COutput {
+    code: i32,
+    out: *mut c_char,
+    out_size: usize,
+    err: *mut c_char,
+    err_size: usize,
+}
+
+/// A copy of the text at `text`.
+///
+/// # Safety
+/// It is NULL or ends with a zero byte.
+unsafe fn text(text: *const c_char, what: &str) -> std::result::Result<String, String> {
+    if text.is_null() {
+        return Err(format!("{what} is NULL"));
+    }
+    let text = unsafe { CStr::from_ptr(text) };
+    let text = text
+        .to_str()
+        .map_err(|_| format!("{what} is not UTF-8: {text:?}"))?;
+    Ok(text.into())
+}
+
+/// The object at `pointer`.
+///
+/// # Safety
+/// It is NULL or came from here and was not freed.
+unsafe fn known<'a, T>(pointer: *const T, what: &str) -> Result<&'a T> {
+    unsafe { pointer.as_ref() }.ok_or_else(|| Error::msg(format!("the {what} is NULL")))
+}
+
+/// The result of `work`, or `failed` and the reason in `error`. No panic gets to the caller.
+///
+/// # Safety
+/// `error` is NULL or can be written to.
+unsafe fn told<T>(error: *mut *mut c_char, failed: T, work: impl FnOnce() -> Result<T>) -> T {
+    let why = match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(Ok(value)) => return value,
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(_) => "pocketbox failed, which is a mistake in it".into(),
+    };
+    if !error.is_null() {
+        unsafe { *error = c_text(why.into_bytes()).0 };
+    }
+    failed
+}
+
+/// The bytes with a zero byte after them, and their count. [`free_text`] frees them.
+fn c_text(mut bytes: Vec<u8>) -> (*mut c_char, usize) {
+    let size = bytes.len();
+    bytes.push(0);
+    // The count is not known when they are freed: it is kept before them.
+    let mut all = Vec::with_capacity(HEAD + bytes.len());
+    all.extend((bytes.len() as u64).to_ne_bytes());
+    all.resize(HEAD, 0);
+    all.append(&mut bytes);
+    let start = Box::into_raw(all.into_boxed_slice()).cast::<u8>();
+    (unsafe { start.add(HEAD) }.cast(), size)
+}
+
+const HEAD: usize = 16;
+
+/// # Safety
+/// `text` is NULL or from [`c_text`].
+unsafe fn free_text(text: *mut c_char) {
+    if text.is_null() {
+        return;
+    }
+    unsafe {
+        let start = text.cast::<u8>().sub(HEAD);
+        let count = u64::from_ne_bytes(start.cast::<[u8; 8]>().read());
+        let all = std::ptr::slice_from_raw_parts_mut(start, HEAD + count as usize);
+        drop(Box::from_raw(all));
+    }
+}
+
+/// # Safety
+/// `pointer` is NULL or a `Box` that nobody uses any more.
+unsafe fn free<T>(pointer: *mut T) {
+    if !pointer.is_null() {
+        // What it does while it is dropped is not for the caller either.
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(pointer) })));
+    }
+}
+
+fn boxed<T>(value: T) -> *mut T {
+    Box::into_raw(Box::new(value))
+}
+
+fn output(output: Output) -> *mut COutput {
+    let (out, out_size) = c_text(output.stdout);
+    let (err, err_size) = c_text(output.stderr);
+    boxed(COutput {
+        code: output.code,
+        out,
+        out_size,
+        err,
+        err_size,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pocketbox_version() -> *const c_char {
+    static VERSION: LazyLock<CString> = LazyLock::new(|| CString::new(VERSION_TEXT).unwrap());
+    VERSION.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_string_free(text: *mut c_char) {
+    unsafe { free_text(text) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_open(file: *const c_char) -> *mut Options {
+    boxed(Options(
+        unsafe { text(file, "the file of the box") }.map(Machine::open),
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pocketbox_plain() -> *mut Options {
+    boxed(Options(Ok(Machine::plain())))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_options_free(options: *mut Options) {
+    unsafe { free(options) }
+}
+
+/// Changes options that have no mistake yet.
+///
+/// # Safety
+/// As for [`known`].
+unsafe fn change(
+    options: *mut Options,
+    how: impl FnOnce(Start) -> std::result::Result<Start, String>,
+) {
+    if let Some(Options(options)) = unsafe { options.as_mut() }
+        && let Ok(start) = options
+    {
+        *options = how(take(start));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_set_temporary(options: *mut Options) {
+    unsafe { change(options, |o| Ok(o.temporary())) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_set_trust(options: *mut Options) {
+    unsafe { change(options, |o| Ok(o.trust())) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_set_memory(options: *mut Options, mib: u32) {
+    unsafe { change(options, |o| Ok(o.memory(mib))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_set_cpus(options: *mut Options, count: u32) {
+    unsafe { change(options, |o| Ok(o.cpus(count))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_allow_host(options: *mut Options, host: *const c_char) {
+    unsafe { change(options, |o| Ok(o.allow_host(text(host, "a host")?))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_allow_internet(options: *mut Options) {
+    unsafe { change(options, |o| Ok(o.allow_internet())) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_publish(options: *mut Options, port: u16) {
+    unsafe { change(options, |o| Ok(o.publish(port))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_publish_at(options: *mut Options, from: u16, port: u16) {
+    unsafe { change(options, |o| Ok(o.publish_at(from, port))) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_share(
+    options: *mut Options,
+    folder: *const c_char,
+    at: *const c_char,
+    read_only: bool,
+) {
+    unsafe {
+        change(options, |o| {
+            let folder = text(folder, "a shared folder")?;
+            let at = text(at, "the place of a shared folder")?;
+            Ok(if read_only {
+                o.share_read_only(folder, at)
+            } else {
+                o.share(folder, at)
+            })
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_start(
+    options: *const Options,
+    error: *mut *mut c_char,
+) -> *mut Machine {
+    unsafe {
+        told(error, null_mut(), || {
+            // Nobody else has the wasmtime in here.
+            pocketbox::use_signals();
+            let start = known(options, "options")?.0.clone().map_err(Error::msg)?;
+            start.start().map(boxed)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_port(
+    machine: *const Machine,
+    port: u16,
+    error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        told(error, -1, || {
+            Ok(known(machine, "machine")?.port(port)?.into())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_wait_for_port(
+    machine: *const Machine,
+    port: u16,
+    timeout_ms: u64,
+    error: *mut *mut c_char,
+) -> bool {
+    unsafe {
+        told(error, false, || {
+            let timeout = Duration::from_millis(timeout_ms);
+            known(machine, "machine")?.wait_for_port(port, timeout)?;
+            Ok(true)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_stop(machine: *const Machine, error: *mut *mut c_char) -> bool {
+    unsafe {
+        told(error, false, || {
+            known(machine, "machine")?.stop()?;
+            Ok(true)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_machine_free(machine: *mut Machine) {
+    unsafe { free(machine) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_command_new(parts: *const *const c_char) -> *mut Command {
+    let mut program = Vec::new();
+    let read = || {
+        if parts.is_null() {
+            return Err("the command is NULL".into());
+        }
+        loop {
+            let part = unsafe { *parts.add(program.len()) };
+            if part.is_null() {
+                break;
+            }
+            program.push(unsafe { text(part, "a part of the command") }?);
+        }
+        Ok(Parts {
+            program,
+            ..Parts::default()
+        })
+    };
+    boxed(Command(read()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_command_free(command: *mut Command) {
+    unsafe { free(command) }
+}
+
+/// As [`change`], for a command.
+///
+/// # Safety
+/// As for [`known`].
+unsafe fn add(
+    command: *mut Command,
+    how: impl FnOnce(&mut Parts) -> std::result::Result<(), String>,
+) {
+    if let Some(Command(command)) = unsafe { command.as_mut() }
+        && let Ok(parts) = command
+        && let Err(e) = how(parts)
+    {
+        *command = Err(e);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_command_user(command: *mut Command, name: *const c_char) {
+    unsafe {
+        add(command, |c| {
+            c.user = Some(text(name, "the user of the command")?);
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_command_folder(command: *mut Command, path: *const c_char) {
+    unsafe {
+        add(command, |c| {
+            c.folder = Some(text(path, "the folder of the command")?);
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_command_env(
+    command: *mut Command,
+    name: *const c_char,
+    value: *const c_char,
+) {
+    unsafe {
+        add(command, |c| {
+            let name = text(name, "the name of a variable")?;
+            let value = text(value, "the value of a variable")?;
+            c.env.push((name, value));
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_command_input(
+    command: *mut Command,
+    bytes: *const c_void,
+    size: usize,
+) {
+    unsafe {
+        add(command, |c| {
+            c.input = Some(match (bytes.is_null(), size) {
+                (_, 0) => Vec::new(),
+                (true, _) => return Err("the input of the command is NULL".into()),
+                _ => std::slice::from_raw_parts(bytes.cast::<u8>(), size).to_vec(),
+            });
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_command_timeout(command: *mut Command, timeout_ms: u64) {
+    unsafe {
+        add(command, |c| {
+            c.timeout = Some(Duration::from_millis(timeout_ms));
+            Ok(())
+        })
+    }
+}
+
+/// The same command for the Rust library.
+///
+/// # Safety
+/// As for [`known`].
+unsafe fn command<'a>(
+    machine: *const Machine,
+    command: *const Command,
+) -> Result<pocketbox::machine::Command<'a>> {
+    let machine = unsafe { known(machine, "machine") }?;
+    let parts = unsafe { known(command, "command") }?.0.as_ref();
+    let parts = parts.map_err(|e| Error::msg(e.clone()))?;
+    let mut command = machine.command(parts.program.clone());
+    if let Some(user) = &parts.user {
+        command = command.user(user);
+    }
+    if let Some(folder) = &parts.folder {
+        command = command.folder(folder);
+    }
+    for (name, value) in &parts.env {
+        command = command.env(name, value);
+    }
+    if let Some(input) = &parts.input {
+        command = command.input(input.clone());
+    }
+    if let Some(timeout) = parts.timeout {
+        command = command.timeout(timeout);
+    }
+    Ok(command)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_run(
+    machine: *const Machine,
+    what: *const Command,
+    error: *mut *mut c_char,
+) -> *mut COutput {
+    unsafe {
+        told(error, null_mut(), || {
+            command(machine, what)?.output().map(output)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_output_free(output: *mut COutput) {
+    unsafe {
+        if let Some(output) = output.as_ref() {
+            free_text(output.out);
+            free_text(output.err);
+        }
+        free(output);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_spawn(
+    machine: *const Machine,
+    what: *const Command,
+    error: *mut *mut c_char,
+) -> *mut Process {
+    unsafe {
+        told(error, null_mut(), || {
+            command(machine, what)?.spawn().map(boxed)
+        })
+    }
+}
+
+/// # Safety
+/// `process` as for [`known`], and `size` bytes can be written to `to`.
+unsafe fn read(
+    process: *const Process,
+    to: *mut c_void,
+    size: usize,
+    how: fn(&Process, &mut [u8]) -> usize,
+) -> usize {
+    if to.is_null() || size == 0 {
+        return 0;
+    }
+    unsafe {
+        told(null_mut(), 0, || {
+            // It may not be initialized for its caller.
+            to.cast::<u8>().write_bytes(0, size);
+            let to = std::slice::from_raw_parts_mut(to.cast::<u8>(), size);
+            Ok(how(known(process, "process")?, to))
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_process_read(
+    process: *const Process,
+    to: *mut c_void,
+    size: usize,
+) -> usize {
+    unsafe { read(process, to, size, Process::read) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_process_read_errors(
+    process: *const Process,
+    to: *mut c_void,
+    size: usize,
+) -> usize {
+    unsafe { read(process, to, size, Process::read_errors) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_process_stop(process: *const Process, grace_ms: u64) {
+    if let Some(process) = unsafe { process.as_ref() } {
+        process.stop(Duration::from_millis(grace_ms));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_process_kill(process: *const Process) {
+    if let Some(process) = unsafe { process.as_ref() } {
+        process.kill();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_process_wait(
+    process: *const Process,
+    error: *mut *mut c_char,
+) -> *mut COutput {
+    unsafe {
+        told(error, null_mut(), || {
+            known(process, "process")?.wait().map(output)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_process_free(process: *mut Process) {
+    unsafe { free(process) }
+}

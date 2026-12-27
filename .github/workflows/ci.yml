@@ -170,6 +170,10 @@ jobs:
           path: target/guest/v0.3.0-261222-a7fd3fa
       - name: Build the self-contained executable
         run: scripts/pack.sh
+      - name: Build the library for C
+        run: scripts/lib.sh
+      - name: Try it from C and Go
+        run: scripts/test-c.sh
       - name: Run it alone, without a cache
         env:
           # Not below target/, which rust-cache brings back in the next run.

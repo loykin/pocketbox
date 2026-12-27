@@ -3143,8 +3143,15 @@ fn shared_engine() -> Result<Engine> {
     Ok(ENGINE.get_or_init(|| eng).clone())
 }
 
+/// Set before the first VM, it has faults on macOS found with signals. macOS ends programs of its
+/// own, such as its Python, that ask for the other way. All wasmtime in a process has to agree.
+pub static FAULTS_AS_SIGNALS: AtomicBool = AtomicBool::new(false);
+
 fn engine_config() -> Config {
     let mut wt_cfg = Config::new();
+    if FAULTS_AS_SIGNALS.load(Ordering::Relaxed) {
+        wt_cfg.macos_use_mach_ports(false);
+    }
     wt_cfg.wasm_threads(true);
     wt_cfg.shared_memory(true);
     wt_cfg.wasm_multi_memory(false);

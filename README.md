@@ -190,6 +190,23 @@ let there = valkey.run(["valkey-cli", "DBSIZE"])?.success()?.text();
 
 [examples/testing](examples/README.md#a-database-for-every-test) is a project with such tests.
 
+## In Go, Python, C and others
+
+The same as a library for C, which most languages can call:
+
+```sh
+scripts/lib.sh       # target/dist/lib: pocketbox.h, a shared library, and one to link into a program
+```
+
+The Linux is inside it, so that nothing else is needed. [pocketbox.h](crates/pocketbox-c/include/pocketbox.h) says what there is. [examples/go](examples/README.md#from-go) is a package for Go over it:
+
+```go
+machine, err := pocketbox.Start(pocketbox.Options{File: "valkey.qcow2", Temporary: true, Publish: []uint16{6379}})
+out, err := machine.Run(ctx, "valkey-server", "--version")
+```
+
+What the Rust section says of the entitlement on macOS and of the GPL holds here too.
+
 ## Building
 
 ```sh
@@ -205,6 +222,7 @@ A release is a tag: pushing `v` and the version in `Cargo.toml` has `.github/wor
 ## Layout
 
 - `src/`: a library for boxes with the guest that goes into the executable (`lib.rs`), and the `pocketbox` command with `pack` (`main.rs`)
+- `crates/pocketbox-c/`: the library for C, over that of Rust
 - `crates/pocketbox-cpu/`: the engine that runs guest code fast, with JITs for arm64 and x86-64 and a hypervisor backend
 - `scripts/release/`: the sources and notices that go with a release
 - `third_party/unkernel-rs/`: the VM host library, see [THIRD-PARTY.md](THIRD-PARTY.md)

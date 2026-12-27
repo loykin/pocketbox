@@ -1,6 +1,6 @@
 # Examples
 
-Recipes for agents in a VM of their own, [one for x86-64 programs](#programs-for-x86-64), and [tests with a database](#a-database-for-every-test). The agents log in with your subscription as they do outside, no API key needed, and see only the folder they were started in and the hosts in the recipe.
+Recipes for agents in a VM of their own, [one for x86-64 programs](#programs-for-x86-64), [tests with a database](#a-database-for-every-test), and [a package for Go](#from-go). The agents log in with your subscription as they do outside, no API key needed, and see only the folder they were started in and the hosts in the recipe.
 
 These are examples of how to use pocketbox, not a part of it. The programs are downloaded from their makers when you run `pocketbox pack`, in the versions named in the recipe, and have their own licences and terms: check those before you pass on an executable with one inside, or let it work for others.
 
@@ -79,3 +79,15 @@ cargo test
 ```
 
 The tests run at the same time, each with its own port and data, and leave the box as it was made. For another server make another box in the same way.
+
+## From Go
+
+[go](go) is a package that starts machines in a Go program, runs commands in them and connects to their ports. It needs cgo and the library in its folder `lib`:
+
+```sh
+scripts/lib.sh
+cp -R target/dist/lib examples/go/
+cd examples/go && go test -v
+```
+
+On macOS and Linux the library becomes a part of the program, which stays one file. On Windows Go can only use the DLL, which has to be next to the program. To use the hypervisor of a Mac, sign the program: `codesign --force --sign - --entitlements scripts/pocketbox.entitlements PROGRAM`.

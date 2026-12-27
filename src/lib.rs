@@ -13,6 +13,15 @@ pub mod private;
 pub use machine::{Machine, Output, Process};
 pub use wasmtime::{Error, Result};
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Has faults on macOS found with signals, before the first VM. Programs signed by Apple, such as
+/// its Python, are ended otherwise. Where a program uses wasmtime of this version too, its own
+/// `Config` needs `macos_use_mach_ports(false)` then: wasmtime allows only one way in a process.
+pub fn use_signals() {
+    unkernel_rs::FAULTS_AS_SIGNALS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Makes VMs of this process use our engine, and the guest in the executable if there is one. The
 /// functions that start a box do it too; it has to be before the first VM.
 pub fn prepare() {

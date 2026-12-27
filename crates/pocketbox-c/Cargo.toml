@@ -1,0 +1,17 @@
+[package]
+name = "pocketbox-c"
+version = "0.0.0"
+edition = "2024"
+description = "pocketbox for C, and for the languages that can call it"
+license = "MIT"
+publish = false
+
+[lib]
+# Not the name of the Rust library, whose files are in the same folder.
+name = "pocketbox_c"
+crate-type = ["cdylib", "staticlib"]
+test = false
+doctest = false
+
+[dependencies]
+pocketbox = { path = "../.." }

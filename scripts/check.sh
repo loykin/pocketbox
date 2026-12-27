@@ -74,6 +74,8 @@ step "The library's own JIT"
 step Single file
 scripts/pack.sh
 box=$PWD/target/dist/pocketbox
+scripts/lib.sh
+scripts/test-c.sh
 alone=$(mktemp -d)
 trap 'rm -rf "$alone"' EXIT
 cd "$alone"
