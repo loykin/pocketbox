@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -208,5 +209,58 @@ func TestBoxes(t *testing.T) {
 		if out != says || err != nil {
 			t.Fatalf("%s: %q, %v", file, out, err)
 		}
+	}
+}
+
+// slow gives others the time to come between.
+type slow struct{ bytes.Buffer }
+
+func (s *slow) Write(piece []byte) (int, error) {
+	before := s.Len()
+	time.Sleep(time.Millisecond)
+	if s.Len() != before {
+		return 0, errors.New("two write at the same time")
+	}
+	return s.Buffer.Write(piece)
+}
+
+// function is a writer that cannot be compared with another.
+type function func([]byte) (int, error)
+
+func (f function) Write(piece []byte) (int, error) { return f(piece) }
+
+type full struct{}
+
+func (full) Write([]byte) (int, error) { return 0, io.ErrShortBuffer }
+
+func TestWriters(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	machine := start(t, Options{Memory: 256})
+	var both slow
+	cmd := machine.Command(ctx, "sh", "-c", "for i in $(seq 500); do echo out; echo err >&2; done")
+	cmd.Stdout, cmd.Stderr = &both, &both
+	if err := cmd.Run(); err != nil || both.Len() != 4000 {
+		t.Fatal(err, both.Len())
+	}
+	both = slow{}
+	cmd = machine.Command(ctx, "sh", "-c", "for i in $(seq 500); do echo out; echo err >&2; done")
+	cmd.Stdout, cmd.Stderr = function(both.Write), function(both.Write)
+	if err := cmd.Run(); err != nil || both.Len() != 4000 {
+		t.Fatal(err, both.Len())
+	}
+	// The command goes on, and whoever waits knows that not all of it is there.
+	for _, script := range []string{"seq 100000", "seq 100000 >&2"} {
+		cmd := machine.Command(ctx, "sh", "-c", script)
+		cmd.Stdout, cmd.Stderr = full{}, full{}
+		if err := cmd.Run(); !errors.Is(err, io.ErrShortBuffer) {
+			t.Fatal(err)
+		}
+	}
+	cmd = machine.Command(ctx, "sh", "-c", "echo a; exit 3")
+	cmd.Stdout = full{}
+	var exit *ExitError
+	if err := cmd.Run(); !errors.As(err, &exit) || exit.Code != 3 {
+		t.Fatal(err)
 	}
 }

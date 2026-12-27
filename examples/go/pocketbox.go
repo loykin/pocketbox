@@ -329,7 +329,7 @@ type Cmd struct {
 	// Env has more variables, as "NAME=value".
 	Env   []string
 	Stdin []byte
-	// Stdout and Stderr get what it writes while it runs.
+	// Stdout and Stderr get what it writes while it runs, at the same time if they are not one.
 	Stdout, Stderr io.Writer
 
 	machine *Machine
@@ -340,6 +340,8 @@ type Cmd struct {
 	process *C.pocketbox_process
 	copies  sync.WaitGroup
 	ended   chan struct{}
+	// The first error of Stdout or Stderr.
+	lost error
 }
 
 // Command is one that is killed when the context is done.
@@ -445,18 +447,43 @@ func (c *Cmd) follow() {
 		case <-c.ended:
 		}
 	}()
-	out := c.Stdout
+	out, errs := c.Stdout, c.Stderr
 	if out == nil {
 		out = io.Discard
+	} else if same(out, errs) {
+		one := &oneAtATime{to: out}
+		out, errs = one, one
 	}
 	c.copy(out, func(to unsafe.Pointer, size C.size_t) C.size_t {
 		return C.pocketbox_process_read(process, to, size)
 	})
-	if c.Stderr != nil {
-		c.copy(c.Stderr, func(to unsafe.Pointer, size C.size_t) C.size_t {
+	if errs != nil {
+		c.copy(errs, func(to unsafe.Pointer, size C.size_t) C.size_t {
 			return C.pocketbox_process_read_errors(process, to, size)
 		})
 	}
+}
+
+// same says whether both are one, which gets the output of two goroutines, or may be: two of a type
+// that cannot be compared.
+func same(a, b io.Writer) (is bool) {
+	defer func() {
+		if recover() != nil {
+			is = true
+		}
+	}()
+	return a == b
+}
+
+type oneAtATime struct {
+	lock sync.Mutex
+	to   io.Writer
+}
+
+func (o *oneAtATime) Write(piece []byte) (int, error) {
+	o.lock.Lock()
+	defer o.lock.Unlock()
+	return o.to.Write(piece)
 }
 
 func (c *Cmd) copy(to io.Writer, read func(unsafe.Pointer, C.size_t) C.size_t) {
@@ -470,8 +497,17 @@ func (c *Cmd) copy(to io.Writer, read func(unsafe.Pointer, C.size_t) C.size_t) {
 				return
 			}
 			// Goes on without the writer, or the output would be kept.
-			if _, err := to.Write(piece[:count]); err != nil {
+			written, err := to.Write(piece[:count])
+			if err == nil && written < int(count) {
+				err = io.ErrShortWrite
+			}
+			if err != nil {
 				to = io.Discard
+				c.lock.Lock()
+				if c.lost == nil {
+					c.lost = err
+				}
+				c.lock.Unlock()
 			}
 		}
 	}()
@@ -490,7 +526,8 @@ func (c *Cmd) signal(send func()) {
 	}
 }
 
-// Wait waits until the command ends, and all it wrote is where it belongs.
+// Wait waits until the command ends, and all it wrote is where it belongs. If that failed, it
+// returns the error of the writer, unless the command failed, too.
 func (c *Cmd) Wait() error {
 	if !c.started || c.process == nil {
 		return errors.New("the command does not run")
@@ -506,7 +543,7 @@ func (c *Cmd) Wait() error {
 	c.lock.Unlock()
 	defer C.pocketbox_output_free(output)
 	if output != nil && output.code == 0 {
-		return nil
+		return c.lost
 	}
 	if err := c.context.Err(); err != nil {
 		C.pocketbox_string_free(why)
