@@ -1164,6 +1164,7 @@ name = "pocketbox-c"
 version = "0.0.1-dev.1"
 dependencies = [
  "pocketbox",
+ "serde_json",
 ]
 
 [[package]]

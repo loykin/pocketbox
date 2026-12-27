@@ -336,6 +336,18 @@ pub fn make(path: &Path, place: &str, keep: Option<usize>, watch: &Watch) -> Res
     })
 }
 
+/// Puts a box that stands still, but is open here, into a folder: the copy can be backed up while
+/// the box goes on.
+pub fn copy_of(path: &Path, open: &Open, dir: &Path) -> Result<PathBuf> {
+    let name = path.file_name();
+    let to = dir.join(name.ok_or_else(|| format_err!("the box needs a name"))?);
+    // It stays marked as open, which whoever opens the copy sets right.
+    unkernel_rs::embedded::Image::flush(&*open.disk)?;
+    let file = open.disk.file()?;
+    copy(path, &file, file.metadata()?.len(), &to)?;
+    Ok(to)
+}
+
 /// Copies to a file that has its name only when it is complete.
 fn copy(path: &Path, file: &File, len: u64, to: &Path) -> Result<()> {
     let new = tempfile::NamedTempFile::new_in(to.parent().unwrap())?;

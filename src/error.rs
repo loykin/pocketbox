@@ -21,6 +21,8 @@ pub enum ErrorKind {
     Busy,
     /// The box does not run.
     NotRunning,
+    /// The box is paused, and it was not said whether it is to go on.
+    Paused,
     /// The box wants the network, which the user of this computer did not allow yet.
     NotAllowed,
     /// The machine was stopped or paused meanwhile.

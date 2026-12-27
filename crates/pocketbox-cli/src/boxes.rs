@@ -60,7 +60,11 @@ pub fn status(file: &Path, json: bool) -> Result<i32> {
         println!("{said}");
     } else if let State::Paused(info) = state {
         println!("paused    {}", ago(info.since()));
-        println!("command   {}", shown(&info.command));
+        let command = match info.machine {
+            true => "those of a program that has it as a library".into(),
+            false => shown(&info.command),
+        };
+        println!("command   {command}");
     } else if let State::Running(info) = state {
         let list = |list: &[String]| match list {
             [] => "none".to_string(),

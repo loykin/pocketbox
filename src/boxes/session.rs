@@ -74,7 +74,7 @@ impl Stream for TcpStream {
 pub struct Rest {
     out: Vec<u8>,
     input: Vec<u8>,
-    stdin_over: bool,
+    pub stdin_over: bool,
 }
 
 const FREE: u8 = 0;
@@ -190,6 +190,11 @@ impl<S: Stream> Line<S> {
         self.running.load(Ordering::SeqCst)
     }
 
+    /// Its command was started, and is about to be followed with `run`.
+    pub fn set_running(&self) {
+        self.running.store(true, Ordering::SeqCst);
+    }
+
     /// Nothing is read or written until `release`. Gives what is on its way.
     pub fn hold(&self) -> Result<Rest> {
         self.held.store(HELD, Ordering::SeqCst);
@@ -201,6 +206,9 @@ impl<S: Stream> Line<S> {
                 break input.clone();
             }
             drop(input);
+            if !self.is_running() {
+                bail!("its command has just ended");
+            }
             if Instant::now() > end {
                 bail!("its output is not being taken, and would be lost");
             }
@@ -365,7 +373,7 @@ pub fn run<S: Stream>(
     events: Receiver<Event>,
     size: fn() -> (u16, u16),
 ) -> Result<i32> {
-    line.running.store(true, Ordering::SeqCst);
+    line.set_running();
     let (to, terminal) = (line.clone(), command.terminal);
     std::thread::spawn(move || {
         let mut asked = false;

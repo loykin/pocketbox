@@ -3261,7 +3261,7 @@ pub struct Vm {
     boot_config: VmConfig,
     sandbox_status: SandboxStatus,
     timings: BootTimings,
-    kept: Mutex<Option<crate::vsock::VsockStream>>,
+    kept: Mutex<Vec<crate::vsock::VsockStream>>,
 }
 
 impl Vm {
@@ -3791,7 +3791,7 @@ impl Vm {
         let links = ram_restore.and_then(|snap| snap.links.as_ref());
         let kept = match links {
             Some(links) => links.restore(&vsock, &p9, &cfg.mounts)?,
-            None => None,
+            None => Vec::new(),
         };
 
         // Apply optional Linux Landlock self-sandboxing inside a dedicated per-VM worker-spawner

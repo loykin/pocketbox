@@ -3,7 +3,7 @@
 
 pub use super::session::{Command, Event, GRACE, Output, code_of};
 
-use super::session::{self, Line};
+use super::session::{self, Line, Rest};
 use super::{Open, RunInfo, Settings, control, paused};
 use crate::error::outside;
 use std::io::Read;
@@ -93,14 +93,14 @@ impl Running {
         let (vm, line) = if resume {
             let (rest, snapshot) = open.memory.read(&cfg)?;
             let vm = snapshot.restore_with_options(RestoreOptions::new())?;
-            let Some(stream) = vm.take_kept() else {
+            let Some(stream) = vm.take_kept().pop() else {
                 bail!("its memory is damaged: there is no command");
             };
-            // The guest's clock stood still.
-            let mut clock = ExecOptions::new("date", ["-s", &format!("@{}", now())]);
-            clock.user = Some("root".into());
-            vm.exec(&clock)?;
-            (Arc::new(vm), Line::new(stream, rest))
+            set_clock(&vm)?;
+            (
+                Arc::new(vm),
+                Line::new(stream, serde_json::from_slice(&rest)?),
+            )
         } else {
             let vm = Arc::new(Vm::boot(cfg)?);
             let stream = control::connect(&vm)?;
@@ -123,6 +123,7 @@ impl Running {
                 since,
                 command: command.program.clone(),
                 terminal: command.terminal,
+                machine: false,
                 work: work.is_some(),
                 mem: settings.mem,
                 cpus: settings.cpus,
@@ -132,7 +133,16 @@ impl Running {
             let (vm, line, open, one) = (vm.clone(), line.clone(), open.clone(), Mutex::new(()));
             move || {
                 let _one = one.lock().unwrap();
-                pause(&vm, &line, &open, info.clone(), &settings)
+                let end = Instant::now() + Duration::from_secs(5);
+                while !line.is_running() {
+                    if Instant::now() > end {
+                        bail!("it has no command that could go on");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let lines = || vec![line.clone()];
+                let what = |rest: &[Rest]| Ok(serde_json::to_vec(&rest[0])?);
+                pause(&vm, &open, info.clone(), &settings, lines, what)
             }
         };
         let host = control::Host::new(path, vm.clone(), info, sender, Arc::new(pause))?;
@@ -270,37 +280,53 @@ impl Attached {
     }
 }
 
-/// Keeps the box as it is now in its file, and ends the VM. If that fails, the box goes on.
-fn pause(
+/// What the guest has written so far is on its disk then.
+pub(crate) fn sync(vm: &Vm) -> Result<()> {
+    as_root(vm, "sync", &[])
+}
+
+/// The guest's clock stood still while it was paused.
+pub(crate) fn set_clock(vm: &Vm) -> Result<()> {
+    as_root(vm, "date", &["-s", &format!("@{}", now())])
+}
+
+fn as_root(vm: &Vm, program: &str, args: &[&str]) -> Result<()> {
+    let mut options = ExecOptions::new(program, args.iter().copied());
+    options.user = Some("root".into());
+    vm.exec(&options)?;
+    Ok(())
+}
+
+/// Keeps the box as it is now in its file, with the connections `lines` and `what` it is to be
+/// told of them, and ends the VM. If that fails, the box goes on.
+pub(crate) fn pause(
     vm: &Vm,
-    line: &Line<VsockStream>,
     open: &Open,
     mut info: paused::PauseInfo,
     settings: &Settings,
+    lines: impl Fn() -> Vec<Arc<Line<VsockStream>>>,
+    what: impl Fn(&[Rest]) -> Result<Vec<u8>>,
 ) -> Result<()> {
     let end = Instant::now() + Duration::from_secs(5);
-    while !line.is_running() {
-        if Instant::now() > end {
-            bail!("it has no command that could go on");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
     // If it never goes on, this is what is left.
-    let mut sync = ExecOptions::new("sync", Vec::<String>::new());
-    sync.user = Some("root".into());
-    vm.exec(&sync)?;
+    sync(vm)?;
     // It may go on with what it was given for one run.
     open.trust(settings)?;
     loop {
         let mut frozen = vm.freeze()?;
-        let kept = line.hold().and_then(|rest| {
-            frozen.keep(&line.stream)?;
+        let lines = lines();
+        let release = || lines.iter().for_each(|line| line.release());
+        let kept = (|| {
+            let rest = lines.iter().map(|line| line.hold());
+            let rest = what(&rest.collect::<Result<Vec<_>>>()?)?;
+            let streams: Vec<_> = lines.iter().map(|line| &line.stream).collect();
+            frozen.keep(&streams)?;
             Ok(rest)
-        });
+        })();
         let rest = match kept {
             Ok(rest) => rest,
             Err(e) => {
-                line.release();
+                release();
                 drop(frozen);
                 // A moment later it may be done with what it is at.
                 if Instant::now() > end {
@@ -313,10 +339,10 @@ fn pause(
         info.since = now();
         let written = open.memory.write(&info, &rest, &frozen.snapshot);
         if written.is_ok() {
-            line.leave();
+            lines.iter().for_each(|line| line.leave());
             frozen.stop();
         } else {
-            line.release();
+            release();
         }
         return written;
     }

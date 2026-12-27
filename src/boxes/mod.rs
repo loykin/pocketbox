@@ -1,11 +1,11 @@
 //! Boxes: a Linux with all that was done in it, in one qcow2 file. It has three parts: how the box
 //! starts, the Linux it was made from, which stays as it is, and a file system with all changes.
 
-mod backup;
+pub(crate) mod backup;
 pub(crate) mod control;
 mod overlay;
 mod parts;
-mod paused;
+pub(crate) mod paused;
 mod qcow2;
 pub mod running;
 mod s3;
@@ -127,7 +127,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Makes a box at `path` that has the Linux of this executable, and room for `size` bytes. Its
-/// file has only what is used of them.
+/// file has only what is used of them. The command makes them with 32 GiB.
 pub fn create(path: &Path, size: u64, settings: &Settings) -> crate::Result<()> {
     outside(|| make(path, size, settings))
 }
@@ -178,7 +178,7 @@ fn make(path: &Path, size: u64, settings: &Settings) -> Result<()> {
         let _ = std::fs::remove_file(path);
     }
     made?;
-    grant(&hex(&id), &settings.wants())
+    grant(&hex(&id), |_| settings.wants())
 }
 
 /// 16 bytes nobody else has.
@@ -212,7 +212,8 @@ pub enum State {
     Running(RunInfo),
     /// It was doing something, which can go on.
     Paused(PauseInfo),
-    /// Something else has its file: a snapshot or a backup, or another user.
+    /// Something else has its file: a [`Machine`](crate::Machine), a snapshot or a backup, or
+    /// another user.
     Busy,
 }
 
@@ -351,20 +352,21 @@ impl Open {
     pub fn save(&self) -> crate::Result<()> {
         outside(|| {
             write_settings(&self.disk, self.settings_at, &self.settings)?;
-            grant(&self.id, &self.settings.wants())
+            grant(&self.id, |_| self.settings.wants())
         })
     }
 
     /// The user of this computer wants it to have what `settings` ask for, too.
     pub fn trust(&self, settings: &Settings) -> crate::Result<()> {
         outside(|| {
-            let mut all = grants()?.remove(&self.id).unwrap_or_default();
-            for want in settings.wants() {
-                if !all.contains(&want) {
-                    all.push(want);
+            grant(&self.id, |mut all| {
+                for want in settings.wants() {
+                    if !all.contains(&want) {
+                        all.push(want);
+                    }
                 }
-            }
-            grant(&self.id, &all)
+                all
+            })
         })
     }
 
@@ -449,15 +451,21 @@ fn grants_file() -> Result<PathBuf> {
     Ok(crate::places::data_dir()?.join("allowed-network.json"))
 }
 
-fn grant(id: &str, wanted: &[String]) -> Result<()> {
+/// Changes what the box `id` is allowed.
+fn grant(id: &str, change: impl FnOnce(Vec<String>) -> Vec<String>) -> Result<()> {
     let path = grants_file()?;
-    let mut all = grants()?;
-    if all.get(id).map_or(&[][..], |h| h) == wanted {
-        return Ok(());
-    }
-    all.insert(id.into(), wanted.to_vec());
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir)?;
+    // One at a time, or what others allow meanwhile would be lost.
+    let one = std::fs::File::create(path.with_extension("lock"))?;
+    one.lock()?;
+    let mut all = grants()?;
+    let before = all.remove(id).unwrap_or_default();
+    let wanted = change(before.clone());
+    if wanted == before {
+        return Ok(());
+    }
+    all.insert(id.into(), wanted);
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&serde_json::to_vec_pretty(&all)?)?;
     file.persist(&path)?;
@@ -474,10 +482,8 @@ impl Image for Plain {
         self.size
     }
     fn read_at(&self, dst: &mut [u8], off: u64) -> io::Result<()> {
-        use std::io::{Seek, SeekFrom};
-        let mut file = &*self.file;
-        file.seek(SeekFrom::Start(off))?;
-        file.read_exact(dst)
+        // Others may read it at the same time, so that it cannot have a position.
+        qcow2::read_or_zeros(&self.file, dst, off)
     }
 }
 

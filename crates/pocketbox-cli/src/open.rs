@@ -154,6 +154,13 @@ pub fn cmd_open(file: &Path, start: Start, mut command: Command) -> Result<i32> 
     let paused = open.paused()?;
     let paused = if start.anew { None } else { paused };
     if let Some(info) = &paused {
+        if info.machine {
+            let file = file.display();
+            bail!(
+                "{file} was paused by a program that has it as a library, which can let it go on; \
+                 `pocketbox open --anew {file}` starts it without what it was doing"
+            );
+        }
         info.check().map_err(|e| {
             let file = file.display();
             format_err!(

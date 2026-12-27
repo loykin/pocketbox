@@ -269,3 +269,188 @@ fn temporary_machines_share_a_box_and_leave_it_as_it_was() {
     again.stop().unwrap();
     assert!(is_stopped(&path));
 }
+
+#[test]
+fn a_machine_makes_its_box_and_keeps_snapshots_and_backups_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("made.qcow2");
+    let small = || Machine::open(&path).memory(256).cpus(2);
+    let ports = dir.path().join("ports.qcow2");
+    let made = Machine::open(&ports).publish(80).publish_at(18080, 8080);
+    let _ = made.create(8 << 30).unwrap();
+    let settings = Open::new(&ports).unwrap().settings.clone();
+    assert_eq!(settings.publish, ["18080:8080"]);
+    std::fs::remove_file(ports).unwrap();
+    let made = small().allow_host("example.org").create(8 << 30).unwrap();
+    assert!(small().create(8 << 30).is_err());
+    assert!(Machine::plain().create(8 << 30).is_err());
+    let settings = Open::new(&path).unwrap().settings.clone();
+    assert_eq!((settings.mem, settings.cpus), (Some(256), Some(2)));
+    assert_eq!(settings.allow_hosts, ["example.org"]);
+
+    let machine = made.start().unwrap();
+    let write = |text: &str| {
+        let script = format!("echo {text} > ~/a");
+        let done = machine.run(["sh", "-c", &script]).unwrap();
+        done.success().unwrap();
+    };
+    write("one");
+    machine.snapshot("first").unwrap();
+    assert!(machine.snapshot("first").is_err());
+    write("two");
+    let place = dir.path().join("backups");
+    std::fs::create_dir(&place).unwrap();
+    let place = place.to_str().unwrap();
+    let sent = machine.backup(place, Some(1), &|_, _| {}).unwrap();
+    // It goes on, and what comes later is not in there.
+    write("three");
+    let again = machine.backup(place, Some(1), &|_, _| {}).unwrap();
+    assert_ne!(sent.to, again.to);
+    let there = boxes::backups(&format!("{place}/made")).unwrap();
+    assert_eq!(there.len(), 1);
+    write("four");
+    machine.stop().unwrap();
+    assert!(
+        machine
+            .snapshot("late")
+            .is_err_and(|e| e.kind() == ErrorKind::Stopped)
+    );
+    // Nothing is left of the copies.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+    let says = |path: &Path| {
+        let machine = Machine::open(path).trust().temporary().start().unwrap();
+        assert!(machine.snapshot("no").is_err() && machine.pause().is_err());
+        machine.run(["cat", "/home/user/a"]).unwrap().text()
+    };
+    assert_eq!(says(&path), "four\n");
+    let copy = dir.path().join("copy.qcow2");
+    boxes::fetch(&again.to, Some(copy.clone()), &|_, _| {}).unwrap();
+    assert_eq!(says(&copy), "three\n");
+    let open = Open::new(&path).unwrap();
+    assert_eq!(open.snapshots()[0].name, "first");
+    open.restore("first").unwrap();
+    open.close().unwrap();
+    drop(open);
+    assert_eq!(says(&path), "one\n");
+}
+
+#[test]
+fn a_paused_machine_goes_on_with_its_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_box(dir.path(), "db.qcow2");
+    let long = Duration::from_secs(20);
+    let ask = |machine: &Machine| {
+        let port = machine.port(7000).unwrap();
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(long)).unwrap();
+        let mut said = String::new();
+        stream.read_to_string(&mut said).unwrap();
+        said
+    };
+    // It says how often it was asked, which it has in its memory only.
+    let serve = "i=0; while true; do i=$((i+1)); echo $i | nc -l -p 7000 >/dev/null; echo $i; done";
+    let machine = Machine::open(&path).publish(7000).start().unwrap();
+    let server = machine.command(["sh", "-c", serve]).spawn().unwrap();
+    let ends = machine.command(["sh", "-c", "echo up; sleep 2; echo down; exit 7"]);
+    let ends = ends.spawn().unwrap();
+    let mut first = [0; 3];
+    assert_eq!(ends.read(&mut first), 3);
+    machine.run(["true"]).unwrap();
+    machine.wait_for_port(7000, long).unwrap();
+    assert_eq!(ask(&machine), "1\n");
+
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| server.wait());
+        machine.pause().unwrap();
+        assert_eq!(
+            waits.join().unwrap().unwrap_err().kind(),
+            ErrorKind::Stopped
+        );
+    });
+    assert_eq!(server.text(), "1\n");
+    assert_eq!(machine.pause().unwrap_err().kind(), ErrorKind::Stopped);
+    match boxes::state(&path).unwrap() {
+        State::Paused(info) => assert!(info.machine && info.publish == ["0:7000"]),
+        other => panic!("{other:?}"),
+    }
+    let refused = Machine::open(&path).start().err().unwrap();
+    assert_eq!(refused.kind(), ErrorKind::Paused);
+    assert!(Machine::open(&path).resume().memory(300).start().is_err());
+
+    // Many go on from the same moment, and it stays.
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                let machine = Machine::open(&path).temporary().resume().start().unwrap();
+                machine.wait_for_port(7000, long).unwrap();
+                assert_eq!(ask(&machine), "2\n");
+                machine.run(["sh", "-c", "echo x > ~/x; sync"]).unwrap();
+            });
+        }
+    });
+    let machine = Machine::open(&path).resume().start().unwrap();
+    let resumed = machine.resumed();
+    assert_eq!(resumed.len(), 2);
+    assert_eq!(resumed[0].command(), ["sh", "-c", serve]);
+    let end = resumed[1].wait().unwrap();
+    assert_eq!((end.code, &*end.text()), (7, "down\n"));
+    machine.wait_for_port(7000, long).unwrap();
+    assert_eq!(ask(&machine), "2\n");
+    let now = machine.run(["date", "+%s"]).unwrap().text();
+    let ours = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    assert!(ours.abs_diff(now.trim().parse().unwrap()) < 5);
+    assert!(
+        !machine
+            .run(["cat", "/home/user/x"])
+            .unwrap()
+            .stderr
+            .is_empty()
+    );
+    // Twice, with one command less.
+    machine.pause().unwrap();
+    let machine = Machine::open(&path).resume().start().unwrap();
+    assert_eq!(machine.resumed().len(), 1);
+    machine.wait_for_port(7000, long).unwrap();
+    assert_eq!(ask(&machine), "3\n");
+    machine.stop().unwrap();
+    assert!(is_stopped(&path));
+
+    let machine = Machine::open(&path).start().unwrap();
+    // Input that nobody takes cannot go on elsewhere.
+    let stuck = machine.command(["sleep", "6"]).input(vec![0; 10 << 20]);
+    let stuck = stuck.spawn().unwrap();
+    assert!(machine.pause().is_err());
+    assert_eq!(machine.run(["echo", "on"]).unwrap().text(), "on\n");
+    let _ = stuck.wait();
+    machine.pause().unwrap();
+    let machine = Machine::open(&path).anew().start().unwrap();
+    assert!(machine.resumed().is_empty());
+    machine.stop().unwrap();
+    assert!(is_stopped(&path));
+}
+
+#[test]
+fn boxes_are_made_at_the_same_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let sums: Vec<String> = std::thread::scope(|scope| {
+        let all: Vec<_> = (0..6)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.qcow2"));
+                scope.spawn(move || {
+                    let made = Machine::open(&path).memory(256).allow_host("example.org");
+                    let _ = made.create(8 << 30).unwrap();
+                    let open = Open::new(&path).unwrap();
+                    assert!(open.not_allowed(&open.settings).unwrap().is_empty());
+                    drop(open);
+                    let machine = Machine::open(&path).temporary().start().unwrap();
+                    let sum = "find /bin /sbin /etc /lib /usr -xdev -type f | sort | xargs md5sum";
+                    let sum = machine.run(["sh", "-c", &format!("({sum}) 2>&1 | md5sum")]);
+                    sum.unwrap().success().unwrap().text()
+                })
+            })
+            .collect();
+        all.into_iter().map(|one| one.join().unwrap()).collect()
+    });
+    assert!(sums.iter().all(|sum| *sum == sums[0]), "{sums:?}");
+}

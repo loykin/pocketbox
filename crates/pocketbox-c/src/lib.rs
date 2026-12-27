@@ -7,6 +7,7 @@
 // What callers have to keep to is in the header, once for all functions.
 #![allow(clippy::missing_safety_doc)]
 
+use pocketbox::boxes::{self, Open, State};
 use pocketbox::machine::Start;
 use pocketbox::{Error, Machine, Output, Process, Result, VERSION as VERSION_TEXT};
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -54,6 +55,14 @@ unsafe fn text(text: *const c_char, what: &str) -> std::result::Result<String, S
         .to_str()
         .map_err(|_| format!("{what} is not UTF-8: {text:?}"))?;
     Ok(text.into())
+}
+
+/// As [`text`], with an error of the library.
+///
+/// # Safety
+/// As for [`text`].
+unsafe fn given(pointer: *const c_char, what: &str) -> Result<String> {
+    unsafe { text(pointer, what) }.map_err(Error::other)
 }
 
 /// The object at `pointer`.
@@ -188,6 +197,16 @@ pub unsafe extern "C" fn pocketbox_set_trust(options: *mut Options) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_set_resume(options: *mut Options) {
+    unsafe { change(options, |o| Ok(o.resume())) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_set_anew(options: *mut Options) {
+    unsafe { change(options, |o| Ok(o.anew())) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pocketbox_set_memory(options: *mut Options, mib: u32) {
     unsafe { change(options, |o| Ok(o.memory(mib))) }
 }
@@ -242,12 +261,82 @@ pub unsafe extern "C" fn pocketbox_start(
     options: *const Options,
     error: *mut *mut c_char,
 ) -> *mut Machine {
+    unsafe { told(error, null_mut(), || start(options)?.start().map(boxed)) }
+}
+
+/// The options for the Rust library, which is to start or make something.
+///
+/// # Safety
+/// As for [`known`].
+unsafe fn start(options: *const Options) -> Result<Start> {
+    // Nobody else has the wasmtime in here.
+    pocketbox::use_signals();
+    let options = unsafe { known(options, "options") }?;
+    options.0.clone().map_err(Error::other)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_create(
+    options: *const Options,
+    size: u64,
+    error: *mut *mut c_char,
+) -> bool {
+    let size = if size == 0 { 32 << 30 } else { size };
+    unsafe {
+        told(error, false, || {
+            let _ = start(options)?.create(size)?;
+            Ok(true)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_snapshot(
+    machine: *const Machine,
+    name: *const c_char,
+    error: *mut *mut c_char,
+) -> bool {
+    unsafe {
+        told(error, false, || {
+            let name = given(name, NAME)?;
+            known(machine, "machine")?.snapshot(&name)?;
+            Ok(true)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_backup(
+    machine: *const Machine,
+    place: *const c_char,
+    keep: u32,
+    error: *mut *mut c_char,
+) -> *mut c_char {
     unsafe {
         told(error, null_mut(), || {
-            // Nobody else has the wasmtime in here.
-            pocketbox::use_signals();
-            let start = known(options, "options")?.0.clone().map_err(Error::other)?;
-            start.start().map(boxed)
+            let (machine, place) = (known(machine, "machine")?, given(place, PLACE)?);
+            let made = machine.backup(&place, last(keep), &|_, _| {})?;
+            Ok(c_text(made.to.into_bytes()).0)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_pause(machine: *const Machine, error: *mut *mut c_char) -> bool {
+    unsafe {
+        told(error, false, || {
+            known(machine, "machine")?.pause()?;
+            Ok(true)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_resumed(machine: *const Machine) -> *mut Process {
+    unsafe {
+        told(null_mut(), null_mut(), || {
+            let next = known(machine, "machine")?.next_resumed();
+            Ok(next.map_or(null_mut(), boxed))
         })
     }
 }
@@ -492,6 +581,15 @@ unsafe fn read(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_process_command(process: *const Process) -> *mut c_char {
+    unsafe {
+        told(null_mut(), null_mut(), || {
+            Ok(json(known(process, "process")?.command().into()))
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pocketbox_process_read(
     process: *const Process,
     to: *mut c_void,
@@ -538,4 +636,165 @@ pub unsafe extern "C" fn pocketbox_process_wait(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pocketbox_process_free(process: *mut Process) {
     unsafe { free(process) }
+}
+
+const PLACE: &str = "the place of the backups";
+const FILE: &str = "the file of the box";
+const NAME: &str = "the name of the snapshot";
+
+/// How many backups to keep. None is all.
+fn last(keep: u32) -> Option<usize> {
+    (keep != 0).then_some(keep as usize)
+}
+
+fn json(value: serde_json::Value) -> *mut c_char {
+    c_text(value.to_string().into_bytes()).0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_box_state(
+    file: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    unsafe {
+        told(error, null_mut(), || {
+            Ok(json(match boxes::state(given(file, FILE)?.as_ref())? {
+                State::Running(info) => serde_json::json!({
+                    "state": "running",
+                    "since": boxes::iso(info.since()),
+                    "pid": info.pid,
+                    "command": info.command,
+                    "work": info.work.map(|work| work.display().to_string()),
+                    "allow-hosts": info.allow_hosts,
+                    "publish": info.publish,
+                }),
+                State::Paused(info) => serde_json::json!({
+                    "state": "paused",
+                    "since": boxes::iso(info.since()),
+                    "command": info.command,
+                }),
+                State::Stopped => serde_json::json!({ "state": "stopped" }),
+                _ => serde_json::json!({ "state": "busy" }),
+            }))
+        })
+    }
+}
+
+/// Does `work` with a box that does not run, and what it is called with.
+///
+/// # Safety
+/// As for [`text`] and [`told`].
+unsafe fn with_box(
+    file: *const c_char,
+    name: *const c_char,
+    error: *mut *mut c_char,
+    work: fn(&Open, &str) -> Result<()>,
+) -> bool {
+    unsafe {
+        told(error, false, || {
+            let (file, name) = (given(file, FILE)?, given(name, NAME)?);
+            let open = Open::new(file.as_ref())?;
+            work(&open, &name)?;
+            open.close()?;
+            Ok(true)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_box_snapshot(
+    file: *const c_char,
+    name: *const c_char,
+    error: *mut *mut c_char,
+) -> bool {
+    unsafe { with_box(file, name, error, Open::snapshot) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_box_delete_snapshot(
+    file: *const c_char,
+    name: *const c_char,
+    error: *mut *mut c_char,
+) -> bool {
+    unsafe { with_box(file, name, error, Open::delete_snapshot) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_box_restore(
+    file: *const c_char,
+    name: *const c_char,
+    error: *mut *mut c_char,
+) -> bool {
+    unsafe { with_box(file, name, error, Open::restore) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_box_snapshots(
+    file: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    unsafe {
+        told(error, null_mut(), || {
+            let open = Open::new(given(file, FILE)?.as_ref())?;
+            let list = open.snapshots().into_iter();
+            let list =
+                list.map(|s| serde_json::json!({ "name": s.name, "made": boxes::iso(s.made) }));
+            let list = list.collect();
+            open.close()?;
+            Ok(json(list))
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_box_backup(
+    file: *const c_char,
+    place: *const c_char,
+    keep: u32,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    unsafe {
+        told(error, null_mut(), || {
+            let (file, place) = (given(file, FILE)?, given(place, PLACE)?);
+            let made = boxes::backup(file.as_ref(), &place, last(keep), &|_, _| {})?;
+            Ok(c_text(made.to.into_bytes()).0)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_backups(
+    place: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    unsafe {
+        told(error, null_mut(), || {
+            let place = given(place, PLACE)?;
+            let place = place.trim_end_matches('/');
+            let list = boxes::backups(place)?.into_iter().map(|b| {
+                let name = format!("{place}/{}", b.name);
+                serde_json::json!({ "backup": name, "size": b.size, "made": b.made() })
+            });
+            Ok(json(list.collect()))
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_fetch(
+    from: *const c_char,
+    to: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_char {
+    unsafe {
+        told(error, null_mut(), || {
+            let from = given(from, "the backup")?;
+            let to = match to.is_null() {
+                true => None,
+                false => Some(given(to, FILE)?.into()),
+            };
+            let there = boxes::fetch(&from, to, &|_, _| {})?;
+            Ok(c_text(there.display().to_string().into_bytes()).0)
+        })
+    }
 }

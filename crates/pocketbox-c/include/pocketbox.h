@@ -58,7 +58,7 @@ typedef struct pocketbox_output {
 const char *pocketbox_version(void);
 void pocketbox_string_free(char *text);
 
-/* A machine with the box in this file, which `pocketbox new` made. What changes in it stays,
+/* A machine with the box in this file, which `pocketbox new` or pocketbox_create made. What changes in it stays,
  * unless it is temporary. */
 pocketbox_options *pocketbox_open(const char *file);
 /* A machine with nothing but the Linux of pocketbox. Its files are in its memory. */
@@ -87,6 +87,17 @@ void pocketbox_publish_at(pocketbox_options *options, uint16_t from, uint16_t po
 void pocketbox_share(pocketbox_options *options, const char *folder, const char *at,
                      bool read_only);
 
+/* Lets a paused box go on where it was, with the memory, processors, hosts and ports it had. The
+ * folders it saw have to be there again. If it is temporary, it stays paused, and many machines can
+ * go on from the same moment. */
+void pocketbox_set_resume(pocketbox_options *options);
+/* Starts the box also if it is paused, and forgets what it was doing. */
+void pocketbox_set_anew(pocketbox_options *options);
+
+/* Makes the box, whose file must not be there yet. It can get as large as `size` bytes, of which
+ * its file has only what is used; 0 is 32 GiB. The memory, processors and hosts of the options are
+ * kept in it, and the ports of pocketbox_publish_at. */
+bool pocketbox_create(const pocketbox_options *options, uint64_t size, char **error);
 /* Starts a machine, and returns when it can run commands. The options can be used again. */
 pocketbox_machine *pocketbox_start(const pocketbox_options *options, char **error);
 /* The port of this computer that leads to `port` in the machine, or -1. */
@@ -94,6 +105,18 @@ int32_t pocketbox_port(const pocketbox_machine *machine, uint16_t port, char **e
 /* Waits until a program in the machine listens on `port`, where others can reach it. */
 bool pocketbox_wait_for_port(const pocketbox_machine *machine, uint16_t port, uint64_t timeout_ms,
                              char **error);
+/* Keeps what is on the disk of its box now as a snapshot, while it goes on. */
+bool pocketbox_snapshot(const pocketbox_machine *machine, const char *name, char **error);
+/* As pocketbox_box_backup, of its box as it is now, while it goes on. */
+char *pocketbox_backup(const pocketbox_machine *machine, const char *place, uint32_t keep,
+                       char **error);
+/* Keeps its box as it is now, with the memory and all that runs in it, in the file, and ends the
+ * machine. pocketbox_set_resume lets it go on, also on another computer. If this fails, the machine
+ * goes on. */
+bool pocketbox_pause(const pocketbox_machine *machine, char **error);
+/* The next command that ran in the box when it was paused, in the order they were started, or NULL
+ * if there are no more. They go on without this, too. */
+pocketbox_process *pocketbox_resumed(const pocketbox_machine *machine);
 /* Stops it and all that runs in it, also for other threads that wait for that. Then the file of its
  * box is complete, and free. */
 bool pocketbox_stop(const pocketbox_machine *machine, char **error);
@@ -123,6 +146,8 @@ void pocketbox_output_free(pocketbox_output *output);
 /* Starts a command, and lets it run while the program goes on. */
 pocketbox_process *pocketbox_spawn(const pocketbox_machine *machine,
                                    const pocketbox_command *command, char **error);
+/* The program and what it got, as a list in JSON. */
+char *pocketbox_process_command(const pocketbox_process *process);
 /* Waits for output, puts up to `size` bytes of it to `to`, and returns how many. 0 is its end. What
  * nobody reads is kept until the process is freed. */
 size_t pocketbox_process_read(const pocketbox_process *process, void *to, size_t size);
@@ -136,6 +161,29 @@ void pocketbox_process_kill(const pocketbox_process *process);
 pocketbox_output *pocketbox_process_wait(const pocketbox_process *process, char **error);
 /* The process goes on, until the machine stops. */
 void pocketbox_process_free(pocketbox_process *process);
+
+/* What there is to do with the files of boxes that do not run. Lists are in JSON, as the command
+ * `pocketbox` has them with --json. */
+
+/* What a box is doing: {"state": "stopped"}, or "running", "paused" or "busy". Those that run or are
+ * paused have more. A box that a machine has is busy. */
+char *pocketbox_box_state(const char *file, char **error);
+/* Keeps what it is now under a name. */
+bool pocketbox_box_snapshot(const char *file, const char *name, char **error);
+/* The snapshots: [{"name": "one", "made": "2026-12-25T13:45:01Z"}], the oldest first. */
+char *pocketbox_box_snapshots(const char *file, char **error);
+bool pocketbox_box_delete_snapshot(const char *file, const char *name, char **error);
+/* Makes it what it was, but for its settings. What it is now becomes the snapshot
+ * "before-restore". */
+bool pocketbox_box_restore(const char *file, const char *name, char **error);
+/* Puts a copy under `place`, a folder or s3://BUCKET/PATH, into a folder with its name, and deletes
+ * all but the last `keep` copies there, or none with 0. Returns where the copy is. */
+char *pocketbox_box_backup(const char *file, const char *place, uint32_t keep, char **error);
+/* The backups at a place: [{"backup": "…", "made": "…", "size": 1}], the oldest first. */
+char *pocketbox_backups(const char *place, char **error);
+/* Gets a backup, or the newest one if `from` is where those of a box are, to the file `to`, or to
+ * the current folder if that is NULL. Returns where it is now. */
+char *pocketbox_fetch(const char *from, const char *to, char **error);
 
 #ifdef __cplusplus
 }

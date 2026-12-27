@@ -184,7 +184,9 @@ let there = valkey.run(["valkey-cli", "DBSIZE"])?.success()?.text();
 - `Machine::open` starts a box and keeps what changes in it. With `temporary` that is forgotten, and many can start from the same file at the same time. `Machine::plain` needs no file.
 - `publish` finds a free port of this computer, which `port` tells. A machine reaches only the hosts of its box and those named with `allow_host`.
 - It stops with `stop`, or when it is dropped.
-- `pocketbox::boxes` has what the command does with the files of boxes: make them, snapshots, backups, pause. The `kind` of an error says whether a box is in use, for one.
+- `Machine::open(file).create(size)` makes the box. While a machine runs, `snapshot` and `backup` keep what is on its disk.
+- `pause` keeps the box with its memory and the commands that run in it. `Machine::open(file).resume().start()` goes on from there, also on another computer. With `temporary` too, many machines start from the same moment, with their servers already up.
+- `pocketbox::boxes` has the rest of what the command does with the files of boxes, such as `restore` and `fetch`. The `kind` of an error says whether a box is in use, for one.
 - The Linux is not in this repository. `pocketbox embed-files guest` writes that of a release to a folder, and with `POCKETBOX_EMBED` naming it your build includes it. Take the library of the same version. Whoever passes such a program on has to provide the source of the parts under the GPL, see [Licence](#licence).
 - On macOS the program needs the entitlement in `scripts/pocketbox.entitlements` to use the hypervisor; without it the JIT runs the guest.
 - The interface may still change.
@@ -205,6 +207,8 @@ The Linux is inside it, so that nothing else is needed. [pocketbox.h](crates/poc
 machine, err := pocketbox.Start(pocketbox.Options{File: "valkey.qcow2", Temporary: true, Publish: []uint16{6379}})
 out, err := machine.Run(ctx, "valkey-server", "--version")
 ```
+
+Both can do with boxes what the Rust library can: make them, snapshots, backups, pause and resume.
 
 What the Rust section says of the entitlement on macOS and of the GPL holds here too.
 

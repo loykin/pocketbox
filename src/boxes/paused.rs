@@ -4,7 +4,6 @@
 //! It goes with the disk as it was at that moment, so it is gone before the guest writes there.
 
 use super::qcow2::Qcow2;
-use super::session::Rest;
 use crate::error::outside;
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc, read::DeflateDecoder};
@@ -37,6 +36,10 @@ pub struct PauseInfo {
     pub command: Vec<String>,
     /// Whether that has a terminal, which it needs to go on.
     pub terminal: bool,
+    /// Whether a [`Machine`](crate::Machine) had it. Then `command` says nothing: what ran in it
+    /// goes on in another one.
+    #[serde(default)]
+    pub machine: bool,
     /// Whether it had a folder at /work.
     pub work: bool,
     /// As in the [`Settings`](super::Settings), that it ran with.
@@ -52,6 +55,23 @@ pub struct PauseInfo {
 impl PauseInfo {
     pub(super) fn version() -> u32 {
         VERSION
+    }
+
+    /// For one that a machine with these settings had.
+    pub(crate) fn of_machine(settings: &super::Settings, work: bool) -> Self {
+        Self {
+            version: VERSION,
+            engine: pocketbox_cpu::enabled(),
+            since: 0,
+            command: Vec::new(),
+            terminal: false,
+            machine: true,
+            work,
+            mem: settings.mem,
+            cpus: settings.cpus,
+            allow_hosts: settings.allow_hosts.clone(),
+            publish: settings.publish.clone(),
+        }
     }
 
     /// When it was paused.
@@ -104,7 +124,7 @@ impl Memory {
             .map_err(|e| format_err!("its memory is damaged: {e}"))
     }
 
-    pub fn write(&self, info: &PauseInfo, rest: &Rest, snapshot: &RamSnapshot) -> Result<()> {
+    pub fn write(&self, info: &PauseInfo, rest: &[u8], snapshot: &RamSnapshot) -> Result<()> {
         let mut head = MAGIC.to_vec();
         head.extend(serde_json::to_vec(info)?);
         if head.len() >= HEAD {
@@ -114,9 +134,8 @@ impl Memory {
         let written = (|| -> Result<()> {
             self.disk.reserve_after()?;
             let mut out = Blocks::new(&self.disk);
-            let rest = serde_json::to_vec(rest)?;
             out.write_all(&(rest.len() as u32).to_le_bytes())?;
-            out.write_all(&rest)?;
+            out.write_all(rest)?;
             snapshot.write_to(&mut out)?;
             out.finish()?;
             // Only what is complete counts.
@@ -131,7 +150,8 @@ impl Memory {
         written
     }
 
-    pub fn read(&self, cfg: &VmConfig) -> Result<(Rest, RamSnapshot)> {
+    /// What `write` got.
+    pub fn read(&self, cfg: &VmConfig) -> Result<(Vec<u8>, RamSnapshot)> {
         let mut from = Blocks::new(&self.disk);
         let mut count = [0; 4];
         from.read_exact(&mut count)?;
@@ -139,7 +159,7 @@ impl Memory {
         let count = u32::from_le_bytes(count).into();
         (&mut from).take(count).read_to_end(&mut rest)?;
         let snapshot = RamSnapshot::read_from(&mut from, cfg)?;
-        Ok((serde_json::from_slice(&rest)?, snapshot))
+        Ok((rest, snapshot))
     }
 
     /// The disk is about to change, or the memory not wanted: the box starts anew from now on.

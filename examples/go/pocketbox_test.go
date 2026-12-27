@@ -136,3 +136,76 @@ func TestMistakes(t *testing.T) {
 		t.Fatal("it started")
 	}
 }
+
+func TestBoxes(t *testing.T) {
+	t.Parallel()
+	ctx, folder := context.Background(), t.TempDir()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(folder, "box.qcow2")
+	box, options := Box(file), Options{File: file, Memory: 256}
+	check(Create(options, 0))
+	if Create(options, 0) == nil {
+		t.Fatal("it was made twice")
+	}
+	machine := start(t, options)
+	_, err := machine.Run(ctx, "sh", "-c", "echo one > ~/a")
+	check(err)
+	check(machine.Snapshot("first"))
+	_, err = machine.Run(ctx, "sh", "-c", "echo two > ~/a")
+	check(err)
+	where, err := machine.Backup(folder, 1)
+	check(err)
+	cmd := machine.Command(ctx, "sh", "-c", "sleep 1; cat ~/a; exit 4")
+	check(cmd.Start())
+	check(machine.Pause())
+	if err := cmd.Wait(); err == nil || !strings.Contains(err.Error(), "paused") {
+		t.Fatal(err)
+	}
+	state, err := box.State()
+	if err != nil || state.State != "paused" || time.Since(state.Since) > time.Minute {
+		t.Fatal(state, err)
+	}
+	if _, err := Start(options); err == nil {
+		t.Fatal("it forgot what it was doing")
+	}
+
+	options.Resume = true
+	machine = start(t, options)
+	all := machine.Resumed(ctx)
+	if len(all) != 1 || all[0].Args[0] != "sh" || len(machine.Resumed(ctx)) != 0 {
+		t.Fatal(all)
+	}
+	var out bytes.Buffer
+	all[0].Stdout = &out
+	check(all[0].Start())
+	var exit *ExitError
+	if err := all[0].Wait(); !errors.As(err, &exit) || exit.Code != 4 || out.String() != "two\n" {
+		t.Fatal(err, out.String())
+	}
+	check(machine.Stop())
+
+	check(box.Restore("first"))
+	check(box.Snapshot("later"))
+	check(box.DeleteSnapshot("first"))
+	list, err := box.Snapshots()
+	if err != nil || len(list) != 2 || list[1].Name != "later" || list[1].Made.IsZero() {
+		t.Fatal(list, err)
+	}
+	backups, err := Backups(filepath.ToSlash(folder) + "/box")
+	if err != nil || len(backups) != 1 || backups[0].Size == 0 {
+		t.Fatal(backups, err)
+	}
+	copied := filepath.Join(folder, "copy.qcow2")
+	check(Fetch(where, Box(copied)))
+	for file, says := range map[string]string{file: "one\n", copied: "two\n"} {
+		out, err := start(t, Options{File: file, Temporary: true}).Run(ctx, "cat", "/home/user/a")
+		if out != says || err != nil {
+			t.Fatalf("%s: %q, %v", file, out, err)
+		}
+	}
+}

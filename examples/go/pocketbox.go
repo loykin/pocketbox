@@ -17,6 +17,7 @@ import "C"
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,19 +29,26 @@ import (
 
 // Options say how a machine is to start.
 type Options struct {
-	// File is a box that `pocketbox new` made. Without it there is nothing but the Linux of
+	// File is a box that Create or `pocketbox new` made. Without it there is nothing but the Linux of
 	// pocketbox, with its files in memory.
 	File string
 	// Temporary forgets at the end what was changed in the box, which many can use at once then.
 	Temporary bool
 	// Trust lets the box have the hosts and ports it asks for in its file.
 	Trust bool
+	// Resume lets a paused box go on where it was, with the memory, processors, hosts and ports it
+	// had. If it is temporary too, it stays paused, and many can go on from the same moment.
+	Resume bool
+	// Anew starts the box also if it is paused, and forgets what it was doing.
+	Anew bool
 	// Memory in MiB and processors, if not what the box has.
 	Memory, CPUs uint32
 	// AllowHosts can be connected to, with those under them. "*" is the whole internet.
 	AllowHosts []string
 	// Publish are ports of the machine that get a free port of this computer each.
 	Publish []uint16
+	// PublishAt has ports of this computer, and those of the machine they lead to.
+	PublishAt map[uint16]uint16
 	// Share are folders of this computer.
 	Share []Folder
 }
@@ -56,15 +64,32 @@ type Machine struct {
 	machine *C.pocketbox_machine
 }
 
-// Start starts a machine, and returns when it can run commands.
-func Start(o Options) (*Machine, error) {
+// Create makes the box o.File, which can get as large as size bytes; 0 is 32 GiB. Its file has only
+// what is used of them. Memory, CPUs, AllowHosts and PublishAt are kept in it.
+func Create(o Options, size uint64) error {
+	if o.File == "" {
+		return errors.New("a box needs a file")
+	}
+	options := o.c()
+	defer C.pocketbox_options_free(options)
+	var why *C.char
+	return done(C.pocketbox_create(options, C.uint64_t(size), &why), &why)
+}
+
+// c is the same for C.
+func (o Options) c() *C.pocketbox_options {
 	var options *C.pocketbox_options
 	if o.File != "" {
 		withText(o.File, func(file *C.char) { options = C.pocketbox_open(file) })
 	} else {
 		options = C.pocketbox_plain()
 	}
-	defer C.pocketbox_options_free(options)
+	if o.Resume {
+		C.pocketbox_set_resume(options)
+	}
+	if o.Anew {
+		C.pocketbox_set_anew(options)
+	}
 	if o.Temporary {
 		C.pocketbox_set_temporary(options)
 	}
@@ -83,6 +108,9 @@ func Start(o Options) (*Machine, error) {
 	for _, port := range o.Publish {
 		C.pocketbox_publish(options, C.uint16_t(port))
 	}
+	for from, port := range o.PublishAt {
+		C.pocketbox_publish_at(options, C.uint16_t(from), C.uint16_t(port))
+	}
 	for _, folder := range o.Share {
 		withText(folder.From, func(from *C.char) {
 			withText(folder.At, func(at *C.char) {
@@ -90,6 +118,13 @@ func Start(o Options) (*Machine, error) {
 			})
 		})
 	}
+	return options
+}
+
+// Start starts a machine, and returns when it can run commands.
+func Start(o Options) (*Machine, error) {
+	options := o.c()
+	defer C.pocketbox_options_free(options)
 	var why *C.char
 	machine := C.pocketbox_start(options, &why)
 	if machine == nil {
@@ -116,20 +151,174 @@ func (m *Machine) WaitForPort(port uint16, timeout time.Duration) error {
 	defer runtime.KeepAlive(m)
 	var why *C.char
 	ms := C.uint64_t(timeout.Milliseconds())
-	if !C.pocketbox_wait_for_port(m.machine, C.uint16_t(port), ms, &why) {
-		return reason(why)
+	return done(C.pocketbox_wait_for_port(m.machine, C.uint16_t(port), ms, &why), &why)
+}
+
+// Snapshot keeps what is on the disk of the box now under a name, while the machine goes on.
+// Box.Restore makes it that again.
+func (m *Machine) Snapshot(name string) (err error) {
+	defer runtime.KeepAlive(m)
+	withText(name, func(name *C.char) {
+		var why *C.char
+		err = done(C.pocketbox_snapshot(m.machine, name, &why), &why)
+	})
+	return err
+}
+
+// Backup is Box.Backup of the box as it is now, while the machine goes on.
+func (m *Machine) Backup(place string, keep uint32) (where string, err error) {
+	defer runtime.KeepAlive(m)
+	withText(place, func(place *C.char) {
+		var why *C.char
+		where, err = said(C.pocketbox_backup(m.machine, place, C.uint32_t(keep), &why), &why)
+	})
+	return where, err
+}
+
+// Pause keeps the box as it is now, with the memory and all that runs in it, in its file, and ends
+// the machine. With Options.Resume it goes on, also on another computer. If this fails, the machine
+// goes on.
+func (m *Machine) Pause() error {
+	defer runtime.KeepAlive(m)
+	var why *C.char
+	return done(C.pocketbox_pause(m.machine, &why), &why)
+}
+
+// Resumed are the commands that ran in the box when it was paused, in the order they were started.
+// They go on without this, too. After Start their output goes to where Stdout and Stderr say then,
+// and Wait waits for them. They are given once.
+func (m *Machine) Resumed(ctx context.Context) []*Cmd {
+	defer runtime.KeepAlive(m)
+	var all []*Cmd
+	for {
+		process := C.pocketbox_resumed(m.machine)
+		if process == nil {
+			return all
+		}
+		cmd := m.Command(ctx)
+		cmd.process = process
+		text, _ := said(C.pocketbox_process_command(process), new(*C.char))
+		_ = json.Unmarshal([]byte(text), &cmd.Args)
+		runtime.SetFinalizer(cmd, func(c *Cmd) { C.pocketbox_process_free(c.process) })
+		all = append(all, cmd)
 	}
-	return nil
 }
 
 // Stop stops the machine and all that runs in it, and leaves the file of its box complete.
 func (m *Machine) Stop() error {
 	defer runtime.KeepAlive(m)
 	var why *C.char
-	if !C.pocketbox_stop(m.machine, &why) {
-		return reason(why)
-	}
-	return nil
+	return done(C.pocketbox_stop(m.machine, &why), &why)
+}
+
+// Box is the file of one that does not run.
+type Box string
+
+// State is what a box is doing.
+type State struct {
+	// State is "stopped", "running", "paused" or "busy", as one that a machine has.
+	State string
+	// Since when it runs or is paused, and what the command pocketbox was to run in it.
+	Since   time.Time
+	Command []string
+}
+
+// Snapshot is what a box was at some time.
+type Snapshot struct {
+	Name string
+	Made time.Time
+}
+
+// Backup is a copy of a box.
+type Backup struct {
+	// Where it is, for Fetch.
+	Where string `json:"backup"`
+	Size  int64
+	Made  time.Time
+}
+
+// State says what the box is doing.
+func (b Box) State() (state State, err error) {
+	withText(string(b), func(file *C.char) {
+		var why *C.char
+		text, failed := said(C.pocketbox_box_state(file, &why), &why)
+		err = parse(text, failed, &state)
+	})
+	return state, err
+}
+
+// Snapshots are those of the box, the oldest first.
+func (b Box) Snapshots() (list []Snapshot, err error) {
+	withText(string(b), func(file *C.char) {
+		var why *C.char
+		text, failed := said(C.pocketbox_box_snapshots(file, &why), &why)
+		err = parse(text, failed, &list)
+	})
+	return list, err
+}
+
+// Snapshot keeps what the box is now under a name.
+func (b Box) Snapshot(name string) (err error) {
+	b.with(name, func(file, name *C.char) {
+		var why *C.char
+		err = done(C.pocketbox_box_snapshot(file, name, &why), &why)
+	})
+	return err
+}
+
+// DeleteSnapshot forgets the snapshot.
+func (b Box) DeleteSnapshot(name string) (err error) {
+	b.with(name, func(file, name *C.char) {
+		var why *C.char
+		err = done(C.pocketbox_box_delete_snapshot(file, name, &why), &why)
+	})
+	return err
+}
+
+// Restore makes the box what it was, but for its settings. What it is now becomes the snapshot
+// "before-restore".
+func (b Box) Restore(name string) (err error) {
+	b.with(name, func(file, name *C.char) {
+		var why *C.char
+		err = done(C.pocketbox_box_restore(file, name, &why), &why)
+	})
+	return err
+}
+
+// Backup puts a copy under place, a folder or s3://BUCKET/PATH, into a folder with the name of the
+// box, and deletes all but the last keep copies there, or none with 0. It returns where the copy is.
+func (b Box) Backup(place string, keep uint32) (where string, err error) {
+	b.with(place, func(file, place *C.char) {
+		var why *C.char
+		where, err = said(C.pocketbox_box_backup(file, place, C.uint32_t(keep), &why), &why)
+	})
+	return where, err
+}
+
+func (b Box) with(text string, use func(file, text *C.char)) {
+	withText(string(b), func(file *C.char) {
+		withText(text, func(text *C.char) { use(file, text) })
+	})
+}
+
+// Backups are those at a place, the oldest first.
+func Backups(place string) (list []Backup, err error) {
+	withText(place, func(place *C.char) {
+		var why *C.char
+		text, failed := said(C.pocketbox_backups(place, &why), &why)
+		err = parse(text, failed, &list)
+	})
+	return list, err
+}
+
+// Fetch gets a backup, or the newest one if from is where those of a box are, to the file to, which
+// must not be there yet.
+func Fetch(from string, to Box) (err error) {
+	to.with(from, func(to, from *C.char) {
+		var why *C.char
+		_, err = said(C.pocketbox_fetch(from, to, &why), &why)
+	})
+	return err
 }
 
 // Cmd is a command for a machine, much as one of os/exec.
@@ -195,6 +384,18 @@ func (c *Cmd) Start() error {
 	if err := c.context.Err(); err != nil {
 		return err
 	}
+	if c.process == nil {
+		if err := c.spawn(); err != nil {
+			return err
+		}
+	}
+	// It is freed by Wait from now on.
+	runtime.SetFinalizer(c, nil)
+	c.follow()
+	return nil
+}
+
+func (c *Cmd) spawn() error {
 	// An array of C, as Go memory must not lead C to more of it.
 	size := C.size_t(unsafe.Sizeof((*C.char)(nil)))
 	array := (**C.char)(C.calloc(C.size_t(len(c.Args)+1), size))
@@ -229,6 +430,11 @@ func (c *Cmd) Start() error {
 	if c.process == nil {
 		return reason(why)
 	}
+	return nil
+}
+
+// follow passes on what the command says, and kills it when the context is done.
+func (c *Cmd) follow() {
 	c.started = true
 	c.ended = make(chan struct{})
 	process := c.process
@@ -251,7 +457,6 @@ func (c *Cmd) Start() error {
 			return C.pocketbox_process_read_errors(process, to, size)
 		})
 	}
-	return nil
 }
 
 func (c *Cmd) copy(to io.Writer, read func(unsafe.Pointer, C.size_t) C.size_t) {
@@ -287,7 +492,7 @@ func (c *Cmd) signal(send func()) {
 
 // Wait waits until the command ends, and all it wrote is where it belongs.
 func (c *Cmd) Wait() error {
-	if c.process == nil {
+	if !c.started || c.process == nil {
 		return errors.New("the command does not run")
 	}
 	// First, as the library returns below what nobody read.
@@ -317,6 +522,30 @@ func withText(text string, use func(*C.char)) {
 	c := C.CString(text)
 	defer C.free(unsafe.Pointer(c))
 	use(c)
+}
+
+// done is nil, or why the last call failed.
+func done(worked C.bool, why **C.char) error {
+	if worked {
+		return nil
+	}
+	return reason(*why)
+}
+
+// said is the text that a call returned, or why it failed.
+func said(text *C.char, why **C.char) (string, error) {
+	if text == nil {
+		return "", reason(*why)
+	}
+	defer C.pocketbox_string_free(text)
+	return C.GoString(text), nil
+}
+
+func parse(text string, err error, to any) error {
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal([]byte(text), to)
 }
 
 func reason(why *C.char) error {

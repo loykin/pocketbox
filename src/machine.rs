@@ -14,17 +14,21 @@
 //! ```
 
 use crate::Error;
-use crate::boxes::session::{self, Event, Line};
-use crate::boxes::{ALL_HOSTS, Open, Settings, control};
+use crate::boxes::backup::copy_of;
+use crate::boxes::paused::PauseInfo;
+use crate::boxes::running::{pause, set_clock, sync};
+use crate::boxes::session::{self, Event, Line, Rest};
+use crate::boxes::{self, ALL_HOSTS, Open, Sent, Settings, Watch, control};
 use crate::error::{ErrorKind, known, outside};
+use serde::{Deserialize, Serialize};
 use std::io::{self, Cursor};
 use std::net::{Ipv4Addr, TcpListener};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use unkernel_rs::{MountSpec, PortForward, Vm, VmConfig, VsockStream};
+use unkernel_rs::{MountSpec, PortForward, RestoreOptions, Vm, VmConfig, VsockStream};
 use wasmtime::{Result, bail, format_err};
 
 /// How a [`Machine`] is to start.
@@ -34,6 +38,7 @@ pub struct Start {
     file: Option<PathBuf>,
     temporary: bool,
     trust: bool,
+    paused: IfPaused,
     memory: Option<u32>,
     cpus: Option<u32>,
     hosts: Vec<String>,
@@ -42,7 +47,56 @@ pub struct Start {
     mounts: Vec<MountSpec>,
 }
 
+/// What to do with a box that is paused.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum IfPaused {
+    #[default]
+    Refuse,
+    Resume,
+    Anew,
+}
+
 impl Start {
+    /// Makes the box first, whose file must not be there yet. It can get as large as `size` bytes,
+    /// of which its file has only what is used; the command `pocketbox` says 32 GiB.
+    ///
+    /// The memory, processors and hosts that were said before this are kept in the box, and the
+    /// ports of [`publish_at`](Self::publish_at).
+    pub fn create(self, size: u64) -> crate::Result<Self> {
+        let Some(file) = &self.file else {
+            return Err(Error::other("a plain machine has no file to make"));
+        };
+        let ports = self.ports.iter();
+        let settings = Settings {
+            mem: self.memory,
+            cpus: self.cpus,
+            allow_hosts: self.hosts.clone(),
+            publish: ports
+                .filter_map(|(from, port)| from.map(|from| format!("{from}:{port}")))
+                .collect(),
+            ..Settings::default()
+        };
+        boxes::create(file, size, &settings)?;
+        Ok(self)
+    }
+
+    /// Lets a paused box go on where it was, with the memory, processors, hosts and ports it had.
+    /// The folders it saw have to be there again. [`Machine::resumed`] has the commands that ran.
+    ///
+    /// Together with [`temporary`](Self::temporary) it stays paused, and many machines can go on
+    /// from the same moment, with servers that are up already. They have the same random numbers
+    /// in memory then, too.
+    pub fn resume(mut self) -> Self {
+        self.paused = IfPaused::Resume;
+        self
+    }
+
+    /// Starts the box also if it is paused, and forgets what it was doing.
+    pub fn anew(mut self) -> Self {
+        self.paused = IfPaused::Anew;
+        self
+    }
+
     /// Forgets at the end what was changed in the box. Its file is only read, so that many
     /// machines can start from it at the same time.
     pub fn temporary(mut self) -> Self {
@@ -125,8 +179,10 @@ impl Start {
             None => None,
         };
         let mut settings = Settings::default();
+        let mut paused = None;
         if let (Some(open), Some(file)) = (&open, &self.file) {
             settings.clone_from(&open.settings);
+            paused = self.look_at(open.memory.info()?, file, &mut settings)?;
             let new = open.not_allowed(&settings)?;
             if !self.trust && !new.is_empty() {
                 let why = format!(
@@ -136,6 +192,10 @@ impl Start {
                 );
                 return Err(known(ErrorKind::NotAllowed, why));
             }
+        }
+        let had_network = !settings.allow_hosts.is_empty() || !settings.publish.is_empty();
+        if paused.is_some() && !had_network && !(self.hosts.is_empty() && self.ports.is_empty()) {
+            bail!("it was paused without a network, and gets none while it goes on");
         }
         settings.mem = self.memory.or(settings.mem);
         settings.cpus = self.cpus.or(settings.cpus);
@@ -152,7 +212,8 @@ impl Start {
                 continue;
             }
             // Many of these can run at the same time, and only one could have that port.
-            ports.push((port, self.temporary));
+            let any = self.temporary || port.host_port == 0;
+            ports.push((port, any));
         }
         for (from, guest_port) in self.ports {
             let port = PortForward {
@@ -165,24 +226,138 @@ impl Start {
         // They make sure that there is a network, without a way out.
         settings.publish = ports
             .iter()
-            .map(|(port, _)| format!("0:{}", port.guest_port))
+            .map(|(port, any)| match (any, port.host_ip) {
+                (true, _) => format!("0:{}", port.guest_port),
+                (_, Ipv4Addr::LOCALHOST) => format!("{}:{}", port.host_port, port.guest_port),
+                (_, ip) => format!("{ip}:{}:{}", port.host_port, port.guest_port),
+            })
             .collect();
         let mut cfg = settings.vm_config()?;
         cfg.mounts = self.mounts;
         cfg.disks = open.as_ref().map(|open| open.disks.clone());
-        let (vm, ports) = boot(cfg, ports)?;
-        let machine = Machine {
-            inside: Mutex::new(Some((Arc::new(vm), open))),
-            ports,
+        let has_work = cfg.mounts.iter().any(|mount| mount.guest_path == "/work");
+        let mut before = Vec::new();
+        let (vm, ports) = if let (Some(open), Some(info)) = (&open, &paused) {
+            let (rest, snapshot) = open.memory.read(&cfg)?;
+            before = Ran::read(&rest, info)?;
+            boot(cfg, ports, |cfg| {
+                snapshot.restore_with_options(RestoreOptions::new().net(cfg.net))
+            })?
+        } else {
+            boot(cfg, ports, Vm::boot)?
         };
+        let streams = vm.take_kept();
+        if streams.len() != before.len() {
+            bail!("its memory is damaged: some commands are not there");
+        }
+        let machine = Machine {
+            inside: Mutex::new(Some(Inside {
+                vm: Arc::new(vm),
+                open,
+                file: self.file.unwrap_or_default(),
+                temporary: self.temporary,
+            })),
+            ports,
+            settings,
+            has_work,
+            starting: RwLock::default(),
+            running: Arc::default(),
+            resumed: Mutex::default(),
+        };
+        for (stream, ran) in streams.into_iter().zip(before) {
+            let line = Arc::new(Line::new(stream, ran.rest));
+            let command = session::Command {
+                program: ran.program,
+                ..session::Command::default()
+            };
+            session::go_on(&line, &command, SIZE);
+            let process = machine.follow(line, command, Vec::new());
+            machine.resumed.lock().unwrap().push(process);
+        }
+        if let Some(Inside { vm, open, .. }) = &*machine.inside.lock().unwrap() {
+            if paused.is_some() {
+                set_clock(vm)?;
+            }
+            if let Some(open) = open.as_ref().filter(|_| !self.temporary) {
+                // It runs: nobody can want to go back to then.
+                open.memory.free()?;
+            }
+        }
         // It is there when this is.
         machine.connect()?.close();
         Ok(machine)
     }
+
+    /// The box was paused, if there is `info`. With this it goes on, if it is to.
+    fn look_at(
+        &self,
+        info: Option<PauseInfo>,
+        file: &Path,
+        settings: &mut Settings,
+    ) -> Result<Option<PauseInfo>> {
+        let name = file.display();
+        let info = match (self.paused, info) {
+            (IfPaused::Resume, Some(info)) => info,
+            (IfPaused::Resume, None) => bail!("{name} is not paused"),
+            (IfPaused::Refuse, Some(_)) => {
+                let why = format!("{name} is paused: say whether to resume it or to start it anew");
+                return Err(known(ErrorKind::Paused, why));
+            }
+            (_, None) | (IfPaused::Anew, _) => return Ok(None),
+        };
+        info.check()
+            .map_err(|e| format_err!("{name}: {e}; it can only be started anew"))?;
+        if info.terminal {
+            bail!("{name} was paused with a program for a terminal, which it needs to go on");
+        }
+        let had = Settings {
+            mem: info.mem,
+            cpus: info.cpus,
+            ..Settings::default()
+        };
+        let had = had.vm_config()?;
+        if self.memory.is_some_and(|mib| mib != had.memory_mib)
+            || self.cpus.is_some_and(|count| count != had.cpus)
+        {
+            bail!("{name} was paused, and goes on with the memory and processors it had");
+        }
+        settings.mem = info.mem;
+        settings.cpus = info.cpus;
+        settings.allow_hosts.clone_from(&info.allow_hosts);
+        settings.publish.clone_from(&info.publish);
+        Ok(Some(info))
+    }
 }
 
+/// A command that ran when the box was paused.
+#[derive(Serialize, Deserialize)]
+struct Ran {
+    program: Vec<String>,
+    rest: Rest,
+}
+
+impl Ran {
+    /// What is in the file with the memory.
+    fn read(bytes: &[u8], info: &PauseInfo) -> Result<Vec<Self>> {
+        if info.machine {
+            return Ok(serde_json::from_slice(bytes)?);
+        }
+        Ok(vec![Self {
+            program: info.command.clone(),
+            rest: serde_json::from_slice(bytes)?,
+        }])
+    }
+}
+
+/// There is no terminal, so nobody asks for more than some size.
+const SIZE: fn() -> (u16, u16) = || (80, 24);
+
 /// With a free port for those that are to get one.
-fn boot(mut cfg: VmConfig, mut ports: Vec<(PortForward, bool)>) -> Result<(Vm, Vec<(u16, u16)>)> {
+fn boot(
+    mut cfg: VmConfig,
+    mut ports: Vec<(PortForward, bool)>,
+    how: impl Fn(VmConfig) -> Result<Vm>,
+) -> Result<(Vm, Vec<(u16, u16)>)> {
     let mut tries = 0;
     loop {
         // All at once, so that they differ.
@@ -194,7 +369,7 @@ fn boot(mut cfg: VmConfig, mut ports: Vec<(PortForward, bool)>) -> Result<(Vm, V
         }
         drop(free);
         cfg.net.port_forwards = ports.iter().map(|(port, _)| port.clone()).collect();
-        match Vm::boot(cfg.clone()) {
+        match how(cfg.clone()) {
             Ok(vm) => {
                 let ports = ports.iter().map(|(p, _)| (p.guest_port, p.host_port));
                 return Ok((vm, ports.collect()));
@@ -215,9 +390,53 @@ fn boot(mut cfg: VmConfig, mut ports: Vec<(PortForward, bool)>) -> Result<(Vm, V
 
 /// A Linux that runs in this process, until it is stopped or dropped.
 pub struct Machine {
-    inside: Mutex<Option<(Arc<Vm>, Option<Open>)>>,
+    inside: Mutex<Option<Inside>>,
     /// In the machine, and on this computer.
     ports: Vec<(u16, u16)>,
+    /// With which it started, for when it is paused.
+    settings: Settings,
+    has_work: bool,
+    /// Held by whoever starts a command, and alone by who pauses.
+    starting: RwLock<()>,
+    running: Arc<Commands>,
+    resumed: Mutex<Vec<Process>>,
+}
+
+/// The commands that run, in the order they were started.
+type Commands = Mutex<Vec<(Arc<Line<VsockStream>>, Vec<String>)>>;
+
+struct Inside {
+    vm: Arc<Vm>,
+    open: Option<Open>,
+    file: PathBuf,
+    temporary: bool,
+}
+
+impl Inside {
+    /// The box, if what is done with it stays.
+    fn kept(&self) -> Result<&Open> {
+        match &self.open {
+            Some(open) if !self.temporary => Ok(open),
+            _ => bail!("what changes in this machine is not kept: it has no box, or is temporary"),
+        }
+    }
+
+    /// Ends the machine. Then the file of the box is complete, and free.
+    fn end(self) -> Result<()> {
+        self.vm.shutdown();
+        match self.open {
+            Some(open) => {
+                let closed = open.close();
+                Arc::new(open).drop_with(self.vm);
+                Ok(closed?)
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+fn stopped() -> wasmtime::Error {
+    known(ErrorKind::Stopped, "the machine was stopped")
 }
 
 impl Machine {
@@ -236,11 +455,11 @@ impl Machine {
     }
 
     fn connect(&self) -> Result<VsockStream> {
-        let vm = self.inside.lock().unwrap().as_ref().map(|i| i.0.clone());
-        let stopped = || self.inside.lock().unwrap().is_none();
+        let vm = self.inside.lock().unwrap().as_ref().map(|i| i.vm.clone());
+        let gone = || self.inside.lock().unwrap().is_none();
         match vm {
-            Some(vm) => control::connect_unless(&vm, stopped),
-            None => Err(known(ErrorKind::Stopped, "the machine was stopped")),
+            Some(vm) => control::connect_unless(&vm, gone),
+            None => Err(stopped()),
         }
     }
 
@@ -326,20 +545,143 @@ impl Machine {
         }
     }
 
+    /// Keeps what is on the disk of the box now as a snapshot in its file, while the machine goes
+    /// on. [`Open::restore`](crate::boxes::Open::restore) makes a box that does not run what it
+    /// was then.
+    pub fn snapshot(&self, name: &str) -> crate::Result<()> {
+        outside(|| self.while_still(|inside| Ok(inside.kept()?.snapshot(name)?)))
+    }
+
+    /// Puts a copy of the box as it is now under `place`, as [`boxes::backup`] does, while the
+    /// machine goes on. It has the disk, and not the memory.
+    pub fn backup(&self, place: &str, keep: Option<usize>, watch: &Watch) -> crate::Result<Sent> {
+        outside(|| {
+            let (_dir, copy) = self.while_still(|inside| {
+                let open = inside.kept()?;
+                let file = std::path::absolute(&inside.file)?;
+                // On the same disk many systems need no time and room for it.
+                let dir = tempfile::tempdir_in(file.parent().unwrap_or(&file))?;
+                let copy = copy_of(&file, open, dir.path())?;
+                Ok((dir, copy))
+            })?;
+            Ok(boxes::backup(&copy, place, keep, watch)?)
+        })
+    }
+
+    /// Does `work` while nothing changes on the disk, on which is all that was written.
+    fn while_still<T>(&self, work: impl FnOnce(&Inside) -> Result<T>) -> Result<T> {
+        let inside = self.inside.lock().unwrap();
+        let inside = inside.as_ref().ok_or_else(stopped)?;
+        inside.kept()?;
+        sync(&inside.vm)?;
+        let _still = inside.vm.freeze()?;
+        work(inside)
+    }
+
+    /// Keeps the box as it is now, with its memory and all that runs in it, in its file, and ends
+    /// the machine. With [`Start::resume`] it goes on, also on another computer. If this fails,
+    /// the machine goes on.
+    ///
+    /// Whoever waits for a command in it is told that it was paused. What nobody read of its
+    /// output until then stays with its [`Process`].
+    pub fn pause(&self) -> crate::Result<()> {
+        outside(|| {
+            let _alone = self.starting.write().unwrap();
+            let mut there = self.inside.lock().unwrap();
+            let inside = there.as_ref().ok_or_else(stopped)?;
+            let settings = &self.settings;
+            let info = PauseInfo::of_machine(settings, self.has_work);
+            // Those of the last look, for what is written about them.
+            let programs = Mutex::new(Vec::new());
+            let lines = || {
+                let running = self.running.lock().unwrap();
+                let all = running.iter().filter(|(line, _)| line.is_running());
+                let (lines, names) = all.cloned().unzip();
+                *programs.lock().unwrap() = names;
+                lines
+            };
+            let what = |rest: &[Rest]| {
+                // The rest of the input is in this process.
+                if rest.iter().any(|rest| !rest.stdin_over) {
+                    bail!("a command has not taken all of its input yet");
+                }
+                let programs = programs.lock().unwrap();
+                let all = programs.iter().zip(rest).map(|(program, rest)| Ran {
+                    program: program.clone(),
+                    rest: rest.clone(),
+                });
+                Ok(serde_json::to_vec(&all.collect::<Vec<_>>())?)
+            };
+            pause(&inside.vm, inside.kept()?, info, settings, lines, what)?;
+            there.take().map_or(Ok(()), Inside::end)
+        })
+    }
+
+    /// The commands that ran in the box when it was paused, in the order they were started, if
+    /// it was [`resumed`](Start::resume). They are given once, and go on without that too.
+    pub fn resumed(&self) -> Vec<Process> {
+        std::mem::take(&mut *self.resumed.lock().unwrap())
+    }
+
+    /// As [`resumed`](Self::resumed), one at a time.
+    pub fn next_resumed(&self) -> Option<Process> {
+        let mut resumed = self.resumed.lock().unwrap();
+        (!resumed.is_empty()).then(|| resumed.remove(0))
+    }
+
     /// Stops it and all that runs in it, also for other threads that wait for that. Then the file
     /// of its box is complete, and free.
     pub fn stop(&self) -> crate::Result<()> {
-        let Some((vm, open)) = self.inside.lock().unwrap().take() else {
-            return Ok(());
-        };
-        vm.shutdown();
-        match open {
-            Some(open) => {
-                let closed = open.close();
-                Arc::new(open).drop_with(vm);
-                closed
-            }
-            None => Ok(()),
+        let inside = self.inside.lock().unwrap().take();
+        outside(|| inside.map_or(Ok(()), Inside::end))
+    }
+
+    /// Lets a command go on that was started, and keeps what it says.
+    fn follow(
+        &self,
+        line: Arc<Line<VsockStream>>,
+        command: session::Command,
+        input: Vec<u8>,
+    ) -> Process {
+        let program = command.program.clone();
+        line.set_running();
+        let running = self.running.clone();
+        let one = (line.clone(), program.clone());
+        running.lock().unwrap().push(one);
+        let shared = Arc::new(Shared::default());
+        let (signals, events) = channel();
+        {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let mut output = |errors: bool, bytes: &[u8]| {
+                    let said = &mut *shared.said.lock().unwrap();
+                    let to = if errors {
+                        &mut said.errors
+                    } else {
+                        &mut said.output
+                    };
+                    to.bytes.extend(bytes);
+                    shared.more.notify_all();
+                    Ok(())
+                };
+                let input = Box::new(Cursor::new(input));
+                let to = line.clone();
+                let run = || session::run(to, &command, input, &mut output, events, SIZE);
+                // Whoever waits is always told.
+                let end = catch_unwind(AssertUnwindSafe(run))
+                    .unwrap_or_else(|_| Err(format_err!("the connection to it broke")));
+                let mut all = running.lock().unwrap();
+                all.retain(|(other, _)| !Arc::ptr_eq(other, &line));
+                drop((all, line));
+                let end = outside(|| end).map_err(|e| (e.kind(), format!("{e:#}")));
+                shared.said.lock().unwrap().end = Some(end);
+                shared.more.notify_all();
+            });
+        }
+        Process {
+            shared,
+            signals,
+            program,
         }
     }
 }
@@ -433,36 +775,10 @@ impl Command<'_> {
             bail!("there is no command to run");
         }
         command.stdin = input.is_some();
+        let _starting = machine.starting.read().unwrap();
         let line = Arc::new(Line::new(machine.connect()?, Default::default()));
-        let size = || (80, 24);
-        session::start(&line, &command, size)?;
-        let shared = Arc::new(Shared::default());
-        let (signals, events) = channel();
-        {
-            let shared = shared.clone();
-            std::thread::spawn(move || {
-                let mut output = |errors: bool, bytes: &[u8]| {
-                    let said = &mut *shared.said.lock().unwrap();
-                    let to = if errors {
-                        &mut said.errors
-                    } else {
-                        &mut said.output
-                    };
-                    to.bytes.extend(bytes);
-                    shared.more.notify_all();
-                    Ok(())
-                };
-                let input = Box::new(Cursor::new(input.unwrap_or_default()));
-                let run = || session::run(line, &command, input, &mut output, events, size);
-                // Whoever waits is always told.
-                let end = catch_unwind(AssertUnwindSafe(run))
-                    .unwrap_or_else(|_| Err(format_err!("the connection to it broke")));
-                let end = outside(|| end).map_err(|e| (e.kind(), format!("{e:#}")));
-                shared.said.lock().unwrap().end = Some(end);
-                shared.more.notify_all();
-            });
-        }
-        Ok(Process { shared, signals })
+        session::start(&line, &command, SIZE)?;
+        Ok(machine.follow(line, command, input.unwrap_or_default()))
     }
 }
 
@@ -470,6 +786,7 @@ impl Command<'_> {
 pub struct Process {
     shared: Arc<Shared>,
     signals: Sender<Event>,
+    program: Vec<String>,
 }
 
 /// What a command says, and who waits for more.
@@ -520,6 +837,11 @@ impl Unread {
 }
 
 impl Process {
+    /// The program and what it got.
+    pub fn command(&self) -> &[String] {
+        &self.program
+    }
+
     /// What it has written to its output so far, without what was [`read`](Self::read).
     pub fn text(&self) -> String {
         String::from_utf8_lossy(self.shared.said.lock().unwrap().output.left()).into()

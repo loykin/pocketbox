@@ -31,7 +31,82 @@ static pocketbox_command *command(const char *script) {
     return pocketbox_command_new(parts);
 }
 
-int main(void) {
+/* The text says what the box is or has. */
+static void has(char *text, const char *part, int line) {
+    if (!text || !strstr(text, part)) {
+        printf("line %d: not \"%s\": %s\n", line, part, text ? text : error);
+        exit(1);
+    }
+    pocketbox_string_free(text);
+}
+
+/* A box from the first file to a copy, in this folder. */
+static void boxes(const char *folder) {
+    char file[1000], copy[1000];
+    snprintf(file, sizeof file, "%s/c.qcow2", folder);
+    snprintf(copy, sizeof copy, "%s/copy.qcow2", folder);
+    pocketbox_options *options = pocketbox_open(file);
+    pocketbox_set_memory(options, 256);
+    CHECK(pocketbox_create(options, 0, &error));
+    CHECK(!pocketbox_create(options, 0, &error));
+    failed("c.qcow2", __LINE__);
+    has(pocketbox_box_state(file, &error), "{\"state\":\"stopped\"}", __LINE__);
+    pocketbox_machine *machine = pocketbox_start(options, &error);
+    CHECK(machine);
+    CHECK(!pocketbox_resumed(machine));
+    has(pocketbox_box_state(file, &error), "busy", __LINE__);
+    CHECK(pocketbox_snapshot(machine, "first", &error));
+    pocketbox_command *late = command("echo up; sleep 1; echo down; exit 9");
+    pocketbox_process *process = pocketbox_spawn(machine, late, &error);
+    CHECK(process);
+    char piece[8];
+    CHECK(pocketbox_process_read(process, piece, sizeof piece) == 3);
+    char *backup = pocketbox_backup(machine, folder, 2, &error);
+    CHECK(backup);
+    CHECK(pocketbox_pause(machine, &error));
+    CHECK(!pocketbox_process_wait(process, &error));
+    failed("paused", __LINE__);
+    pocketbox_process_free(process);
+    pocketbox_command_free(late);
+    pocketbox_machine_free(machine);
+
+    has(pocketbox_box_state(file, &error), "paused", __LINE__);
+    CHECK(!pocketbox_start(options, &error));
+    failed("is paused", __LINE__);
+    pocketbox_set_resume(options);
+    machine = pocketbox_start(options, &error);
+    CHECK(machine);
+    process = pocketbox_resumed(machine);
+    CHECK(process && !pocketbox_resumed(machine));
+    has(pocketbox_process_command(process), "[\"sh\",\"-c\",\"echo up;", __LINE__);
+    pocketbox_output *output = pocketbox_process_wait(process, &error);
+    CHECK(output && output->code == 9 && !strcmp(output->out, "down\n"));
+    pocketbox_output_free(output);
+    pocketbox_process_free(process);
+    CHECK(pocketbox_stop(machine, &error));
+    pocketbox_machine_free(machine);
+    pocketbox_options_free(options);
+
+    CHECK(pocketbox_box_snapshot(file, "second", &error));
+    CHECK(pocketbox_box_restore(file, "first", &error));
+    CHECK(pocketbox_box_delete_snapshot(file, "first", &error));
+    CHECK(!pocketbox_box_delete_snapshot(file, "first", &error));
+    failed("no snapshot", __LINE__);
+    has(pocketbox_box_snapshots(file, &error), "\"name\":\"second\"}", __LINE__);
+    has(pocketbox_box_backup(file, folder, 0, &error), "c", __LINE__);
+    char place[1000];
+    snprintf(place, sizeof place, "%s/c", folder);
+    has(pocketbox_backups(place, &error), "\"made\":\"20", __LINE__);
+    has(pocketbox_fetch(backup, copy, &error), "copy.qcow2", __LINE__);
+    pocketbox_string_free(backup);
+    has(pocketbox_box_state(copy, &error), "stopped", __LINE__);
+    CHECK(!pocketbox_box_state(NULL, &error));
+    failed("the file of the box is NULL", __LINE__);
+}
+
+/* The argument is an empty folder for boxes. */
+int main(int count, char **arguments) {
+    CHECK(count == 2);
     CHECK(!strcmp(pocketbox_version(), POCKETBOX_VERSION));
 
     /* Mistakes are told, and never end the program. */
@@ -131,6 +206,7 @@ int main(void) {
     pocketbox_command_free(sleeps);
     pocketbox_machine_free(machine);
     pocketbox_process_free(left);
+    boxes(arguments[1]);
     puts("the C interface works");
     return 0;
 }

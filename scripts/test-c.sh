@@ -11,11 +11,17 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # The library has all it needs.
 export POCKETBOX_CACHE_DIR="$work/cache" UNKERNEL_RS_CACHE_DIR="$work/cache"
+export POCKETBOX_DATA_DIR="$work/data"
 
 c() {
 	out=$1
 	shift
 	"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$lib" crates/pocketbox-c/tests/test.c -o "$out" "$@"
+}
+# With a folder for its boxes.
+try() {
+	mkdir "$1-boxes"
+	"$1" "$1-boxes"
 }
 signed() {
 	codesign --force --sign - --entitlements scripts/pocketbox.entitlements "$1" 2>/dev/null
@@ -29,22 +35,22 @@ Darwin)
 	c "$work/shared" "$lib/libpocketbox_c.dylib" -Wl,-rpath,"$lib"
 	c "$work/linked" "$lib/libpocketbox_c.a" -framework Hypervisor -liconv
 	(cd examples/go && go vet . && go test -c -o "$go" .)
-	"$work/shared" # The JIT, without the entitlement.
+	try "$work/shared" # The JIT, without the entitlement.
 	# Apple's own, which macOS lets do less than others.
 	/usr/bin/python3 crates/pocketbox-c/tests/test.py "$lib/libpocketbox_c.dylib"
 	"$go" -test.v
 	for file in "$work/linked" "$go"; do
 		signed "$file"
 	done
-	"$work/linked"
+	try "$work/linked"
 	"$go" -test.v
 	;;
 Linux)
 	c "$work/shared" "$lib/libpocketbox_c.so" -Wl,-rpath,"$lib"
 	c "$work/linked" "$lib/libpocketbox_c.a" -lgcc_s -lutil -lrt -lpthread -lm -ldl
 	(cd examples/go && go vet . && go test -race -c -o "$go" .)
-	"$work/shared"
-	"$work/linked"
+	try "$work/shared"
+	try "$work/linked"
 	"$go" -test.v
 	;;
 *)
@@ -52,7 +58,7 @@ Linux)
 	c "$work/shared.exe" "$lib/pocketbox_c.dll"
 	(cd examples/go && go vet . && go test -c -o "$go.exe" .)
 	export PATH="$lib:$PATH"
-	"$work/shared.exe"
+	try "$work/shared.exe"
 	"$go.exe" -test.v
 	;;
 esac

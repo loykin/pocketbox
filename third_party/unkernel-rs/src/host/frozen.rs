@@ -12,6 +12,9 @@ pub struct Links {
     vsock: SavedVsock,
     mounts: Vec<SavedMount>,
     kept: (u32, u32),
+    /// More of them, after that one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    more: Vec<(u32, u32)>,
 }
 
 impl Links {
@@ -20,8 +23,8 @@ impl Links {
         vsock: &Arc<VsockHost>,
         p9: &Arc<P9Server>,
         mounts: &[MountSpec],
-    ) -> Result<Option<VsockStream>> {
-        let mut kept = None;
+    ) -> Result<Vec<VsockStream>> {
+        let mut kept = Vec::new();
         for stream in vsock.restore(&self.vsock).context("saved connections")? {
             let ports = stream.ports();
             let mount = self
@@ -33,11 +36,17 @@ impl Links {
                     bail!("no folder for {}", mount.guest_path);
                 };
                 p9.restore(stream, mount, &spec.host_path, spec.read_only)?;
-            } else if ports == self.kept {
-                kept = Some(stream);
+            } else if let Some(place) = self.place(ports) {
+                kept.push((place, stream));
             }
         }
-        Ok(kept)
+        kept.sort_by_key(|(place, _)| *place);
+        Ok(kept.into_iter().map(|(_, stream)| stream).collect())
+    }
+
+    fn place(&self, ports: (u32, u32)) -> Option<usize> {
+        let mut all = std::iter::once(&self.kept).chain(&self.more);
+        all.position(|kept| *kept == ports)
     }
 
     pub(super) fn has(&self, mount: &MountSpec) -> bool {
@@ -53,14 +62,17 @@ pub struct Frozen<'a> {
 }
 
 impl Frozen<'_> {
-    /// Adds the mounts and this connection, which nobody may use until this is dropped, to the
+    /// Adds the mounts and these connections, which nobody may use until this is dropped, to the
     /// snapshot. The guest will see the other connections end.
-    pub fn keep(&mut self, stream: &VsockStream) -> Result<()> {
+    pub fn keep(&mut self, streams: &[&VsockStream]) -> Result<()> {
+        let mut ports = streams.iter().map(|stream| stream.ports());
         self.vm.p9.hold(true);
         self.snapshot.links = Some(Links {
             mounts: self.vm.p9.save()?,
             vsock: self.vm.vsock.save(),
-            kept: stream.ports(),
+            // No connection has the port 0.
+            kept: ports.next().unwrap_or_default(),
+            more: ports.collect(),
         });
         Ok(())
     }
@@ -90,9 +102,9 @@ impl Vm {
         })
     }
 
-    /// The connection that was kept with [`Frozen::keep`].
-    pub fn take_kept(&self) -> Option<VsockStream> {
-        self.kept.lock().unwrap().take()
+    /// The connections that were kept with [`Frozen::keep`], in that order.
+    pub fn take_kept(&self) -> Vec<VsockStream> {
+        std::mem::take(&mut *self.kept.lock().unwrap())
     }
 }
 
