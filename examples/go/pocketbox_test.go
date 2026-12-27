@@ -64,8 +64,9 @@ func TestCommands(t *testing.T) {
 		t.Fatalf("%d bytes, %q", back.Len(), errs.String())
 	}
 
-	// The program goes on, whatever Go and the machine do with signals.
-	for i := 0; i < 100; i++ {
+	// The program goes on, whatever Go and the machine do with signals. Not on Windows: there Go
+	// itself may not survive this on new processors, https://go.dev/issue/81238.
+	for i := 0; i < 100 && runtime.GOOS != "windows"; i++ {
 		func() {
 			defer func() {
 				if recover() == nil {
