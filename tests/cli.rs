@@ -414,6 +414,9 @@ fn a_box_is_one_file_that_goes_anywhere() {
     let (_, out, err) = on("two", &[&[&copy[..]], &look[..]].concat());
     assert_eq!(out, "kept\ntool\n", "{err}");
 
+    let who = ["open", "--user", "root", &copy, "id", "-un"];
+    assert_eq!(on("two", &who).1, "root\n");
+
     // They have nothing in common any more.
     on("two", &[&copy, "sh", "-c", "echo other > ~/note"]);
     assert_eq!(

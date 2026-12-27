@@ -271,7 +271,7 @@ impl Command {
             option(132, cwd)?;
         }
         match self.user.as_deref().unwrap_or("user") {
-            "root" | "0" => option(7, "")?,
+            "root" | "0" => option(7, "root")?,
             user if user.contains([':', '\n']) => bail!("{user:?} is not the name of a user"),
             user => option(7 | 128, user)?,
         }
