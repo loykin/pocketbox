@@ -2801,15 +2801,19 @@ fn vsock_listen_accepts_guest_connection() {
         let stream = listener
             .accept(Duration::from_secs(5))
             .expect("accept guest vsock connection on port 5050");
+        let deadline = Some(std::time::Instant::now() + Duration::from_secs(3));
+        let mut payload = Vec::new();
         let mut buf = [0u8; 64];
-        let n = stream
-            .read_deadline(
-                &mut buf,
-                Some(std::time::Instant::now() + Duration::from_secs(3)),
-            )
-            .expect("read guest vsock payload");
+        // Up to its end: the guest may get ENOTCONN if this closes before it is done.
+        loop {
+            match stream.read_deadline(&mut buf, deadline) {
+                Ok(0) => break,
+                Ok(n) => payload.extend_from_slice(&buf[..n]),
+                Err(e) => panic!("read guest vsock payload: {e}"),
+            }
+        }
         stream.close();
-        String::from_utf8_lossy(&buf[..n]).into_owned()
+        String::from_utf8_lossy(&payload).into_owned()
     });
 
     let res = vm.exec(&cmd).expect("run kwbox vsock connect");
