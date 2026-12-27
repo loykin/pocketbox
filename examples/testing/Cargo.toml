@@ -1,0 +1,15 @@
+[package]
+name = "testing-with-pocketbox"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+# In your project: pocketbox = { git = "https://github.com/loykin/pocketbox" }
+pocketbox = { path = "../.." }
+
+# The kernel is wasm that runs in the test, far too slow without this.
+[profile.dev.package."*"]
+opt-level = 3
+
+[workspace]

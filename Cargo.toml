@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/pocketbox-cpu", "third_party/unkernel-rs"]
-exclude = ["third_party/unkernel-rs/bindings"]
+exclude = ["third_party/unkernel-rs/bindings", "examples/testing"]
 
 [package]
 name = "pocketbox"

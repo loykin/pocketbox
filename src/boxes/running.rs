@@ -197,13 +197,7 @@ impl Running {
         vm.shutdown();
         let closed = open.close();
         self.host.leave();
-        let disk = Arc::downgrade(&open.disk);
-        drop((vm, line, open));
-        // Whoever asked for the end may want the file at once, and threads may still have it.
-        let end = Instant::now() + Duration::from_secs(2);
-        while disk.strong_count() > 0 && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        open.drop_with((vm, line));
         self.host.forget();
         closed
     }

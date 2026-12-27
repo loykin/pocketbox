@@ -166,6 +166,30 @@ The Linux inside is arm64 on every host, so that a box is the same everywhere: p
 
 The isolation has had a review by the project itself, and none by anyone else: [docs/isolation.md](docs/isolation.md) says what it covers and what it does not.
 
+## In a Rust program
+
+The library runs the same Linux inside your program, for tests that need a server or for code that is to stay apart:
+
+```rust
+use pocketbox::Machine;
+use std::time::Duration;
+
+let valkey = Machine::open("valkey.qcow2").temporary().publish(6379).start()?;
+let server = valkey.command(["valkey-server", "--protected-mode", "no"]).spawn()?;
+valkey.wait_for_port(6379, Duration::from_secs(20))?;
+let address = ("127.0.0.1", valkey.port(6379)?);
+let there = valkey.run(["valkey-cli", "DBSIZE"])?.success()?.text();
+```
+
+- `Machine::open` starts a box and keeps what changes in it. With `temporary` that is forgotten, and many can start from the same file at the same time. `Machine::plain` needs no file.
+- `publish` finds a free port of this computer, which `port` tells. A machine reaches only the hosts of its box and those named with `allow_host`.
+- It stops with `stop`, or when it is dropped.
+- The Linux is not in this repository. `pocketbox embed-files guest` writes that of a release to a folder, and with `POCKETBOX_EMBED` naming it your build includes it. Take the library of the same version. Whoever passes such a program on has to provide the source of the parts under the GPL, see [Licence](#licence).
+- On macOS the program needs the entitlement in `scripts/pocketbox.entitlements` to use the hypervisor; without it the JIT runs the guest.
+- The interface may still change.
+
+[examples/testing](examples/README.md#a-database-for-every-test) is a project with such tests.
+
 ## Building
 
 ```sh

@@ -659,8 +659,7 @@ enum Commands {
         trust: bool,
     },
 
-    /// Write the files a self-contained build includes (see scripts/pack.sh)
-    #[command(hide = true)]
+    /// Write the Linux of this executable to a folder, for programs with the library to include
     EmbedFiles {
         #[command(flatten)]
         vm: CommonVmArgs,
@@ -1384,6 +1383,14 @@ fn run() -> Result<i32> {
             cmd_pack(vm, file, options)
         }
         Commands::EmbedFiles { vm, dir } => {
+            if let Some(files) = pocketbox::embedded::files() {
+                std::fs::create_dir_all(&dir)?;
+                for (name, bytes) in files {
+                    std::fs::write(dir.join(name), bytes)?;
+                }
+                return Ok(0);
+            }
+            // scripts/pack.sh comes here.
             Vm::write_embedded_files(&vm.to_vm_config()?, &dir)?;
             Ok(0)
         }

@@ -1,6 +1,6 @@
 # Examples
 
-Recipes for agents in a VM of their own, and [one for x86-64 programs](#programs-for-x86-64). The agents log in with your subscription as they do outside, no API key needed, and see only the folder they were started in and the hosts in the recipe.
+Recipes for agents in a VM of their own, [one for x86-64 programs](#programs-for-x86-64), and [tests with a database](#a-database-for-every-test). The agents log in with your subscription as they do outside, no API key needed, and see only the folder they were started in and the hosts in the recipe.
 
 These are examples of how to use pocketbox, not a part of it. The programs are downloaded from their makers when you run `pocketbox pack`, in the versions named in the recipe, and have their own licences and terms: check those before you pass on an executable with one inside, or let it work for others.
 
@@ -65,3 +65,17 @@ python3 server.py --work ~/project   # then open http://localhost:8765
 ```
 
 It shows how another program uses such an executable: `codexbox --pocketbox exec … -- codex exec --json`, one JSON event a line. The folder is read-only until you tick the box. The page has no login and is for this computer only.
+
+## A database for every test
+
+[testing](testing) is a Rust project whose tests start a [Valkey](https://valkey.io) each, the free Redis, without Docker:
+
+```sh
+cd examples/testing
+pocketbox embed-files guest                                # the Linux for the build
+pocketbox new valkey.qcow2 --allow-host alpinelinux.org
+pocketbox valkey.qcow2 --no-work sudo apk add valkey valkey-cli
+cargo test
+```
+
+The tests run at the same time, each with its own port and data, and leave the box as it was made. For another server make another box in the same way.

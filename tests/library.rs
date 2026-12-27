@@ -1,5 +1,6 @@
 //! What the command does, by a program that does not end with its box.
 
+use pocketbox::Machine;
 use pocketbox::boxes::session::{Command, Event};
 use pocketbox::boxes::{self, Open, Plan, Running, Settings, control};
 use std::io::{Cursor, Read, empty};
@@ -136,4 +137,105 @@ fn a_box_is_stopped_paused_and_resumed_in_one_process() {
     running.end(|| {}).unwrap();
     assert!(!stop.join().unwrap());
     assert!(since.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn a_plain_machine_runs_commands() {
+    let machine = Machine::plain().memory(256).start().unwrap();
+    let out = machine.run(["sh", "-c", "echo out; echo err >&2; exit 3"]);
+    let out = out.unwrap();
+    assert_eq!(
+        (out.code, &*out.text(), &*out.errors()),
+        (3, "out\n", "err\n")
+    );
+    assert!(out.success().unwrap_err().to_string().contains("err"));
+    assert!(machine.run(["no-such-program"]).is_err());
+
+    let out = machine
+        .command(["sh", "-c", "id -un; pwd; echo $A; cat"])
+        .user("root")
+        .folder("/tmp")
+        .env("A", "b c")
+        .input(vec![b'x'; 300_000])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.text(),
+        format!("root\n/tmp\nb c\n{}", "x".repeat(300_000))
+    );
+
+    let since = Instant::now();
+    let slow = machine.command(["sleep", "50"]);
+    assert!(slow.timeout(Duration::from_millis(300)).output().is_err());
+    let process = machine.command(["sh", "-c", "echo up; sleep 50"]).spawn();
+    let process = process.unwrap();
+    while process.text() != "up\n" {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    process.stop(Duration::from_secs(5));
+    assert_eq!(process.wait().unwrap().code, 128 + 15);
+    assert!(since.elapsed() < Duration::from_secs(20));
+    let never = machine.wait_for(["false"], Duration::from_millis(200));
+    assert!(never.is_err());
+    // There is no network that was not asked for.
+    let links = machine.run(["ls", "/sys/class/net"]).unwrap().text();
+    assert!(!links.contains("eth0"), "{links}");
+}
+
+#[test]
+fn temporary_machines_share_a_box_and_leave_it_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_box(dir.path(), "web.qcow2");
+    let made = Machine::open(&path).start().unwrap();
+    made.run(["sh", "-c", "mkdir ~/web; echo hello > ~/web/a"])
+        .unwrap()
+        .success()
+        .unwrap();
+    // While one can change it, nobody else has it.
+    assert!(Machine::open(&path).temporary().start().is_err());
+    let files = made.run(["ls", "/home/user"]).unwrap().text();
+    made.stop().unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    std::thread::scope(|scope| {
+        for i in 0..3 {
+            let path = &path;
+            scope.spawn(move || {
+                let machine = Machine::open(path).temporary().publish(8080);
+                let machine = machine.start().unwrap();
+                let change = format!(
+                    "echo {i} >> ~/web/a; head -c 20000000 /dev/urandom > ~/big; \
+                     sync; echo 3 | sudo tee /proc/sys/vm/drop_caches; md5sum < ~/big > ~/sum; \
+                     sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'; md5sum < ~/big | cmp - ~/sum"
+                );
+                machine
+                    .run(["sh", "-c", &change])
+                    .unwrap()
+                    .success()
+                    .unwrap();
+                let long = Duration::from_secs(20);
+                assert!(
+                    machine
+                        .wait_for_port(8080, Duration::from_millis(200))
+                        .is_err()
+                );
+                let serve = "while true; do cat ~/web/a | nc -l -p 8080; done";
+                let _server = machine.command(["sh", "-c", serve]).spawn().unwrap();
+                machine.wait_for_port(8080, long).unwrap();
+                let port = machine.port(8080).unwrap();
+                let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                stream.set_read_timeout(Some(long)).unwrap();
+                let mut said = String::new();
+                stream.read_to_string(&mut said).unwrap();
+                assert_eq!(said, format!("hello\n{i}\n"));
+                assert!(machine.port(80).is_err());
+            });
+        }
+    });
+    assert!(std::fs::read(&path).unwrap() == before);
+
+    let again = Machine::open(&path).start().unwrap();
+    assert_eq!(again.run(["ls", "/home/user"]).unwrap().text(), files);
+    again.stop().unwrap();
+    assert!(!boxes::is_busy(&path).unwrap());
 }

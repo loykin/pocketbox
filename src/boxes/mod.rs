@@ -3,6 +3,7 @@
 
 pub mod backup;
 pub mod control;
+mod overlay;
 mod parts;
 pub mod paused;
 mod qcow2;
@@ -20,6 +21,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use unkernel_rs::embedded::{Disks, Image};
 use unkernel_rs::{PortForward, Vm, VmConfig};
 use wasmtime::{Result, bail, format_err};
@@ -105,7 +107,7 @@ pub struct Open {
     id: String,
     settings_at: u64,
     /// For the VM.
-    disks: Disks,
+    pub(crate) disks: Disks,
     pub settings: Settings,
     /// Of the guest, if it was paused.
     pub memory: Arc<paused::Memory>,
@@ -193,7 +195,30 @@ pub fn paused(path: &Path) -> Result<Option<paused::Info>> {
 
 impl Open {
     pub fn new(path: &Path) -> Result<Self> {
-        let disk = Arc::new(Qcow2::open(path, true)?);
+        Self::with(path, Qcow2::open(path, true)?)
+    }
+
+    /// Opens it for a run whose changes are forgotten. Many can have it so at the same time.
+    pub fn temporary(path: &Path) -> Result<Self> {
+        let mut open = Self::with(path, Qcow2::open_shared(path)?)?;
+        let data = &mut open.disks.data.1;
+        *data = Arc::new(overlay::Overlay::new(data.clone())?);
+        Ok(open)
+    }
+
+    /// Drops it with `others` that have its disks, and waits until its file is free: whoever asked
+    /// for the end may want that at once, and threads may still have it for a moment.
+    pub(crate) fn drop_with(self: Arc<Self>, others: impl Sized) {
+        let disk = Arc::downgrade(&self.disk);
+        drop((self, others));
+        let end = Instant::now() + Duration::from_secs(2);
+        while disk.strong_count() > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn with(path: &Path, disk: Qcow2) -> Result<Self> {
+        let disk = Arc::new(disk);
         let wrong = |e| format_err!("{}: {e}", path.display());
         let (id, [settings, linux, data]) = parts::read(&*disk, NAMES).map_err(wrong)?;
         let mut text = vec![0; (settings.end - settings.start).min(SETTINGS_SIZE) as usize];

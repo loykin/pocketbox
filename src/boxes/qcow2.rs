@@ -178,8 +178,8 @@ pub fn is_busy(path: &Path) -> Result<bool> {
     Ok(busy)
 }
 
-fn lock(file: &File, path: &Path) -> Result<()> {
-    match file.try_lock() {
+fn locked(lock: std::result::Result<(), TryLockError>, path: &Path) -> Result<()> {
+    match lock {
         Ok(()) => Ok(()),
         Err(TryLockError::WouldBlock) => {
             Err(wasmtime::Error::new(Busy(path.display().to_string())))
@@ -201,7 +201,7 @@ impl Qcow2 {
         let file = options
             .open(path)
             .map_err(|e| format_err!("{}: {e}", path.display()))?;
-        lock(&file, path)?;
+        locked(file.try_lock(), path)?;
         let tables = size.div_ceil(SPAN) + AFTER;
         let mut header = [0; HEADER];
         header[..4].copy_from_slice(MAGIC);
@@ -235,6 +235,18 @@ impl Qcow2 {
         })
     }
 
+    /// Opens one to read it, while nobody can write to it.
+    pub fn open_shared(path: &Path) -> Result<Self> {
+        let disk = Self::open(path, false)?;
+        locked(disk.file.try_lock_shared(), path)?;
+        // It may have been written before that.
+        let mut header = [0; HEADER];
+        read_or_zeros(&disk.file, &mut header, 0)?;
+        *disk.state.write().unwrap() = State::load(&disk.file, header, false)
+            .map_err(|e| format_err!("{} {e}", path.display()))?;
+        Ok(disk)
+    }
+
     /// Opens one, for this process only if it is to be written.
     pub fn open(path: &Path, writable: bool) -> Result<Self> {
         let name = path.display();
@@ -244,7 +256,7 @@ impl Qcow2 {
             .open(path)
             .map_err(|e| format_err!("{name}: {e}"))?;
         if writable {
-            lock(&file, path)?;
+            locked(file.try_lock(), path)?;
         }
         let mut header = [0; HEADER];
         read_or_zeros(&file, &mut header, 0)?;
