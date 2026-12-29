@@ -140,14 +140,15 @@ impl P9Server {
         };
         let mut session = P9ConnSession {
             open_files: self.open_files.clone(),
+            held_files: self.held_files.clone(),
             msize: saved.msize.clamp(4096, DEFAULT_MSIZE),
             export: Some(export.clone()),
-            fids: HashMap::new(),
+            fids: Fids::default(),
             monitor: self.monitor.clone(),
             inodes: Arc::default(),
         };
         let mut inodes = Inodes::default();
-        for f in saved.fids.iter().take(512) {
+        for f in &saved.fids {
             let valid = f.path.is_empty() || valid_overlay_path(&f.path);
             let rel_path = if valid {
                 rel_from_key(&f.path)
@@ -178,8 +179,11 @@ impl P9Server {
                     .ok()
                     .filter(|file| file.metadata().is_ok_and(|m| m.is_file()));
             }
+            let Some(held) = self.held_files.acquire(MAX_FIDS) else {
+                break;
+            };
             let state = FidState {
-                rel_path,
+                rel_path: rel_path.into(),
                 is_dir: f.is_dir,
                 cow_open: false,
                 can_read: f.can_read,
@@ -188,6 +192,7 @@ impl P9Server {
                 file,
                 dir_entries: None,
                 write_approved: f.write_approved && !read_only,
+                _held: held,
             };
             session.fids.insert(f.fid, state);
         }

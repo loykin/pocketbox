@@ -102,6 +102,27 @@ fn a_mounted_folder_keeps_what_the_guest_wrote() {
 }
 
 #[test]
+fn a_mounted_folder_can_have_many_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for folder in 0..20 {
+        let folder = dir.path().join(folder.to_string());
+        std::fs::create_dir(&folder).unwrap();
+        for file in 0..100 {
+            std::fs::write(folder.join(file.to_string()), "in\n").unwrap();
+        }
+    }
+    let mount = format!("{}:/work", dir.path().display());
+    let script = "cd /work; cat */* | wc -l; cp -r . /tmp/copy; cat /tmp/copy/*/* | wc -l; \
+                  mv 3 new; rm -r 4 5; find . -type f | wc -l; cat new/99";
+    let out = pocketbox(&["exec", "-m", &mount, "--", "sh", "-c", script])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out, "2000\n2000\n1800\nin\n");
+}
+
+#[test]
 fn a_pack_has_what_was_added_and_can_be_packed_again() {
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name).display().to_string();
