@@ -1,0 +1,15 @@
+#:schema ../../crates/pocketbox-cli/src/pack/schema.json
+# A program with what it needs, in steps: see ../README.md
+output = "pybox"
+workdir = "/app"
+
+steps = [
+  { run = "apk add python3" },
+  { copy = "src", to = "src", exclude = ["__pycache__"] },
+]
+
+[build]
+allow-hosts = ["alpinelinux.org"]
+
+[start]
+command = ["python3", "src/main.py"]

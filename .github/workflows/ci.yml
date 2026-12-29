@@ -192,3 +192,19 @@ jobs:
           "$box" pack -o packed.exe --add note:/opt/note \
             --run 'echo made > /etc/made' -- exec -- cat /etc/made /opt/note
           test "$(./packed.exe | tr '\n' ' ')" = "made hello "
+      # The Linux inside is the same on every system, so once is enough.
+      - name: Pack the examples
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          # Not target/guest: results kept from another run would be taken instead.
+          POCKETBOX_CACHE_DIR: ${{ runner.temp }}/examples
+        run: |
+          box=$PWD/$(ls target/dist/pocketbox*)
+          failed=
+          for recipe in examples/*/pocketbox.toml; do
+            echo "::group::$recipe"
+            time "$box" pack -f "$recipe" || failed="$failed $recipe"
+            echo "::endgroup::"
+          done
+          if [ "$failed" ]; then echo "::error::not packed:$failed"; exit 1; fi
+          test "$(examples/python/pybox you | cut -d, -f1)" = "Hello you"

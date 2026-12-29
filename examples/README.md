@@ -1,8 +1,20 @@
 # Examples
 
-Recipes for agents in a VM of their own, [one for x86-64 programs](#programs-for-x86-64), [tests with a database](#a-database-for-every-test), and [a package for Go](#from-go). The agents log in with your subscription as they do outside, no API key needed, and see only the folder they were started in and the hosts in the recipe.
+Recipes for [a program of your own](#a-program-of-your-own), for agents in a VM of their own, [one for x86-64 programs](#programs-for-x86-64), [tests with a database](#a-database-for-every-test), and [a package for Go](#from-go). The agents log in with your subscription as they do outside, no API key needed, and see only the folder they were started in and the hosts in the recipe.
 
 These are examples of how to use pocketbox, not a part of it. The programs are downloaded from their makers when you run `pocketbox pack`, in the versions named in the recipe, and have their own licences and terms: check those before you pass on an executable with one inside, or let it work for others.
+
+## A program of your own
+
+A Python program with its Python in one executable, packed step by step:
+
+```sh
+cd examples/python
+pocketbox pack                       # downloads Python from Alpine the first time
+./pybox you
+```
+
+Change `src/main.py` and pack again: Python is not installed again, only what comes after the change is done.
 
 ## Codex
 

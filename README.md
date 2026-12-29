@@ -135,7 +135,7 @@ pocketbox pack                  # or: pocketbox pack -f other.toml
 ./devbox "fix the tests"
 ```
 
-[examples/](examples/README.md) has recipes for two coding agents that log in with a subscription, a chat page on top of one, and one for x86-64 programs.
+[examples/](examples/README.md) has recipes for a Python program, two coding agents that log in with a subscription, a chat page on top of one, and x86-64 programs.
 
 - What the commands of `run` led to is kept in the cache and used again until they or the base change, so another agent or setting takes seconds and no downloads. `--refresh` runs them again, for newer packages.
 - `from = "tools"` starts from another packed executable: make one with the tools, and several on top of it.
@@ -147,36 +147,45 @@ pocketbox pack                  # or: pocketbox pack -f other.toml
 - `--into FILE` puts the result into the pocketbox executable of another system instead of the running one, see [below](#for-other-systems).
 - Everything can be given on the command line too, see `pocketbox pack --help`. Git Bash on Windows changes guest paths there into Windows paths unless `MSYS_NO_PATHCONV=1` is set; a recipe is not affected.
 
-### From a container image, step by step
+### Step by step
 
-A recipe can start from a container image instead, and have steps. Neither needs Docker:
+With `steps` a recipe copies files and runs commands in the order written, and keeps the result of each:
 
 ```toml
 #:schema https://raw.githubusercontent.com/loykin/pocketbox/main/crates/pocketbox-cli/src/pack/schema.json
 output = "myapp"
-from = "python:3.13-slim"                    # with its tag
 workdir = "/app"                             # where steps run and the executable starts
 env = { PYTHONUNBUFFERED = "1" }             # for the steps and later
 
 steps = [                                    # in this order
-  { copy = "requirements.txt", to = "." },   # from the folder of the recipe, into workdir
-  { run = "pip install -r requirements.txt" },
-  { copy = "src", to = "src", exclude = ["__pycache__"] },
+  { run = "apk add python3" },
+  { copy = "src", to = "src", exclude = ["__pycache__"] },   # from the folder of the recipe
 ]
 
 [build]
-allow-hosts = ["pypi.org", "files.pythonhosted.org"]
+allow-hosts = ["alpinelinux.org"]
 
-[start]                                      # without command, what the image starts
-command = ["python", "src/main.py"]
+[start]
+command = ["python3", "src/main.py"]
 ```
 
-- The result of each step is kept, so a change of `src` here copies that again and installs nothing. A command runs again if it, a step before it or the image changes; `--refresh` does all again and asks for the image anew.
-- The image has to be there for linux/arm64, as most are, and have a `/bin/sh`. `from = "image.tar"` takes one of your own, from `docker save`; build it with `--platform linux/arm64`. Only images anyone can download without a login are fetched. Layers compressed with zstd are not supported.
-- What the image says of variables, folder, user and command counts unless the recipe says something else: `env`, `workdir`, `user` and `start.command`. An image that names no user is run by root. Boxes made with the executable keep the first three. Its volumes, ports and health checks mean nothing here.
-- Steps are run by root with `/bin/sh -c`, with 1024 MiB if `build.mem` says nothing else. What is copied belongs to root. The contents of a folder go into `to`; a file goes into it if it ends with `/` or is a folder already. `exclude` has exact paths in the folder, no patterns; what `pack` makes itself is never copied.
-- Steps work without an image too, on the plain Linux or another executable. `run` and `add` stay for what is simple: `run` is one step for all, and cannot be together with `steps`.
+- A change of `src` here copies that again and installs nothing. A command runs again if it, a step before it or what it starts from changes; `--refresh` does all again.
+- Steps are run by root with `/bin/sh -c`, with 1024 MiB if `build.mem` says nothing else.
+- What is copied belongs to root. The contents of a folder go into `to`; a file goes into it if it ends with `/` or is a folder already. `exclude` has exact paths in the folder, no patterns; what `pack` makes itself is never copied.
+- `run` and `add` stay for what is simple: `run` is one step for all, and cannot be together with `steps`. `add` comes last, and its files belong to the owner of the folder they go to.
 - `#:schema` lets editors complete and check the file. `pocketbox pack --schema > pocketbox.schema.json` has the same for the version you use. The recipe can also be `pocketbox.json`, with the same names and `"$schema"`.
+
+### From a container image
+
+Where Alpine does not have what you need, such as glibc or a certain version, a recipe can start from the files of a container image. pocketbox fetches them itself; Docker is not needed, neither to make the executable nor to run it.
+
+```toml
+from = "python:3.13-slim"                    # Debian with Python 3.13; always with its tag
+```
+
+- The image has to be there for linux/arm64, as most are, and have a `/bin/sh`. Only images anyone can download without a login are fetched, and layers compressed with zstd are not supported. `--refresh` asks for the image anew.
+- `from = "image.tar"` takes one of your own, from `docker save`; build it with `--platform linux/arm64`.
+- What the image says of variables, folder, user and command counts unless the recipe says something else: `env`, `workdir`, `user` and `start.command`. An image that names no user is run by root. Boxes made with the executable keep the first three. Its volumes, ports and health checks mean nothing here.
 
 ### For other systems
 
