@@ -24,6 +24,7 @@ Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and w
 - `host.rs`: shutdown without waiting for the guest's init
 - `host.rs`, `host/frozen.rs`, `vsock.rs`, `vsock/saved.rs`, `fs9p.rs`, `fs9p/saved.rs`, `limits.rs`, `lib.rs`: a guest stands still where its memory was taken, and goes on elsewhere with its connections and mounts
 - `host.rs`: where there is no Landlock, the sandbox says so instead of naming a setting there is none of
+- `oci.rs`: hands out an image's layers and config as they are, fetches anew on request, and says which processor or compression it cannot take
 - `tests/integration.rs`: the test of `vsock_listen` reads up to the guest's end before it closes, without which it failed at times
 - `Cargo.toml`: the dependency, no profile, which belongs to the workspace, and a feature for its command, so that others do not build what only that needs
 
