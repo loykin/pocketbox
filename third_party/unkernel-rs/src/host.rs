@@ -3823,7 +3823,13 @@ impl Vm {
                         enabled: false,
                         landlock_abi: None,
                         net_blocked: false,
-                        reason: Some("disabled by config".into()),
+                        // Where there is no Landlock, no setting would turn it on, and saying
+                        // otherwise sends the reader after one that is not there.
+                        reason: Some(if cfg!(target_os = "linux") {
+                            "disabled by config".into()
+                        } else {
+                            "Landlock is Linux-only".to_string()
+                        }),
                     })
                 };
                 let ok = status.is_ok();
