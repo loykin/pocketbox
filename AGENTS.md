@@ -27,7 +27,7 @@ scripts/test-s3.sh WEED              # backups to a real S3 storage, the `weed` 
 
 `scripts/kernel.sh` builds the kernel with Docker into `target/guest`, once; `pack.sh` and `check.sh` run it. Another kernel needs new pins in `cache.rs` of the VM library, new places in `patch.rs`, and a higher `VERSION` in `paused.rs`.
 
-The CI has no macOS, so run `scripts/check.sh` on a Mac. By hand, tests there use neither the hypervisor (only signed programs get it) nor, in the VM library, our engine (`POCKETBOX_JIT=1`).
+The CI has no macOS, so run `scripts/check.sh` on a Mac. By hand, tests there use neither the hypervisor (only signed programs get it) nor, in the VM library, our engine, which it does not prefer on its own: `POCKETBOX_JIT=1` is what turns that on, and only that value does. The library's own JIT runs where ours does not.
 
 Before work on the speed on x64, on x86-64 boxes, KVM or WHP, read `docs/x64-speed.md`: it has what was tried, with numbers, and why it is not in the product. Add to it what you try.
 
