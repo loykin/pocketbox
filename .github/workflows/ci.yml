@@ -192,6 +192,15 @@ jobs:
           "$box" pack -o packed.exe --add note:/opt/note \
             --run 'echo made > /etc/made' -- exec -- cat /etc/made /opt/note
           test "$(./packed.exe | tr '\n' ' ')" = "made hello "
+      # Only to look at: how long one waits says nothing about whether it works.
+      - name: Measure the waiting for short commands
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          scripts/toolbox-speed.sh target/dist/pocketbox* git | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       # The Linux inside is the same on every system, so once is enough.
       - name: Pack the examples
         if: ${{ !cancelled() && runner.os == 'Linux' }}
