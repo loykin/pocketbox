@@ -53,14 +53,11 @@ echo "milliseconds                                  median   (each)"
 measure "nothing, on the host" 5 "$BASH" -c true
 measure "a VM of its own: true" 7 "$box" exec -- true
 "$box" new a.qcow2 >/dev/null
-if [ "$git" ]; then
-	"$box" open a.qcow2 --trust --allow-host alpinelinux.org --no-work -- true >/dev/null
-	"$box" open a.qcow2 --no-work --user root -- apk add git >/dev/null
-fi
 measure "a box started for it: true" 5 "$box" open a.qcow2 --no-work -- true
 
 cd work
-"$box" open ../a.qcow2 -- sh -c 'echo ready; sleep 600' >../ready.txt 2>&1 </dev/null &
+# The host counts for this run of the box, and so for all commands in it.
+"$box" open ../a.qcow2 ${git:+--allow-host alpinelinux.org} -- sh -c 'echo ready; sleep 600' >../ready.txt 2>&1 </dev/null &
 holder=$!
 for _ in $(seq 600); do
 	grep -q ready ../ready.txt && break
@@ -75,6 +72,7 @@ in_box "  1000 files, shared: read each" 'grep -r nothing /work; true'
 in_box "  1000 files, own disk: look at each" 'find ~/copy -type f -exec stat -c %s {} + | wc -l'
 in_box "  1000 files, own disk: read each" 'grep -r nothing ~/copy; true'
 if [ "$git" ]; then
+	"$box" open ../a.qcow2 --user root -- apk add git >/dev/null
 	"$box" open ../a.qcow2 -- sh -c 'cd /work && git init -q && git add .'
 	in_box "  1000 files, shared: git status" 'cd /work && git status --short'
 	"$box" open ../a.qcow2 -- sh -c 'cd ~/copy && git init -q && git add .'
