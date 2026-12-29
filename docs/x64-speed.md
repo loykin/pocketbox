@@ -18,6 +18,21 @@ Seconds on one server (Xeon Cascade Lake, itself a virtual machine as it seems),
 
 On a Windows runner of the CI the x86-64 JIT was as fast as the arm64 one in the shell loop, and slower in the rest: 17% for gzip, 32% for compiling C++, 60% for processes.
 
+## Starting on Windows is uneven, and it is not understood
+
+Two Windows hosts, both 11 build 26300 with Defender's real-time scanning on, do not agree on how long a box takes to be ready. The first is an embedder's, measured with `exec --json` and `timings.ready_ms`, the same command one after another on an idle machine; the second is a laptop where whole `exec` runs were timed, boot and all.
+
+| Host | Virtualization-based security | Time to a command that does nothing |
+|---|---|---:|
+| Embedder's | running | 3,477 · 6,757 · 14,522 · 22,544 ms |
+| Core Ultra 7 155H laptop | enabled, not running (no Secure Boot in its firmware) | about 1,000 ms, every run |
+
+On the first, two of about 25 boots never reached readiness and gave up after 69 s, which is the two 30 s gates in `host.rs` and the module load between them. On the second none failed.
+
+Suspected, and not shown: the engine writes its code into pages it takes `PAGE_EXECUTE_READWRITE` (`x64.rs`), and one boot compiles about 8,400 blocks into 3.6 MB of them. Where VBS runs, the host's own kernel is under a hypervisor and every change to a page's permissions goes through its second level of translation, which costs more and varies more than on a host without it. That would fit both the size of the gap and its unevenness, and the slow host's worst boot (22.5 s) is near what the fast one takes with our engine turned off (22 s), as if the translation were being paid for twice.
+
+What would settle it is one host measured with VBS on and off. Nobody has done that: the laptop cannot run VBS without Secure Boot, which is a firmware setting.
+
 ## What was tried
 
 **An x86-64 box on a JIT: dropped.** The guest's instructions can stay nearly as they are, but not its memory accesses, and those are what costs. It is correct on Linux and Windows, and no faster. It is on the branch `x86-jit`, with its tests in `experiments/x86`.
