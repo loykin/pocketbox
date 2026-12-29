@@ -17,11 +17,6 @@ pub fn disk(disk: &Path, what: &str) -> Result<()> {
     let mut path = disk.into_os_string();
     path.push(".lock");
     let path = PathBuf::from(path);
-    let mut held = HELD.lock().unwrap();
-    let held = held.get_or_insert_default();
-    if held.contains_key(&path) {
-        return Ok(());
-    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -31,10 +26,33 @@ pub fn disk(disk: &Path, what: &str) -> Result<()> {
         .truncate(false)
         .open(&path)
         .map_err(|e| format_err!("{}: {e}", path.display()))?;
+    // The file is there now, so this is the one name it has. On Windows `canonicalize` of a path
+    // that exists begins with `\\?\` and `absolute` of one that does not never does, so a disk
+    // locked before it was made and again after would be two disks here, and the second lock
+    // would meet the first and say another run holds it.
+    let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+    let mut held = HELD.lock().unwrap();
+    let held = held.get_or_insert_default();
+    if held.contains_key(&key) {
+        return Ok(());
+    }
     match file.try_lock() {
-        Ok(()) => held.insert(path, file),
+        Ok(()) => held.insert(key, file),
         Err(TryLockError::WouldBlock) => bail!("{what} in use by another run; try again after it"),
         Err(TryLockError::Error(e)) => bail!("{}: {e}", path.display()),
     };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_disk_locked_before_it_is_made_is_the_same_disk_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tools.qcow2");
+        // `new` locks the box before it writes it, and what opens it afterwards locks it again.
+        super::disk(&path, "it is").unwrap();
+        std::fs::File::create(&path).unwrap();
+        super::disk(&path, "it is").expect("the same disk, now that it is there");
+    }
 }
