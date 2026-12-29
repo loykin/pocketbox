@@ -1,0 +1,12 @@
+# Windows gives the first thread 1 MiB, where Linux and macOS give it 8. Without this a build
+# that is not optimised overflows it before it has read its arguments, so `cargo run` and every
+# debug build of the command are unusable there. The CI only ever builds `--release`, where the
+# frames are smaller, and so never sees it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-Wl,--stack,8388608"]
