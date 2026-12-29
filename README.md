@@ -1,8 +1,8 @@
 # pocketbox
 
-A Linux work environment for agents in one executable. The aim is to run it anywhere and to take it along with the work in progress.
+pocketbox runs Linux in a single process on the host. The aim is to run it anywhere and to take it along with the work in progress.
 
-The executable has a Linux kernel and Alpine Linux inside. It needs no Docker, no installation, no administrator rights and no network.
+The executable has a Linux kernel and Alpine Linux inside. It needs no Docker, no installation, no administrator rights and no network. A hypervisor is optional. The Linux build runs directly on a server or in a container without access to `/dev/kvm`.
 
 ```sh
 pocketbox exec -- uname -a
@@ -100,7 +100,16 @@ cp tools.qcow2 backup.qcow2                  # when it is not running
 
 pocketbox itself has a plain Linux and no tools. What goes on top is up to you: `pocketbox pack` makes an executable like itself with that inside, from a recipe. Neither making nor running it needs anything else.
 
-`pocketbox.toml`:
+For a project that needs Git, Make and Python, you can put all three in one file:
+
+```sh
+pocketbox pack -o tools --allow-host alpinelinux.org --run 'apk add git make python3'
+./tools exec -m .:/work -w /work -- make test
+```
+
+For CI, copy the Linux x64 build of `tools` into the image you already use, with `COPY tools /usr/local/bin/tools` in the Dockerfile. Run `tools exec -m .:/work -w /work -- make test` in the checkout.
+
+Here is a `pocketbox.toml` that puts a coding agent in the executable along with its tools:
 
 ```toml
 output = "devbox"
