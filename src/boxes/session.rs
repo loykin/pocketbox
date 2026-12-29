@@ -4,6 +4,7 @@
 
 use crate::error::{ErrorKind, known};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -277,6 +278,26 @@ pub struct Command {
 }
 
 impl Command {
+    /// Adds what all commands of a box get and this one does not say.
+    pub(crate) fn or(
+        &mut self,
+        env: &BTreeMap<String, String>,
+        user: &Option<String>,
+        workdir: &Option<String>,
+    ) {
+        for (name, value) in env {
+            if !self.env.iter().any(|(given, _)| given == name) {
+                self.env.push((name.clone(), value.clone()));
+            }
+        }
+        if self.user.is_none() {
+            self.user.clone_from(user);
+        }
+        if self.cwd.is_none() {
+            self.cwd.clone_from(workdir);
+        }
+    }
+
     fn encode(&self, (columns, rows): (u16, u16)) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         for number in [1, rows, columns, 0, 0] {

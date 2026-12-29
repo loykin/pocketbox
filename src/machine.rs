@@ -784,6 +784,8 @@ impl Command<'_> {
             bail!("there is no command to run");
         }
         command.stdin = input.is_some();
+        let settings = &machine.settings;
+        command.or(&settings.env, &settings.user, &settings.workdir);
         let _starting = machine.starting.read().unwrap();
         let line = Arc::new(machine.connect()?);
         session::start(&line, &command, SIZE)?;

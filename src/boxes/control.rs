@@ -8,7 +8,7 @@ use super::session::{
 use crate::error::{ErrorKind, known};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -39,6 +39,13 @@ pub struct RunInfo {
     pub allow_hosts: Vec<String>,
     /// The ports of this computer that lead into it.
     pub publish: Vec<String>,
+    /// For the commands of others in it.
+    #[serde(default)]
+    pub(super) env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(super) user: Option<String>,
+    #[serde(default)]
+    pub(super) workdir: Option<String>,
 }
 
 impl RunInfo {

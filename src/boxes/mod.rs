@@ -52,6 +52,15 @@ pub struct Settings {
     /// Ports of this computer that lead into the box, as `8080:80`.
     #[serde(default)]
     pub publish: Vec<String>,
+    /// Variables all commands get that are not given others.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Who runs the commands that do not say it, if not `user`, or root where there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Where commands run that do not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
 }
 
 /// What a box was before it was last made what it had been.
@@ -74,6 +83,9 @@ impl Default for Settings {
             cpus: None,
             allow_hosts: Vec::new(),
             publish: Vec::new(),
+            env: BTreeMap::new(),
+            user: None,
+            workdir: None,
         }
     }
 }

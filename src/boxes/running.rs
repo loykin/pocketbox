@@ -79,6 +79,7 @@ impl Running {
             read_only,
             resume,
         } = plan;
+        command.or(&settings.env, &settings.user, &settings.workdir);
         let mut cfg = settings.vm_config()?;
         cfg.disks = Some(open.disks.clone());
         if let Some(dir) = &work {
@@ -119,6 +120,9 @@ impl Running {
             work: work.clone(),
             allow_hosts: settings.allow_hosts.clone(),
             publish: settings.publish.clone(),
+            env: settings.env.clone(),
+            user: settings.user.clone(),
+            workdir: settings.workdir.clone(),
         };
         let pause = {
             let info = paused::PauseInfo {
@@ -286,8 +290,10 @@ impl Attached {
             };
             let line = Line::new(self.stream, Box::new(another), Rest::default());
             let line = Arc::new(line);
-            session::start(&line, command, size)?;
-            session::run(line, command, input, output, events, size)
+            let mut command = command.clone();
+            command.or(&self.info.env, &self.info.user, &self.info.workdir);
+            session::start(&line, &command, size)?;
+            session::run(line, &command, input, output, events, size)
         })
     }
 }
