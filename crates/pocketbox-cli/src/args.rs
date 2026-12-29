@@ -193,7 +193,9 @@ pub struct CommonVmArgs {
     #[arg(long)]
     pub sinkhole: bool,
 
-    /// Hard VM wall-clock timeout in milliseconds (enforced via Wasmtime epoch interruption)
+    /// Hard VM wall-clock timeout in milliseconds (enforced via Wasmtime epoch interruption). It
+    /// is also how long the guest has to boot and to reach readiness, each with this whole span,
+    /// so raise it where a slow host times out before the guest is up (default 30s for each)
     #[arg(long)]
     pub vm_timeout_ms: Option<u64>,
 
