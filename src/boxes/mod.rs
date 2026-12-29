@@ -471,8 +471,30 @@ fn grant(id: &str, change: impl FnOnce(Vec<String>) -> Vec<String>) -> Result<()
     all.insert(id.into(), wanted);
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&serde_json::to_vec_pretty(&all)?)?;
-    file.persist(&path)?;
-    Ok(())
+    put_in_place(file, &path)
+}
+
+/// Puts a finished file in the place of another. Windows refuses to do that while anything else
+/// has either of them open, a scanner reading what was just written most often, so it is asked
+/// again for a moment. Whoever comes here holds the lock, so the waiting keeps nobody else out.
+fn put_in_place(mut file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    const STEP: Duration = Duration::from_millis(20);
+    let mut waited = Duration::ZERO;
+    loop {
+        match file.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION: another handle, not our doing.
+                let held = matches!(e.error.raw_os_error(), Some(5) | Some(32));
+                if !cfg!(windows) || !held || waited >= Duration::from_secs(2) {
+                    return Err(e.error.into());
+                }
+                file = e.file;
+            }
+        }
+        std::thread::sleep(STEP);
+        waited += STEP;
+    }
 }
 
 struct Plain {
@@ -540,6 +562,52 @@ impl Template {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the CI met on Windows: the rename refused while another handle was on the file. Made
+    /// here on purpose, as the race itself comes and goes.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_goes_into_place_once_the_other_handle_is_gone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ and no FILE_SHARE_DELETE, so the file cannot be replaced meanwhile.
+        const READ_ONLY_SHARE: u32 = 1;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("allowed-network.json");
+        std::fs::write(&path, b"{}").unwrap();
+        let hold = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(READ_ONLY_SHARE)
+                .open(&path)
+                .unwrap()
+        };
+        let written = |text: &[u8]| {
+            let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            file.write_all(text).unwrap();
+            file
+        };
+
+        // Held for good, nothing gets there, and this is the error that was reported.
+        let held = hold();
+        let refused = written(b"{}").persist(&path).unwrap_err();
+        assert!(
+            matches!(refused.error.raw_os_error(), Some(5) | Some(32)),
+            "{:?}",
+            refused.error
+        );
+        drop(held);
+
+        // Held for a while, the asking again is what gets it there.
+        let held = hold();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        put_in_place(written(br#"{"one":["example.org"]}"#), &path)
+            .expect("it waits for the other handle to go");
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"one":["example.org"]}"#);
+    }
 
     #[test]
     fn a_box_gets_only_the_network_it_asks_for() {
