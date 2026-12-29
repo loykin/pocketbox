@@ -169,11 +169,9 @@ fn a_pack_has_what_was_added_and_can_be_packed_again() {
     assert_eq!(run(&second, &look), "2\ntool \n");
 }
 
-#[test]
-fn recipes_share_a_base_and_what_was_built() {
-    let dir = tempfile::tempdir().unwrap();
+/// A cache without results of `pack`, but with the same verified guest as other tests.
+fn new_cache() -> tempfile::TempDir {
     let cache = tempfile::tempdir().unwrap();
-    // Isolate the pack cache while using the same verified guest as other tests.
     let version = format!("v{}", unkernel_rs::DEFAULT_UNKERNEL_VERSION);
     assert!(
         pocketbox(&["embed-files", "--offline"])
@@ -182,6 +180,13 @@ fn recipes_share_a_base_and_what_was_built() {
             .unwrap()
             .success()
     );
+    cache
+}
+
+#[test]
+fn recipes_share_a_base_and_what_was_built() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = new_cache();
     let path = |name: &str| dir.path().join(name);
     let base = "output = 'base.exe'\nrun = ['head -c 16 /dev/urandom | md5sum > /etc/stamp']\n";
     std::fs::write(path("base.toml"), base).unwrap();
@@ -228,6 +233,153 @@ fn recipes_share_a_base_and_what_was_built() {
 
     assert!(!pack(&[&base[..], &["--refresh"]].concat()).contains("there already"));
     assert_ne!(stamp("base.exe"), first);
+}
+
+/// An image as `docker save` writes it, with the plain Linux and what is in `config`.
+fn save_image(path: &std::path::Path, config: &str) {
+    let files = "cd / && tar -cf - bin etc home lib root sbin usr var";
+    let out = pocketbox(&["exec", "-u", "root", "--", "sh", "-c", files])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let list = r#"[{"Config": "config.json", "Layers": ["0/layer.tar"]}]"#;
+    let mut tar = tar::Builder::new(std::fs::File::create(path).unwrap());
+    for (name, data) in [
+        ("0/layer.tar", &out.stdout[..]),
+        ("config.json", config.as_bytes()),
+        ("manifest.json", list.as_bytes()),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, name, data).unwrap();
+    }
+    tar.finish().unwrap();
+}
+
+#[test]
+fn steps_on_an_image_run_again_from_what_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = new_cache();
+    let path = |name: &str| dir.path().join(name);
+    let write = |name: &str, text: &str| std::fs::write(path(name), text).unwrap();
+    let config = |arch: &str| {
+        format!(
+            r#"{{"architecture": "{arch}", "config": {{
+                "Env": ["PATH=/opt/bin:/usr/bin:/bin", "GREET=it's me"], "User": "4321",
+                "WorkingDir": "/srv/app", "Entrypoint": ["sh", "-c"], "Cmd": ["cat out"]}}}}"#
+        )
+    };
+    save_image(&path("image.tar"), &config("arm64"));
+    std::fs::create_dir_all(path("src/deep")).unwrap();
+    write("src/deep/a", "a\n");
+    write("src/old", "old\n");
+    write("one", "one\n");
+    let recipe = |last: &str| {
+        let text = format!(
+            r#"
+            output = "app.exe"
+            from = "image.tar"
+            env = {{ MORE = "more" }}
+            steps = [
+                {{ copy = "one", to = "." }},
+                {{ run = "date +%s%N > first; echo $GREET $MORE $(id -un) $(pwd) > out" }},
+                {{ copy = "src", to = "to", exclude = ["old"] }},
+                {{ run = "{last}" }},
+            ]
+            [start]
+            "#
+        );
+        write("pocketbox.toml", &text);
+    };
+    let pack = |code: i32| {
+        let out = pocketbox(&["pack", "-f"])
+            .arg(path("pocketbox.toml"))
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(code), "{err}");
+        err
+    };
+    let run = |args: &[&str]| {
+        let out = Command::new(path("app.exe")).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let look = "cat first; cat one to/deep/a; ls to; id -u; pwd; echo $PATH $GREET $MORE";
+    let look = ["--pocketbox", "exec", "--", "sh", "-c", look];
+
+    recipe("cat to/deep/a >> out");
+    let said = pack(0);
+    assert!(!said.contains("done already"), "{said}");
+    // What the image starts.
+    assert_eq!(run(&[]), "it's me more root /srv/app\na\n");
+    let before = run(&look);
+    let (first, rest) = before.split_once('\n').unwrap();
+    let env = "/opt/bin:/usr/bin:/bin it's me more";
+    assert_eq!(rest, format!("one\na\ndeep\n4321\n/srv/app\n{env}\n"));
+
+    let said = pack(0);
+    assert!(said.contains("All steps were done already"), "{said}");
+    // It is left out, so nothing changes.
+    write("src/old", "older\n");
+    let said = pack(0);
+    assert!(said.contains("All steps were done already"), "{said}");
+
+    write("src/deep/a", "b\n");
+    let said = pack(0);
+    assert!(said.contains("2 of 4 steps were done already"), "{said}");
+    assert_eq!(run(&[]), "it's me more root /srv/app\nb\n");
+    assert!(run(&look).starts_with(&format!("{first}\none\nb\n")));
+
+    recipe("exit 7");
+    let said = pack(7);
+    assert!(said.contains("3 of 4 steps were done already"), "{said}");
+    recipe("echo last >> out");
+    let said = pack(0);
+    assert!(said.contains("3 of 4 steps were done already"), "{said}");
+    assert_eq!(run(&[]), "it's me more root /srv/app\nlast\n");
+
+    // A box made with it is used the same way, by any pocketbox.
+    let file = path("a.qcow2").display().to_string();
+    run(&["--pocketbox", "new", &file]);
+    let out = pocketbox(&[
+        "open",
+        &file,
+        "--no-work",
+        "--",
+        "sh",
+        "-c",
+        "cat out; echo $MORE; id -u",
+    ])
+    .output()
+    .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out, "it's me more root /srv/app\nlast\nmore\n4321\n");
+
+    // Without a user it is root, in a box too.
+    let plain = r#"{"architecture": "arm64", "config": {"Cmd": ["id", "-u"]}}"#;
+    save_image(&path("image.tar"), plain);
+    let text = "output = 'app.exe'\nfrom = 'image.tar'\n[start]\n";
+    write("pocketbox.toml", text);
+    pack(0);
+    assert_eq!(run(&[]), "0\n");
+    let file = path("b.qcow2").display().to_string();
+    run(&["--pocketbox", "new", &file]);
+    let out = pocketbox(&["open", &file, "--no-work", "--", "id", "-u"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "0\n");
+
+    save_image(&path("image.tar"), &config("amd64"));
+    let said = pack(1);
+    assert!(said.contains("the image is for amd64"), "{said}");
 }
 
 #[test]

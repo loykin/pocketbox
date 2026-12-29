@@ -12,7 +12,12 @@ use wasmtime::{Result, bail};
 
 /// `new`
 pub fn new(file: &Path, start: BoxArgs, size: u64) -> Result<i32> {
-    let settings = start.on(Settings::default());
+    let mut settings = start.on(Settings::default());
+    if let Some(given) = crate::pack::given() {
+        settings.env.clone_from(&given.env);
+        settings.user.clone_from(&given.user);
+        settings.workdir.clone_from(&given.workdir);
+    }
     boxes::create(file, size << 30, &settings)?;
     let bytes = std::fs::metadata(file)?.len();
     println!("{}: {} MB", file.display(), bytes.div_ceil(1_000_000));

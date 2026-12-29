@@ -167,6 +167,10 @@ fn run() -> Result<i32> {
             no_ports,
             trust,
         } => boxes::set(&file, start, no_hosts, no_ports, trust),
+        Commands::Pack { schema: true, .. } => {
+            print!("{}", pack::SCHEMA);
+            Ok(0)
+        }
         Commands::Pack {
             vm,
             add,
@@ -179,10 +183,14 @@ fn run() -> Result<i32> {
             file,
             from,
             refresh,
+            schema: _,
         } => {
             let options = pack::Options {
                 from,
-                cache: None,
+                steps: Vec::new(),
+                given: pack::Given::default(),
+                not: Vec::new(),
+                cache: PathBuf::new(),
                 refresh,
                 add,
                 run,

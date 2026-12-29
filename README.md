@@ -137,15 +137,46 @@ pocketbox pack                  # or: pocketbox pack -f other.toml
 
 [examples/](examples/README.md) has recipes for two coding agents that log in with a subscription, a chat page on top of one, and one for x86-64 programs.
 
-- What the commands led to is kept in the cache and used again until they or the base change, so another agent or setting takes seconds and no downloads. `--refresh` runs them again, for newer packages.
+- What the commands of `run` led to is kept in the cache and used again until they or the base change, so another agent or setting takes seconds and no downloads. `--refresh` runs them again, for newer packages.
 - `from = "tools"` starts from another packed executable: make one with the tools, and several on top of it.
 - Kept is what the commands change outside `/data`, `/dev`, `/mnt`, `/proc`, `/run`, `/sys` and `/tmp`. Added files belong to the owner of the directory they go to.
 - The state file has all changes to the guest's files. Moving it with the executable moves the work along. One run at a time can use it; another one ends with an error, held apart by the `.lock` file beside it.
 - **Do not pack credentials**: whoever has the executable can read them. Log in inside instead, and name the folder where the program keeps that in `private`; otherwise the state file has it.
 - `private` folders are neither in the executable nor in the state file, so both can be given to others, who then log in themselves. They are on a disk file in `~/Library/Application Support/pocketbox/private` on macOS, `~/.local/share/pocketbox/private` on Linux and `%LOCALAPPDATA%\pocketbox\private` on Windows, or in `$POCKETBOX_DATA_DIR/private`. It belongs to the executable at that path: moved, it starts with new ones. They start with what the executable or the state file has there, and what a state file had before a folder became private stays in it. They too are for one run at a time.
 - Without `[start]` the executable is a pocketbox to give a command to, and `devbox --pocketbox shell` makes it that. Other options of `exec` and `shell` go into `start.options`; a program without a terminal can have `start.env` and `start.timeout`.
-- `--into FILE` puts the result into the pocketbox executable of another system instead of the running one, see below.
+- `--into FILE` puts the result into the pocketbox executable of another system instead of the running one, see [below](#for-other-systems).
 - Everything can be given on the command line too, see `pocketbox pack --help`. Git Bash on Windows changes guest paths there into Windows paths unless `MSYS_NO_PATHCONV=1` is set; a recipe is not affected.
+
+### From a container image, step by step
+
+A recipe can start from a container image instead, and have steps. Neither needs Docker:
+
+```toml
+#:schema https://raw.githubusercontent.com/loykin/pocketbox/main/crates/pocketbox-cli/src/pack/schema.json
+output = "myapp"
+from = "python:3.13-slim"                    # with its tag
+workdir = "/app"                             # where steps run and the executable starts
+env = { PYTHONUNBUFFERED = "1" }             # for the steps and later
+
+steps = [                                    # in this order
+  { copy = "requirements.txt", to = "." },   # from the folder of the recipe, into workdir
+  { run = "pip install -r requirements.txt" },
+  { copy = "src", to = "src", exclude = ["__pycache__"] },
+]
+
+[build]
+allow-hosts = ["pypi.org", "files.pythonhosted.org"]
+
+[start]                                      # without command, what the image starts
+command = ["python", "src/main.py"]
+```
+
+- The result of each step is kept, so a change of `src` here copies that again and installs nothing. A command runs again if it, a step before it or the image changes; `--refresh` does all again and asks for the image anew.
+- The image has to be there for linux/arm64, as most are, and have a `/bin/sh`. `from = "image.tar"` takes one of your own, from `docker save`; build it with `--platform linux/arm64`. Only images anyone can download without a login are fetched. Layers compressed with zstd are not supported.
+- What the image says of variables, folder, user and command counts unless the recipe says something else: `env`, `workdir`, `user` and `start.command`. An image that names no user is run by root. Boxes made with the executable keep the first three. Its volumes, ports and health checks mean nothing here.
+- Steps are run by root with `/bin/sh -c`, with 1024 MiB if `build.mem` says nothing else. What is copied belongs to root. The contents of a folder go into `to`; a file goes into it if it ends with `/` or is a folder already. `exclude` has exact paths in the folder, no patterns; what `pack` makes itself is never copied.
+- Steps work without an image too, on the plain Linux or another executable. `run` and `add` stay for what is simple: `run` is one step for all, and cannot be together with `steps`.
+- `#:schema` lets editors complete and check the file. `pocketbox pack --schema > pocketbox.schema.json` has the same for the version you use. The recipe can also be `pocketbox.json`, with the same names and `"$schema"`.
 
 ### For other systems
 

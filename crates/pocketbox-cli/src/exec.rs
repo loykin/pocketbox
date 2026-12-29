@@ -1,6 +1,7 @@
 //! `exec`, `shell` and `wrap-mcp`: one command in a VM that is forgotten.
 
 use crate::args::CommonVmArgs;
+use crate::pack;
 use crate::terminal::{RawModeGuard, terminal_size};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -27,6 +28,7 @@ pub fn exec(
         };
         env.insert(k.to_string(), v.to_string());
     }
+    let (user, cwd) = with_given(&vm_args, &mut env, user, cwd);
 
     let stdin_bytes = if read_stdin {
         let mut buf = Vec::new();
@@ -124,6 +126,23 @@ pub fn exec(
     Ok(code)
 }
 
+/// Adds what the Linux of this executable has for commands that are given nothing else.
+fn with_given(
+    vm: &CommonVmArgs,
+    env: &mut BTreeMap<String, String>,
+    user: Option<String>,
+    cwd: Option<String>,
+) -> (Option<String>, Option<String>) {
+    // Another image is another Linux.
+    let Some(given) = pack::given().filter(|_| vm.image.is_none()) else {
+        return (user, cwd);
+    };
+    for (name, value) in &given.env {
+        env.entry(name.clone()).or_insert_with(|| value.clone());
+    }
+    (user.or(given.user.clone()), cwd.or(given.workdir.clone()))
+}
+
 pub fn wrap_mcp(
     vm_args: CommonVmArgs,
     setup: Option<String>,
@@ -164,6 +183,7 @@ pub fn wrap_mcp(
             opts.env.insert(k.to_string(), v.to_string());
         }
     }
+    (opts.user, opts.cwd) = with_given(&vm_args, &mut opts.env, opts.user, opts.cwd);
 
     let code = vm.run_stdio_pipes(&opts)?;
     vm.shutdown();
@@ -176,8 +196,17 @@ pub fn shell(
     cwd: Option<String>,
     cmd: Vec<String>,
 ) -> Result<i32> {
+    let mut env = BTreeMap::new();
+    let (user, cwd) = with_given(&vm_args, &mut env, user, cwd);
     let vm = vm_args.boot()?;
     let (cols, rows) = terminal_size();
+    let mut cmd = cmd;
+    if !cmd.is_empty() && !env.is_empty() {
+        // The shell of a user has them from its profile.
+        let env = env.iter().map(|(name, value)| format!("{name}={value}"));
+        let before = [pack::BUSYBOX.into(), "env".into()].into_iter().chain(env);
+        cmd.splice(0..0, before.collect::<Vec<_>>());
+    }
 
     #[cfg(any(unix, windows))]
     let _raw = RawModeGuard::enter();

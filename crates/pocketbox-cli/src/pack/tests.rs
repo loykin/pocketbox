@@ -1,7 +1,9 @@
 use super::chunks::{CHUNK, Chunks, Writer};
 use super::erofs::{self, Kind, Tree};
-use super::{Content, dir, file};
+use super::recipe::Step;
+use super::{Content, dir, file, image};
 use std::io::{Read, Write};
+use std::path::Path;
 use unkernel_rs::disk::Image;
 
 fn made(text: &str) -> super::Node<Content> {
@@ -151,4 +153,189 @@ fn the_recipes_of_the_examples_are_some() {
         let start = super::Recipe::parse(text).unwrap().start.unwrap();
         assert!(!start.private.is_empty(), "{text}");
     }
+}
+
+/// A layer of an image: name, what `kind` it is, and its content or where it leads.
+fn layer(entries: &[(&str, tar::EntryType, &str)]) -> std::sync::Arc<std::fs::File> {
+    let mut tar = tar::Builder::new(tempfile::tempfile().unwrap());
+    for &(name, kind, value) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_mode(0o640);
+        header.set_uid(1234);
+        header.set_gid(0);
+        let mut data = value.as_bytes();
+        if !kind.is_file() {
+            data = &[];
+            if !kind.is_dir() {
+                header.set_link_name(value).unwrap();
+            }
+        }
+        header.set_size(data.len() as u64);
+        tar.append_data(&mut header, name, data).unwrap();
+    }
+    std::sync::Arc::new(tar.into_inner().unwrap())
+}
+
+fn content(root: &super::Root, path: &str) -> Option<String> {
+    let mut text = String::new();
+    let Kind::File { content, size } = &root.nodes[root.resolve(path.as_bytes())?].kind else {
+        return None;
+    };
+    let from = super::open(content).unwrap();
+    from.take(*size).read_to_string(&mut text).unwrap();
+    Some(text)
+}
+
+#[test]
+fn layers_go_on_top_of_each_other() {
+    use tar::EntryType::{Directory, Link, Regular, Symlink};
+    let mut root = super::Root::new();
+    let lower = layer(&[
+        ("usr/bin/tool", Regular, "tool"),
+        ("bin", Symlink, "usr/bin"),
+        ("old/a", Regular, "a"),
+        ("old/deep/b", Regular, "b"),
+        ("gone", Regular, "gone"),
+        ("loop", Symlink, "loop"),
+        ("up", Symlink, "../../bin/../bin"),
+        ("etc/passwd", Regular, "app:x:7:7::/:/bin/sh"),
+    ]);
+    image::add_layer(&mut root, lower).unwrap();
+    let upper = layer(&[
+        ("old", Directory, ""),
+        ("old/new", Regular, "new"),
+        // It takes away what is below, not what this layer has.
+        ("old/.wh..wh..opq", Regular, ""),
+        (".wh.gone", Regular, ""),
+        (".wh.never", Regular, ""),
+        ("bin/copy", Link, "bin/tool"),
+        ("bin/other", Regular, "other"),
+    ]);
+    image::add_layer(&mut root, upper).unwrap();
+    assert_eq!(content(&root, "/usr/bin/copy").unwrap(), "tool");
+    assert_eq!(content(&root, "/up/other").unwrap(), "other");
+    assert_eq!(content(&root, "/old/new").unwrap(), "new");
+    for path in [
+        "/old/a",
+        "/old/deep/b",
+        "/old/.wh..wh..opq",
+        "/gone",
+        "/.wh.gone",
+        "/loop",
+    ] {
+        assert!(root.resolve(path.as_bytes()).is_none(), "{path}");
+    }
+    let tool = &root.nodes[root.resolve(b"/bin/tool").unwrap()];
+    assert_eq!((tool.uid, tool.mode & 0o7777), (1234, 0o640));
+
+    for (user, account) in [
+        ("0:0", "root"),
+        ("app:app", "app"),
+        ("7", "7"),
+        ("99:5", "99"),
+    ] {
+        assert_eq!(image::account(&mut root, user).unwrap(), account);
+    }
+    assert!(image::account(&mut root, "nobody").is_err());
+    let accounts = "app:x:7:7::/:/bin/sh\nu99:x:99:5::/:/bin/sh\n";
+    assert_eq!(content(&root, "/etc/passwd").unwrap(), accounts);
+}
+
+#[test]
+fn an_image_is_told_from_an_executable() {
+    for name in [
+        "debian:13-slim",
+        "ghcr.io/a/b:v1",
+        "localhost:5000/a:1",
+        "saved/image.tar",
+    ] {
+        assert!(image::is_one(Path::new(name)), "{name}");
+    }
+    let digest = format!("debian@sha256:{}", "a".repeat(64));
+    assert!(image::is_one(Path::new(&digest)));
+    for name in [
+        "debian",
+        "./tools",
+        "../a/tools.exe",
+        r"C:\tools",
+        r"C:\a\tools.exe",
+        "C:/a/tools",
+    ] {
+        assert!(!image::is_one(Path::new(name)), "{name}");
+    }
+}
+
+#[test]
+fn a_recipe_can_be_json_and_have_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.json");
+    let text = r#"{"$schema": "x", "output": "out", "from": "debian:13", "workdir": "/app",
+        "steps": [{"run": "make"}, {"copy": "src", "to": ".", "exclude": ["old"]}],
+        "start": {}}"#;
+    std::fs::write(&path, text).unwrap();
+    let recipe = super::Recipe::read(&path).unwrap();
+    assert_eq!(recipe.output, dir.path().join("out"));
+    assert_eq!(recipe.from.unwrap(), Path::new("debian:13"));
+    assert!(matches!(&recipe.steps[0], Step::Run(run) if run == "make"));
+    let Step::Copy { from, to, exclude } = &recipe.steps[1] else {
+        panic!("{:?}", recipe.steps);
+    };
+    assert_eq!((from, &to[..]), (&dir.path().join("src"), "."));
+    assert_eq!(exclude, &["old"]);
+
+    for wrong in [
+        "steps = [{ run = 'a', to = 'b' }]",
+        "steps = [{ copy = 'a' }]",
+        "steps = [{ copy = 'a', to = '' }]",
+        "steps = [{ run = 'a' }]\nrun = ['b']",
+        "workdir = 'app'",
+        "[start]",
+    ] {
+        let text = format!("output = 'x'\n{wrong}");
+        assert!(super::Recipe::parse(&text).is_err(), "{wrong}");
+    }
+}
+
+/// Editors have to know what we do.
+#[test]
+fn the_schema_has_what_a_recipe_can_have() {
+    let schema: serde_json::Value = serde_json::from_str(super::SCHEMA).unwrap();
+    let known = |text: &str| -> Vec<String> {
+        // It lists all in its message.
+        let error = match super::Recipe::parse(text) {
+            Err(e) => format!("{e:?}"),
+            Ok(_) => panic!("{text}"),
+        };
+        let list = error.split_once("expected one of ").expect(&error).1;
+        let list = list.lines().next().unwrap().split('`').skip(1).step_by(2);
+        let mut list: Vec<_> = list.map(String::from).collect();
+        list.sort();
+        list
+    };
+    let at = |path: &str| -> Vec<String> {
+        let part = schema.pointer(path).unwrap();
+        assert_eq!(part["additionalProperties"], false, "{path}");
+        let mut list: Vec<_> = part["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        list.sort();
+        list
+    };
+    assert_eq!(known("nothing = 1"), at(""));
+    assert_eq!(
+        known("output = 'x'\n[build]\nnothing = 1"),
+        at("/properties/build")
+    );
+    assert_eq!(
+        known("output = 'x'\n[start]\nnothing = 1"),
+        at("/properties/start")
+    );
+    let steps = "/properties/steps/items/oneOf";
+    let mut both = [at(&format!("{steps}/0")), at(&format!("{steps}/1"))].concat();
+    both.sort();
+    assert_eq!(known("output = 'x'\nsteps = [{ nothing = 1 }]"), both);
 }

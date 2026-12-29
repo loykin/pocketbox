@@ -1,0 +1,223 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "pocketbox recipe",
+  "description": "What `pocketbox pack` makes: an executable with a Linux, and tools and files in it.",
+  "type": "object",
+  "required": [
+    "output"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "output": {
+      "description": "The executable to write, relative to this file.",
+      "type": "string"
+    },
+    "from": {
+      "description": "What to start from instead of the plain Alpine Linux: a container image with its tag, an archive of one from `docker save` (.tar), or an executable made by `pack`. An image has to be there for linux/arm64.",
+      "type": "string",
+      "examples": [
+        "python:3.13-slim",
+        "image.tar",
+        "./tools"
+      ]
+    },
+    "workdir": {
+      "description": "The folder of the guest where steps run and the executable starts. It is made if it is not there.",
+      "type": "string",
+      "pattern": "^/",
+      "examples": [
+        "/app"
+      ]
+    },
+    "env": {
+      "description": "Variables for the steps and for whatever runs in the executable later.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "user": {
+      "description": "Who runs what the executable starts, instead of the user of the image. Steps are always run by root.",
+      "type": "string"
+    },
+    "steps": {
+      "description": "What to do in the guest, in this order. The result of each is kept, so that only what comes after a change is done again.",
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "run"
+            ],
+            "properties": {
+              "run": {
+                "description": "A shell command, run by root.",
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "copy",
+              "to"
+            ],
+            "properties": {
+              "copy": {
+                "description": "A file or folder of this computer, relative to this file.",
+                "type": "string"
+              },
+              "to": {
+                "description": "Where it goes, relative to `workdir`. The contents of a folder go into this folder; a file goes into it if it ends with / or is there.",
+                "type": "string"
+              },
+              "exclude": {
+                "description": "Paths in the folder to leave out.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "examples": [
+                  [
+                    ".git",
+                    "target"
+                  ]
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "run": {
+      "description": "Shell commands to run as root, all at once: any change does all of them again. `steps` can do more.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "add": {
+      "description": "Files and folders of this computer to add at the end, each as HOST_PATH:/GUEST_PATH.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "build": {
+      "description": "The guest in which the steps and commands run.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mem": {
+          "description": "Memory in MiB.",
+          "type": "integer",
+          "minimum": 48,
+          "maximum": 2048
+        },
+        "cpus": {
+          "description": "Processors.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "allow-hosts": {
+          "description": "Hosts it can connect to, with those under them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "examples": [
+            [
+              "alpinelinux.org"
+            ]
+          ]
+        }
+      }
+    },
+    "start": {
+      "description": "How the executable starts. Without this, it is a pocketbox to give a command to.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "The program with its first arguments; those of the user follow. Without it, what the image starts.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "terminal": {
+          "description": "Whether it is a program for a terminal.",
+          "type": "boolean",
+          "default": false
+        },
+        "mem": {
+          "description": "Memory in MiB.",
+          "type": "integer",
+          "minimum": 48,
+          "maximum": 2048
+        },
+        "cpus": {
+          "description": "Processors.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "allow-hosts": {
+          "description": "Hosts it can connect to, with those under them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "examples": [
+            [
+              "alpinelinux.org"
+            ]
+          ]
+        },
+        "work": {
+          "description": "Where the guest has the folder in which the executable is started.",
+          "type": "string",
+          "examples": [
+            "/work"
+          ]
+        },
+        "state": {
+          "description": "The name of a file beside the executable that keeps what changes in the guest.",
+          "type": "string"
+        },
+        "private": {
+          "description": "Folders of the guest that each user keeps on their computer, for logins.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "description": "Variables, for a program without a terminal.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "timeout": {
+          "description": "Seconds after which a program without a terminal is ended.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "options": {
+          "description": "Further options of `pocketbox exec` or `pocketbox shell`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

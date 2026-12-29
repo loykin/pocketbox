@@ -6,6 +6,7 @@
 
 use super::chunks::read_at;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -44,6 +45,16 @@ pub struct Pack {
     pub start: u64,
     pub size: u64,
     pub ends: Vec<u64>,
+    /// What commands in its Linux get if they are given nothing else.
+    #[serde(default)]
+    pub given: Given,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Given {
+    pub env: BTreeMap<String, String>,
+    pub user: Option<String>,
+    pub workdir: Option<String>,
 }
 
 fn load(file: &File, at: [u8; 8], len: [u8; 8]) -> Result<Option<Pack>> {

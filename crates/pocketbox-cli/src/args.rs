@@ -79,10 +79,12 @@ impl BoxArgs {
     }
 }
 
+pub const DEFAULT_MEM: u32 = 128;
+
 #[derive(Args, Debug, Clone)]
 pub struct CommonVmArgs {
     /// Guest Linux RAM in MiB (48..=2048)
-    #[arg(long, default_value_t = 128)]
+    #[arg(long, default_value_t = DEFAULT_MEM)]
     pub mem: u32,
 
     /// Guest virtual CPUs (1..=16) [default: 4]
@@ -450,13 +452,17 @@ pub enum Commands {
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
 
-        /// Read what to make from a file; without -o, it is ./pocketbox.toml
+        /// Read what to make from a file; without -o, it is ./pocketbox.toml or ./pocketbox.json
         #[arg(short = 'f', long)]
         file: Option<PathBuf>,
 
-        /// Start from the Linux of this executable, made by `pack`
+        /// Start from the Linux of this executable, made by `pack`, or from a container image: debian:13-slim, or image.tar of `docker save`
         #[arg(long)]
         from: Option<PathBuf>,
+
+        /// Print the JSON Schema of the file, with which editors know what can be in it
+        #[arg(long, exclusive = true)]
+        schema: bool,
 
         /// Run the commands again instead of using what they led to before
         #[arg(long)]

@@ -77,6 +77,61 @@ impl<C> Tree<C> {
         Some(at)
     }
 
+    /// What is at `path`, where links lead.
+    pub fn resolve(&self, path: &[u8]) -> Option<Id> {
+        self.follow(path, 0)
+    }
+
+    fn follow(&self, path: &[u8], depth: u32) -> Option<Id> {
+        let mut at = Self::ROOT;
+        let mut here = Vec::new();
+        for name in parts(path) {
+            let Kind::Dir(entries) = &self.nodes[at].kind else {
+                return None;
+            };
+            if name == b".." {
+                here = normal(&[&here[..], b"/.."].concat());
+                at = self.follow(&here, depth)?;
+                continue;
+            }
+            at = *entries.get(name)?;
+            let parent = here.clone();
+            here.push(b'/');
+            here.extend_from_slice(name);
+            if let Kind::Link(target) = &self.nodes[at].kind {
+                if depth > 16 {
+                    return None;
+                }
+                let from = if target.starts_with(b"/") {
+                    &[][..]
+                } else {
+                    &parent
+                };
+                here = normal(&[from, b"/", target].concat());
+                at = self.follow(&here, depth + 1)?;
+            }
+        }
+        Some(at)
+    }
+
+    /// Takes `name` out of the directory `parent`, if both are there.
+    pub fn remove(&mut self, parent: &[u8], name: &[u8]) {
+        if let Some(at) = self.resolve(parent)
+            && let Kind::Dir(entries) = &mut self.nodes[at].kind
+        {
+            entries.remove(name);
+        }
+    }
+
+    /// Takes everything out of the directory at `path`, if it is there.
+    pub fn clear(&mut self, path: &[u8]) {
+        if let Some(at) = self.resolve(path)
+            && let Kind::Dir(entries) = &mut self.nodes[at].kind
+        {
+            entries.clear();
+        }
+    }
+
     /// The directory at `path`, made with its parents where there is none, which belong to the
     /// owner of the one they are in. A link on the way is
     /// followed, as `/bin` may be one to `/usr/bin`.
