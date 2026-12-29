@@ -26,6 +26,14 @@ The guest has its own Linux kernel, whose memory is a WebAssembly memory in the 
 - A guest can use the CPUs and the memory it was given in full, and fill the host's disk through a folder that can be written.
 - An executable made with `pocketbox pack` is a program like any other: whoever made it decides what it does on the host. The isolation holds for what runs in the guest.
 
+## What differs by host
+
+The engine keeps the guest in the same way everywhere. What is around the process does not:
+
+- **The outer sandbox is Linux only.** `--sandbox` puts Landlock and `PR_SET_NO_NEW_PRIVS` around pocketbox itself, so that it reaches no more of the host than it needs. Windows and macOS have nothing of the kind, and a run there says so. It stands behind the engine, not in front of it: the guest is held as it is held anywhere, but a defect in the engine reaches further where it is missing.
+- **A shared folder is held open on Linux and macOS, and opened again for each piece of work on Windows.** A handle that stays open there would stop the folder being renamed or deleted, so the server does without one. The folder a box was given can be moved or replaced while the box runs, and what it works on from then on is whatever has that path by that time.
+- **A box in use is closed to every program on Windows, and only to other pocketboxes elsewhere.** The lock is on the file of the box, and Windows holds every program to it, so copying or reading a box that runs fails there outright. On Linux and macOS it is a word among pocketboxes, and a copy taken while a box runs is made: what comes out is a file caught halfway through being written.
+
 ## What was not looked at
 
 - Side channels such as Spectre, between the guest and the process around it
