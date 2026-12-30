@@ -25,15 +25,30 @@ Two Windows hosts, both 11 build 26300 with Defender's real-time scanning on, do
 | Host | Virtualization-based security | Time to a command that does nothing |
 |---|---|---:|
 | Embedder's | running | 3,477 · 6,757 · 14,522 · 22,544 ms |
-| Core Ultra 7 155H laptop | enabled, not running (no Secure Boot in its firmware) | about 1,000 ms, every run |
+| Core Ultra 7 155H laptop | enabled, not running (no Secure Boot in its firmware) | about 1,000 ms, every run, and capped at the time |
 
 On the first, two of about 25 boots never reached readiness and gave up after 69 s, which is the two 30 s gates in `host.rs` and the module load between them. On the second none failed.
 
 Suspected, and not shown: the engine writes its code into pages it takes `PAGE_EXECUTE_READWRITE` (`x64.rs`), and one boot compiles about 8,400 blocks into 3.6 MB of them. Where VBS runs, the host's own kernel is under a hypervisor and every change to a page's permissions goes through its second level of translation, which costs more and varies more than on a host without it. That would fit both the size of the gap and its unevenness, and the slow host's worst boot (22.5 s) is near what the fast one takes with our engine turned off (22 s), as if the translation were being paid for twice.
 
-The scanner is the other half of the guess, and this much of it was measured. On the laptop, writing 400 files of 16 KiB took 3,555 ms in a folder Defender watches and 1,084 ms in one it had been told to leave alone: 3.3 times, with the caches warm. What that lands on here is the cache, where the first boot of a version writes 33 MB of compiled kernel, and a build, which wrote some fourteen thousand files and took 57 minutes on that laptop until the folder was excluded. None of it was measured against readiness itself, so it is a cost of the right shape and not an account of the gap.
+The scanner is the other half of the guess, and this much of it was measured. On the laptop, writing 400 files of 16 KiB took 3,555 ms in a folder Defender watches and 1,084 ms in one it had been told to leave alone: 3.3 times, with the caches warm. What that lands on here is the cache, where the first boot of a version writes 33 MB of compiled kernel, and a build, which wrote some fourteen thousand files. That build took 57 minutes on that laptop, with the folder watched and the machine capped. None of it was measured against readiness itself, so it is a cost of the right shape and not an account of the gap.
 
 What would settle either is one host measured with that suspect turned on and off in turn. For the scanner a folder can be excluded, as above. For VBS nobody has done it: the laptop cannot run VBS without Secure Boot, which is a firmware setting.
+
+## The laptop was capped by a setting
+
+Windows keeps a power mode overlay beside the scheme, at `HKLM\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes` under `ActiveOverlayAcPowerScheme` and its DC twin. It was not at `Best performance`. The scheme's own `PROCTHROTTLEMAX` reads 100% either way, so `powercfg /q <scheme> SUB_PROCESSOR` does not show it, and `powercfg /overlaylist` is refused on build 26300.
+
+Set right, and measured on it:
+
+| | |
+|---|---:|
+| A dependency chain, one thread | 771 million steps a second |
+| The same, all 22 threads | 10,910 million |
+| The same, after 90 s of it | 9,817 million |
+| The whole workspace from nothing, release | 3 m 07 s |
+
+The readiness figures above were taken before that.
 
 ## What was tried
 
