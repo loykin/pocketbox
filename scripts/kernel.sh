@@ -1,10 +1,13 @@
 #!/bin/sh
-# Build the unreleased kernel once, before the Rust build. The resulting
-# unkernel.wasm is portable across all the Rust build hosts.
+# Get the kernel once, before the Rust build: from our release of it, or built with Docker where
+# there is none yet, or with --build. unkernel.wasm is the same on all the Rust build hosts.
 set -eu
 cd "$(dirname "$0")/.."
 cache=${POCKETBOX_CACHE_DIR:-$PWD/target/guest}
 out=$cache/v0.3.0-261229-688b42a/unkernel.wasm
+# The tag whose release has it, see .github/workflows/kernel-release.yml. Other files in the bundle
+# of the same kernel need another name, with -2 at the end.
+release=kernel-7.4-261229-688b42a
 pin=9e8171f9f2754424805ae17fe13daed2afe81dc73897c3671557c44002a974c8
 verify() {
     [ -f "$1" ] || return 1
@@ -19,6 +22,17 @@ verify "$out" "$pin" && exit 0
 if [ -n "${OFFLINE:-}" ]; then
     echo "Missing or mismatched $out in offline mode" >&2
     exit 1
+fi
+trap 'rm -f "$out.tmp"' EXIT
+if [ "${1-}" != --build ]; then
+    url=https://github.com/loykin/pocketbox/releases/download/$release/unkernel.wasm
+    mkdir -p "$(dirname "$out")"
+    if curl -fsSL --proto '=https' --retry 3 "$url" -o "$out.tmp"; then
+        verify "$out.tmp" "$pin" || { echo "Checksum mismatch for $url" >&2; exit 1; }
+        mv "$out.tmp" "$out"
+        exit 0
+    fi
+    echo "No kernel from $url, so it is built with Docker" >&2
 fi
 inputs=$PWD/target/kernel-inputs
 mkdir -p "$inputs" "$(dirname "$out")"
@@ -50,7 +64,6 @@ case $(docker info --format '{{.Architecture}}') in
 esac
 fetch zig.tar.xz "$zig" "https://ziglang.org/download/0.16.0/zig-$arch-linux-0.16.0.tar.xz"
 fetch binaryen.tar.gz "$binaryen" "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/binaryen-version_134.a-$arch-linux.tar.gz"
-trap 'rm -f "$out.tmp"' EXIT
 docker run --rm -v "$inputs:/inputs:ro" -v "$PWD/scripts/kernel:/scripts:ro" \
     debian:sid-slim@sha256:519babd7eb8bea95d110bfcd2c322c1a4ddb453dcba0aec454073917eec5d28a \
     bash -c 'cp -r /scripts /build && exec bash /build/build.sh' >"$out.tmp"

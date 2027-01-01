@@ -25,7 +25,7 @@ scripts/check.sh                     # all of these and more, before a push
 scripts/test-s3.sh WEED              # backups to a real S3 storage, the `weed` of SeaweedFS
 ```
 
-`scripts/kernel.sh` builds the kernel with Docker into `target/guest`, once; `pack.sh` and `check.sh` run it. Another kernel needs new pins in `cache.rs` of the VM library, new places in `patch.rs` (`cargo run -p pocketbox-cpu --example find` helps to find them), new sources in `scripts/release/guest.txt`, and a higher `VERSION` in `paused.rs`.
+`scripts/kernel.sh` gets the kernel into `target/guest`, once, from the release whose tag it names, or builds it with Docker (`--build`, or where there is no release yet); `pack.sh` and `check.sh` run it. Another kernel needs a new tag there, which is pushed once the CI has passed and publishes it (`kernel-release.yml`), new pins in `cache.rs` of the VM library, new places in `patch.rs` (`cargo run -p pocketbox-cpu --example find` helps to find them), new sources in `scripts/release/guest.txt`, and a higher `VERSION` in `paused.rs`.
 
 The CI has no macOS, so run `scripts/check.sh` on a Mac. By hand, tests there use neither the hypervisor (only signed programs get it) nor, in the VM library, our engine, which it does not prefer on its own: `POCKETBOX_JIT=1` is what turns that on, and only that value does. The library's own JIT runs where ours does not.
 

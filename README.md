@@ -269,9 +269,9 @@ POCKETBOX_CACHE_DIR="$PWD/target/guest" UNKERNEL_RS_CACHE_DIR="$PWD/target/guest
 scripts/check.sh     # everything to check before a push
 ```
 
-The first build uses a Linux Docker engine to build [unkernel #411](https://github.com/pithings/unkernel/pull/411) and its matching kwbox from source. It downloads the rest of the guest files and image from the release and verifies the inputs and the finished bundle against pinned SHA-256 digests. Docker is only needed to make the kernel. You can also run `scripts/kernel.sh` on a build machine and copy `target/guest/v0.3.0-261229-688b42a/unkernel.wasm` to the same location here. The executable runs on its own as before. On macOS, `SIGN` names the identity to sign with.
+The first build downloads the kernel, which is built from a commit of [unkernel](https://github.com/pithings/unkernel) that has no release, from a [release](https://github.com/loykin/pocketbox/releases) of ours whose tag begins with `kernel-`, and the Linux image from a release of unkernel. Both are checked against pinned SHA-256 digests. `scripts/kernel.sh --build` makes the same kernel from source with a Linux Docker engine instead, which also happens where there is no release of it yet. The executable runs on its own as before. On macOS, `SIGN` names the identity to sign with.
 
-A release is a tag: pushing `v` and the version in `Cargo.toml` has `.github/workflows/release.yml` build and try the three executables and put them into a draft release, with their hashes, sources and notices. Started by hand, it makes the same files without a release. When the kernel or the image changes, so does `scripts/release/guest.txt`, which lists what is in them.
+A release is a tag: pushing `v` and the version in `Cargo.toml` has `.github/workflows/release.yml` build and try the three executables and put them into a draft release, with their hashes, sources and notices. Started by hand, it makes the same files without a release. The kernel has releases of its own: pushing the tag named in `scripts/kernel.sh` has `.github/workflows/kernel-release.yml` build it and publish it with its source. That is needed only when the kernel changes, and such a release stays, as older commits are built with it. When the kernel or the image changes, so does `scripts/release/guest.txt`, which lists what is in them.
 
 ## Layout
 

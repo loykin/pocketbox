@@ -20,10 +20,20 @@ jobs:
         with:
           path: target/guest/v0.3.0-261229-688b42a/unkernel.wasm
           key: smp-${{ hashFiles('scripts/kernel.sh', 'scripts/kernel/*') }}
-      - run: scripts/kernel.sh
+      # Not from our release, so that this also says whether the source still makes the same file.
+      - run: scripts/kernel.sh --build
+      - name: Say where its source is
+        run: |
+          cat > target/guest/v0.3.0-261229-688b42a/SOURCE.txt <<EOF
+          unkernel.wasm has Linux (GPL-2.0-only), BusyBox (GPL-2.0-only) and unkernel (GPL-2.0-or-later).
+          scripts/release/sources.sh fetches their source, and scripts/kernel.sh builds it, both at
+          https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA
+          EOF
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kernel
-          path: target/guest/v0.3.0-261229-688b42a/unkernel.wasm
+          path: |
+            target/guest/v0.3.0-261229-688b42a/unkernel.wasm
+            target/guest/v0.3.0-261229-688b42a/SOURCE.txt
           if-no-files-found: error
           retention-days: 1

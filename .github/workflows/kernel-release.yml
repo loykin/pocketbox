@@ -1,0 +1,80 @@
+name: Kernel release
+
+# A tag with the name in scripts/kernel.sh builds the kernel and publishes it with its source, and
+# kernel.sh gets it from there. One is needed when the kernel changes, not for each version of
+# pocketbox. A release stays as it is: older commits are built with it.
+on:
+  push:
+    tags: ["kernel-*"]
+
+concurrency:
+  group: kernel-release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Compare the tag with the kernel
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(sed -n 's/^release=//p' scripts/kernel.sh)
+          if [ "$GITHUB_REF_NAME" != "$release" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, scripts/kernel.sh has $release"
+            exit 1
+          fi
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "::error::there is a release $GITHUB_REF_NAME already"
+            exit 1
+          fi
+
+  # Built here, not taken from a cache, and only the digest in kernel.sh passes.
+  kernel:
+    needs: check
+    uses: ./.github/workflows/kernel.yml
+
+  sources:
+    needs: check
+    uses: ./.github/workflows/sources.yml
+
+  release:
+    name: Publish the kernel
+    needs: [kernel, sources]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: release
+          pattern: "{kernel,notices,sources}"
+          merge-multiple: true
+      - name: Publish it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd release
+          files=(unkernel.wasm pocketbox-sources.tar pocketbox-notices.txt)
+          sha256sum "${files[@]}" | tee SHA256SUMS
+          cat > ../notes.md <<'EOF'
+          The Linux kernel for building pocketbox, which `scripts/kernel.sh` gets from here. To use pocketbox, take the executable of another release: it has the kernel inside.
+
+          `unkernel.wasm` has Linux (GPL-2.0-only) with the changes and the emulator of unkernel (GPL-2.0-or-later), BusyBox (GPL-2.0-only) and the tools of unkernel (GPL-2.0-or-later). `pocketbox-sources.tar` has their source and how to build it, `pocketbox-notices.txt` the licences. Both also cover the rest of the pocketbox executables. Pass both on with it.
+          EOF
+          # A prerelease is never the latest release, which is for those who use pocketbox.
+          gh release create "$GITHUB_REF_NAME" --prerelease --verify-tag \
+            --title "Kernel ${GITHUB_REF_NAME#kernel-}" --notes-file ../notes.md -- \
+            "${files[@]}" SHA256SUMS
