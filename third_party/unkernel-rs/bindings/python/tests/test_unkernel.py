@@ -350,3 +350,35 @@ def test_snapshot_branch_preserves_parent_allow_hosts():
         and e.get("decision") == "deny_allowlist"
         for e in tls_events
     ), f"expected parent allow_hosts on vmi_tls-overridden branch, got: {tls_events}"
+
+
+def test_vm_fork_and_kwsnap_roundtrip(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "hello.txt").write_text("line1\nline2\n")
+
+    with unkernel_rs.Vm(offline=True) as parent:
+        assert parent.shell("echo base-py > /tmp/state.txt").ok
+
+        with parent.fork() as child1, parent.fork() as child2:
+            assert child1.shell("cat /tmp/state.txt").stdout_text.strip() == "base-py"
+            assert child1.shell("echo child-py > /tmp/state.txt").ok
+            rng1 = child1.shell("head -c 32 /dev/urandom | sha256sum").stdout_text.strip()
+            rng2 = child2.shell("head -c 32 /dev/urandom | sha256sum").stdout_text.strip()
+            assert rng1 != rng2, "forked VMs must not share guest /dev/urandom output"
+
+        assert parent.shell("cat /tmp/state.txt").stdout_text.strip() == "base-py"
+
+        kwsnap_path = tmp_path / "live.kwsnap"
+        snap = parent.ram_snapshot()
+        assert snap.cpus == 1
+        snap.save_kwsnap(str(kwsnap_path))
+
+    assert kwsnap_path.read_bytes().startswith(b"KWSNAP1\n")
+    reloaded = unkernel_rs.RamSnapshot.load(str(kwsnap_path))
+    with reloaded.restore(mounts=[f"{work}:/work:cow"]) as restored:
+        assert restored.shell("cat /tmp/state.txt").stdout_text.strip() == "base-py"
+        assert restored.shell("printf 'line1\\nline2-edited\\n' > /work/hello.txt").ok
+        patch = restored.workspace_diff_unified("/work")
+        assert "--- a/hello.txt" in patch
+        assert "-line2\n+line2-edited" in patch

@@ -2,9 +2,9 @@
 
 ## unkernel-rs (in this repository)
 
-`third_party/unkernel-rs` is [unkernel-rs](https://github.com/NJannasch/unkernel-rs) v0.15.0, commit `2fdcc590e7ec3f4ac746c2a00c7296f3d6ece9e9`, Copyright (c) 2026 Nils Jannasch, MIT OR Apache-2.0 (its `LICENSE-MIT` and `LICENSE-APACHE`).
+`third_party/unkernel-rs` is [unkernel-rs](https://github.com/NJannasch/unkernel-rs) v0.18.0, commit `29484d9237f3bfea6ebe07a315c52d612d09da4b`, Copyright (c) 2026 Nils Jannasch, MIT OR Apache-2.0 (its `LICENSE-MIT` and `LICENSE-APACHE`).
 
-Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and without its `Cargo.lock`:
+Changed there, in what is listed here only (compare with that commit), and without its `Cargo.lock`, `skills`, `llms.txt` and `pkgjail.yaml`, and what is for phones or its web site: `bindings/uniffi`, `examples/android-app`, `examples/android-kotlin`, `docs`, `book.toml`, `assets/demo.gif` and the workflows `pages.yml` and `uniffi-ci.yml`:
 
 - `host.rs`, `monitor.rs`, `cache.rs`: calls to `pocketbox-cpu`
 - `embedded.rs`, `cache.rs`, `host.rs`: a guest the program carries itself, with a kernel for any processor the engine runs on
@@ -15,6 +15,7 @@ Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and w
 - `kwtty.rs`, `host.rs`: command output as it arrives
 - `kwtty.rs`, `vsock.rs`: retry a refused connection as soon as the guest signals that kwtty is listening
 - `cache.rs`: use the locally built SMP kernel and keep the release pins for distro images
+- `cache.rs`: no warning about a kernel without `atomic.fence`, as ours makes its barriers of an atomic store and load instead
 - `host.rs`: accept the kernel's two IRQ_SYNC progress notifications
 - `host.rs`: reuse finished fork workers within one VM through `pocketbox-cpu`, retaining the worker limit and sandbox
 - `fs9p.rs`: no links that lead out of a shared folder by another link or by a move
@@ -25,8 +26,9 @@ Changed there, in `src/` and `Cargo.toml` only (compare with that commit), and w
 - `host.rs`: shutdown without waiting for the guest's init
 - `host.rs`, `host/frozen.rs`, `vsock.rs`, `vsock/saved.rs`, `fs9p.rs`, `fs9p/saved.rs`, `limits.rs`, `lib.rs`: a guest stands still where its memory was taken, and goes on elsewhere with its connections and mounts
 - `host.rs`: where there is no Landlock, the sandbox says so instead of naming a setting there is none of
-- `fs9p.rs`, `fs9p/fids.rs`: a guest can hold as many files of a shared folder as it has room for, where it was 512, after which it could open no more
+- `fs9p.rs`, `fs9p/fids.rs`: a guest can hold as many files of a shared folder as it has room for, where it is 8192 there
 - `oci.rs`: hands out an image's layers and config as they are, fetches anew on request, and says which processor or compression it cannot take
+- `bindings/python/src/lib.rs`: the field for the second disk
 - `tests/integration.rs`: the test of `vsock_listen` reads up to the guest's end before it closes, without which it failed at times
 - `Cargo.toml`: the dependency, no profile, which belongs to the workspace, and a feature for its command, so that others do not build what only that needs
 

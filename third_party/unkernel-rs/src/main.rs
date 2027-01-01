@@ -1,22 +1,22 @@
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unkernel_rs::cache::{
-    DEFAULT_UNKERNEL_VERSION, KernelCacheMode, default_cache_dir, list_cached_distro_images,
-    prepare_artifacts_for_cpus,
+    CacheClearOptions, CacheKind, DEFAULT_UNKERNEL_VERSION, KernelCacheMode, clear_cache,
+    default_cache_dir, inspect_cache, list_cached_distro_images, prepare_artifacts_for_cpus,
 };
 use unkernel_rs::{
     ApprovalDecision, AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig, RamSnapshot,
     RestoreOptions, StepMeta, SwitchAttachment, TimelineConfig, TimelineRecorder, VirtualSwitch,
     Vm, VmConfig, VmSnapshot, open_audit_file, peak_rss_mib, terminal_approval_callback,
 };
-use wasmtime::{Config, Engine, Result, bail};
+use wasmtime::{Result, bail};
 
 const MAX_STDIN_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SERVE_WORKERS: usize = 32;
@@ -242,6 +242,10 @@ struct CommonVmArgs {
     /// Maximum disk usage (MiB) for .ukram snapshots retained in --timeline
     #[arg(long, default_value_t = 64)]
     timeline_max_mb: u64,
+
+    /// Restore directly from a saved live-RAM checkpoint (.ukram or upstream KWSNAP1) instead of cold booting
+    #[arg(long)]
+    from: Option<PathBuf>,
 }
 
 impl CommonVmArgs {
@@ -410,11 +414,100 @@ enum Commands {
         vm: CommonVmArgs,
     },
 
-    /// List locally cached distro images
+    /// List (or clear) locally cached distro and OCI images
     Images {
         /// Override the unkernel-rs artifact cache directory
         #[arg(long)]
         cache_dir: Option<PathBuf>,
+
+        /// Clear cached downloaded distro and OCI images
+        #[arg(long)]
+        clear: bool,
+
+        /// Preview files that would be removed without deleting anything (use with --clear)
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Emit output as JSON (use with --clear)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect or clear the local artifact cache (distro images, OCI layers, kernel bundles, compiled .cwasm)
+    Cache {
+        #[command(subcommand)]
+        action: CacheAction,
+    },
+
+    /// Check host environment, artifact cache, and Landlock sandbox readiness
+    Doctor {
+        /// Override the unkernel-rs artifact cache directory
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+
+        /// Emit readiness report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Boot a VM, optionally run a warm-up setup command, and save a live-RAM checkpoint (.ukram or KWSNAP1)
+    Checkpoint {
+        #[command(flatten)]
+        vm: CommonVmArgs,
+
+        /// Destination snapshot path (`.kwsnap` selects KWSNAP1 automatically unless overridden)
+        #[arg(short = 'o', long = "output")]
+        output: PathBuf,
+
+        /// Write upstream Node `unkernel` / `wasmkernel` `KWSNAP1` format
+        #[arg(long)]
+        kwsnap: bool,
+
+        /// Write uncompressed checksummed `UKRM3` `.ukram` for fastest local restore
+        #[arg(long, conflicts_with = "kwsnap")]
+        uncompressed: bool,
+
+        /// Guest user name or UID for optional setup command (default: "user")
+        #[arg(short = 'u', long)]
+        user: Option<String>,
+
+        /// Guest working directory for optional setup command
+        #[arg(short = 'w', long)]
+        cwd: Option<String>,
+
+        /// Pipe host stdin into the optional setup command
+        #[arg(long)]
+        stdin: bool,
+
+        /// Setup command timeout in milliseconds
+        #[arg(long, default_value_t = 120_000)]
+        timeout_ms: u64,
+
+        /// Emit checkpoint telemetry as JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Optional warm-up command to run before taking the RAM checkpoint (pass after `--`)
+        #[arg(trailing_var_arg = true)]
+        cmd: Vec<String>,
+    },
+
+    /// Restore a live-RAM checkpoint and bridge host stdin/stdout directly to a pre-warmed guest vsock or loopback TCP port
+    Join {
+        #[command(flatten)]
+        vm: CommonVmArgs,
+
+        /// Guest vsock port (or guest 127.0.0.1 TCP port when --tcp is set)
+        #[arg(long)]
+        port: u32,
+
+        /// Connect to guest loopback 127.0.0.1:<port> via kwtty instead of raw vsock
+        #[arg(long)]
+        tcp: bool,
+
+        /// Connection timeout in milliseconds
+        #[arg(long, default_value_t = 5_000)]
+        timeout_ms: u64,
     },
 
     /// Boot a disposable Linux VM, execute a command, and exit with its status code
@@ -582,6 +675,55 @@ enum Commands {
 }
 
 #[derive(Subcommand, Debug)]
+enum CacheAction {
+    /// Show disk usage of cached distro images, OCI layers, kernel bundles, and compiled .cwasm files
+    Status {
+        /// Override the unkernel-rs artifact cache directory
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+
+        /// Emit cache status as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Clear cached downloaded images (distro + OCI by default) or all re-downloadable artifacts
+    Clear {
+        /// Override the unkernel-rs artifact cache directory
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+
+        /// Clear cached distro images (.erofs, .ext4, freebsd-minimal.uzip)
+        #[arg(long)]
+        distro: bool,
+
+        /// Clear cached OCI/Docker image blobs and recipes (oci-v2/)
+        #[arg(long)]
+        oci: bool,
+
+        /// Clear cached kernel Wasm bundles (unkernel.wasm, freebsd.wasm)
+        #[arg(long)]
+        kernel: bool,
+
+        /// Clear compiled Wasmtime machine-code caches (.cwasm)
+        #[arg(long)]
+        cwasm: bool,
+
+        /// Clear all managed cache buckets (distro, oci, kernel, and cwasm; preserves snapshots/)
+        #[arg(long)]
+        all: bool,
+
+        /// Preview files that would be removed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Emit clear report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum ReplayAction {
     /// List recorded timeline steps and current disk usage vs budget
     List,
@@ -646,6 +788,8 @@ struct ServeRequest {
     procs: bool,
     #[serde(default)]
     diff: Option<String>,
+    #[serde(default)]
+    unified: bool,
     #[serde(default)]
     discard: Option<String>,
     #[serde(default)]
@@ -721,7 +865,80 @@ fn run() -> Result<i32> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Fetch { vm } => cmd_fetch(vm),
-        Commands::Images { cache_dir } => cmd_images(cache_dir),
+        Commands::Images {
+            cache_dir,
+            clear,
+            dry_run,
+            json,
+        } => {
+            if clear {
+                let mut opts = CacheClearOptions::images_only();
+                opts.dry_run = dry_run;
+                cmd_cache_clear(cache_dir, opts, json)
+            } else {
+                cmd_images(cache_dir)
+            }
+        }
+        Commands::Cache { action } => match action {
+            CacheAction::Status { cache_dir, json } => cmd_cache_status(cache_dir, json),
+            CacheAction::Clear {
+                cache_dir,
+                distro,
+                oci,
+                kernel,
+                cwasm,
+                all,
+                dry_run,
+                json,
+            } => {
+                let any_explicit = distro || oci || kernel || cwasm;
+                let mut opts = if all {
+                    CacheClearOptions::all()
+                } else if any_explicit {
+                    CacheClearOptions {
+                        distro,
+                        oci,
+                        kernel,
+                        cwasm,
+                        dry_run,
+                    }
+                } else {
+                    CacheClearOptions::images_only()
+                };
+                opts.dry_run = dry_run;
+                cmd_cache_clear(cache_dir, opts, json)
+            }
+        },
+        Commands::Doctor { cache_dir, json } => cmd_doctor(cache_dir, json),
+        Commands::Checkpoint {
+            vm,
+            output,
+            kwsnap,
+            uncompressed,
+            user,
+            cwd,
+            stdin,
+            timeout_ms,
+            json,
+            cmd,
+        } => cmd_checkpoint(
+            vm,
+            output,
+            kwsnap,
+            uncompressed,
+            user,
+            cwd,
+            stdin,
+            timeout_ms,
+            json,
+            cmd,
+        ),
+        Commands::Join {
+            vm,
+            port,
+            tcp,
+            timeout_ms,
+        } => cmd_join(vm, port, tcp, timeout_ms),
         Commands::Exec {
             vm,
             user,
@@ -772,12 +989,7 @@ fn run() -> Result<i32> {
 }
 
 fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
-    let mut wt_cfg = Config::new();
-    wt_cfg.wasm_threads(true);
-    wt_cfg.shared_memory(true);
-    wt_cfg.wasm_simd(true);
-    wt_cfg.epoch_interruption(true);
-    let engine = Engine::new(&wt_cfg)?;
+    let engine = unkernel_rs::host::shared_engine()?;
 
     let cache_root = args.cache_dir.clone().unwrap_or_else(default_cache_dir);
     let distro = if args.distro == "none" {
@@ -849,6 +1061,366 @@ fn cmd_images(cache_dir: Option<PathBuf>) -> Result<i32> {
     Ok(0)
 }
 
+fn cmd_cache_status(cache_dir: Option<PathBuf>, json: bool) -> Result<i32> {
+    let cache_root = cache_dir.unwrap_or_else(default_cache_dir);
+    let entries = inspect_cache(&cache_root)?;
+    let mut counts: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
+    for k in ["distro", "oci", "kernel", "cwasm"] {
+        counts.insert(k, (0, 0));
+    }
+    let mut total_bytes = 0u64;
+    for entry in &entries {
+        let key = match entry.kind {
+            CacheKind::Distro => "distro",
+            CacheKind::Oci => "oci",
+            CacheKind::Kernel => "kernel",
+            CacheKind::Cwasm => "cwasm",
+        };
+        let slot = counts.entry(key).or_insert((0, 0));
+        slot.0 += 1;
+        slot.1 = slot.1.saturating_add(entry.size_bytes);
+        total_bytes = total_bytes.saturating_add(entry.size_bytes);
+    }
+
+    let mut out = io::stdout().lock();
+    if json {
+        let payload = serde_json::json!({
+            "cache_dir": cache_root.display().to_string(),
+            "total_files": entries.len(),
+            "total_bytes": total_bytes,
+            "categories": counts.iter().map(|(k, (n, b))| {
+                (*k, serde_json::json!({ "files": n, "bytes": b }))
+            }).collect::<BTreeMap<_, _>>(),
+            "entries": entries,
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&payload)?)?;
+        return Ok(0);
+    }
+
+    writeln!(out, "Cache directory {}", cache_root.display())?;
+    writeln!(
+        out,
+        "\n{:<10} {:>8} {:>12}",
+        "CATEGORY", "FILES", "SIZE (MiB)"
+    )?;
+    for k in ["distro", "oci", "kernel", "cwasm"] {
+        let (n, b) = counts[k];
+        writeln!(out, "{k:<10} {n:>8} {:>12.2}", b as f64 / 1_048_576.0)?;
+    }
+    writeln!(
+        out,
+        "{:<10} {:>8} {:>12.2}",
+        "total",
+        entries.len(),
+        total_bytes as f64 / 1_048_576.0
+    )?;
+    Ok(0)
+}
+
+fn cmd_cache_clear(cache_dir: Option<PathBuf>, opts: CacheClearOptions, json: bool) -> Result<i32> {
+    let cache_root = cache_dir.unwrap_or_else(default_cache_dir);
+    let report = clear_cache(&cache_root, opts)?;
+    let mut out = io::stdout().lock();
+    if json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+        return Ok(0);
+    }
+
+    let verb = if report.dry_run {
+        "Would remove"
+    } else {
+        "Removed"
+    };
+    let freed_mib = report.freed_bytes as f64 / 1_048_576.0;
+    writeln!(
+        out,
+        "{verb} {} file(s) ({freed_mib:.2} MiB) from {}",
+        report.removed_files,
+        report.cache_dir.display()
+    )?;
+    if report.dry_run {
+        for entry in &report.entries {
+            writeln!(
+                out,
+                "  [{:?}] {:.2} MiB  {}",
+                entry.kind,
+                entry.size_bytes as f64 / 1_048_576.0,
+                entry.path.display()
+            )?;
+        }
+    }
+    Ok(0)
+}
+
+fn boot_or_restore(vm_args: &CommonVmArgs, cfg: VmConfig) -> Result<Vm> {
+    if let Some(ref from_path) = vm_args.from {
+        let snap = RamSnapshot::load_with_config(from_path, &cfg)?;
+        let mut opts = RestoreOptions::new()
+            .net(cfg.net)
+            .monitor(cfg.monitor)
+            .mounts(cfg.mounts)
+            .offline(cfg.offline);
+        if let Some(t) = cfg.vm_timeout {
+            opts = opts.vm_timeout(t);
+        }
+        snap.restore_with_options(opts)
+    } else {
+        Vm::boot(cfg)
+    }
+}
+
+fn set_snapshot_mode_0600(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_checkpoint(
+    vm_args: CommonVmArgs,
+    output: PathBuf,
+    kwsnap: bool,
+    uncompressed: bool,
+    user: Option<String>,
+    cwd: Option<String>,
+    read_stdin: bool,
+    timeout_ms: u64,
+    json: bool,
+    cmd: Vec<String>,
+) -> Result<i32> {
+    let stdin_bytes = if read_stdin {
+        let mut buf = Vec::new();
+        io::stdin().read_to_end(&mut buf)?;
+        Some(buf)
+    } else {
+        None
+    };
+
+    let cfg = vm_args.to_vm_config()?;
+    let vm = boot_or_restore(&vm_args, cfg)?;
+
+    if !cmd.is_empty() {
+        let mut opts = ExecOptions::new(&cmd[0], &cmd[1..]);
+        opts.user = user;
+        opts.cwd = cwd;
+        opts.stdin = stdin_bytes;
+        opts.timeout_ms = Some(timeout_ms);
+        let res = vm.exec(&opts)?;
+        if !json {
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(&res.stdout);
+            let _ = err.write_all(&res.stderr);
+            let _ = err.flush();
+        }
+        if res.exit_code != Some(0) {
+            vm.shutdown();
+            bail!(
+                "checkpoint setup command failed (exit={:?}, signal={:?})",
+                res.exit_code,
+                res.signal
+            );
+        }
+    }
+
+    let t_snap = Instant::now();
+    let snap = vm.ram_snapshot()?;
+    let snap_ms = t_snap.elapsed().as_millis() as u64;
+    let use_kwsnap = kwsnap
+        || (!uncompressed
+            && output
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("kwsnap")));
+    if use_kwsnap {
+        snap.save_kwsnap(&output)?;
+    } else if uncompressed {
+        snap.save_uncompressed(&output)?;
+    } else {
+        snap.save(&output)?;
+    }
+    set_snapshot_mode_0600(&output);
+    let file_bytes = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+    let format = if use_kwsnap {
+        "kwsnap1"
+    } else if uncompressed {
+        "ukrm3"
+    } else {
+        "ukram"
+    };
+    let saved_bytes = snap.saved_bytes();
+    let memory_bytes = snap.memory_bytes;
+    let cpus = snap.cpus();
+    vm.shutdown();
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "output": output.display().to_string(),
+                "format": format,
+                "file_bytes": file_bytes,
+                "saved_ram_bytes": saved_bytes,
+                "memory_bytes": memory_bytes,
+                "cpus": cpus,
+                "capture_ms": snap_ms,
+            }))?
+        );
+    } else {
+        eprintln!(
+            "Saved {format} checkpoint {} ({:.2} MiB on disk, {:.2} MiB non-free RAM, {} vCPU, {} ms)",
+            output.display(),
+            file_bytes as f64 / (1024.0 * 1024.0),
+            saved_bytes as f64 / (1024.0 * 1024.0),
+            cpus,
+            snap_ms,
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_join(vm_args: CommonVmArgs, port: u32, tcp: bool, timeout_ms: u64) -> Result<i32> {
+    if vm_args.from.is_none() {
+        bail!("`join` requires `--from <CHECKPOINT>`");
+    }
+    let cfg = vm_args.to_vm_config()?;
+    let vm = boot_or_restore(&vm_args, cfg)?;
+    let timeout = Duration::from_millis(timeout_ms);
+    let stream = if tcp {
+        let port16 = u16::try_from(port)
+            .map_err(|_| wasmtime::format_err!("TCP port {port} out of range (1..=65535)"))?;
+        vm.connect_guest_tcp(port16, timeout)?
+    } else {
+        vm.vsock_connect(port, timeout)?
+    };
+    let stream = Arc::new(stream);
+    let tx_stream = Arc::clone(&stream);
+    let writer = std::thread::Builder::new()
+        .name("unkernel-join-stdin".into())
+        .spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if tx_stream.write_all_deadline(&buf[..n], None).is_err() {
+                    break;
+                }
+            }
+            tx_stream.shutdown_write();
+        })?;
+
+    let mut stdout = io::stdout().lock();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read_chunk(&mut buf, None) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                stdout.write_all(&buf[..n])?;
+                stdout.flush()?;
+            }
+        }
+    }
+    drop(stream);
+    vm.shutdown();
+    let _ = writer.join();
+    Ok(0)
+}
+
+fn cmd_doctor(cache_dir: Option<PathBuf>, json: bool) -> Result<i32> {
+    let cache_root = cache_dir.unwrap_or_else(default_cache_dir);
+    let ver_dir = cache_root.join(format!("v{DEFAULT_UNKERNEL_VERSION}"));
+    let bundle_cached = ver_dir.join("unkernel.wasm").is_file();
+    let alpine_cached = ver_dir.join("alpine.erofs").is_file();
+    let debian_cached = ver_dir.join("debian.erofs").is_file();
+    let cwasm_count = std::fs::read_dir(&ver_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s == "cwasm")
+        })
+        .count();
+    let landlock_abi = unkernel_rs::sandbox::probe_landlock_abi();
+    let ready_offline = bundle_cached && alpine_cached;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "unkernel_version": DEFAULT_UNKERNEL_VERSION,
+                "cache_dir": cache_root.display().to_string(),
+                "bundle_cached": bundle_cached,
+                "alpine_cached": alpine_cached,
+                "debian_cached": debian_cached,
+                "cwasm_cached_count": cwasm_count,
+                "ready_offline": ready_offline,
+                "landlock_abi": landlock_abi,
+                "landlock_net_isolation": landlock_abi.is_some_and(|a| a >= 4),
+            }))?
+        );
+    } else {
+        println!(
+            "unkernel-rs v{} ({}/{})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        println!("  Pinned kernel:    v{DEFAULT_UNKERNEL_VERSION}");
+        println!("  Cache directory:  {}", cache_root.display());
+        println!(
+            "  unkernel.wasm:    {}",
+            if bundle_cached {
+                "cached"
+            } else {
+                "not cached (run `unkernel-rs fetch`)"
+            }
+        );
+        println!(
+            "  alpine.erofs:     {}",
+            if alpine_cached {
+                "cached"
+            } else {
+                "not cached"
+            }
+        );
+        println!(
+            "  debian.erofs:     {}",
+            if debian_cached {
+                "cached"
+            } else {
+                "not cached"
+            }
+        );
+        println!("  AOT .cwasm files: {cwasm_count}");
+        match landlock_abi {
+            Some(abi) if abi >= 4 => {
+                println!("  Linux Landlock:   ABI v{abi} (FS + TCP isolation ready)")
+            }
+            Some(abi) => println!(
+                "  Linux Landlock:   ABI v{abi} (FS isolation ready; ABI v4+ needed for TCP)"
+            ),
+            None => println!(
+                "  Linux Landlock:   unavailable (using Wasmtime memory/capability isolation)"
+            ),
+        }
+    }
+    Ok(0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_exec(
     vm_args: CommonVmArgs,
@@ -879,7 +1451,7 @@ fn cmd_exec(
     };
 
     let cfg = vm_args.to_vm_config()?;
-    let vm = Vm::boot(cfg)?;
+    let vm = boot_or_restore(&vm_args, cfg)?;
 
     let mut exec_opts = ExecOptions::new(&cmd[0], &cmd[1..]);
     exec_opts.user = user;
@@ -893,6 +1465,17 @@ fn cmd_exec(
     let jit = vm.jit_stats();
     let sb = vm.sandbox_status().clone();
     let cow_diffs = vm.diff_all_workspaces();
+    let cow_patches: BTreeMap<String, String> = if show_diff {
+        cow_diffs
+            .iter()
+            .filter_map(|d| {
+                let p = vm.workspace_diff_unified(&d.guest_path).ok()?;
+                (!p.is_empty()).then(|| (d.guest_path.clone(), p))
+            })
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
     let code = res
         .exit_code
         .unwrap_or_else(|| res.signal.map(|s| 128 + s).unwrap_or(1));
@@ -915,6 +1498,7 @@ fn cmd_exec(
             "timings": timings,
             "jit": jit,
             "workspace_diffs": cow_diffs,
+            "workspace_patches": cow_patches,
             "committed": committed,
             "sandbox": {
                 "enabled": sb.enabled,
@@ -950,6 +1534,9 @@ fn cmd_exec(
                 }
                 for p in &d.deleted {
                     let _ = writeln!(err, "  - {p}");
+                }
+                if let Some(patch) = cow_patches.get(&d.guest_path) {
+                    let _ = write!(err, "{patch}");
                 }
             }
         }
@@ -1101,7 +1688,7 @@ fn cmd_wrap_mcp(
     cmd: Vec<String>,
 ) -> Result<i32> {
     let cfg = vm_args.to_vm_config()?;
-    let vm = Vm::boot(cfg)?;
+    let vm = boot_or_restore(&vm_args, cfg)?;
 
     if let Some(setup_cmd) = setup {
         let mut s_opts = ExecOptions::shell(setup_cmd);
@@ -1141,13 +1728,22 @@ fn cmd_wrap_mcp(
 
 fn cmd_shell(vm_args: CommonVmArgs, user: Option<String>, cwd: Option<String>) -> Result<i32> {
     let cfg = vm_args.to_vm_config()?;
-    let vm = Vm::boot(cfg)?;
-    let (cols, rows) = terminal_size();
+    let vm = boot_or_restore(&vm_args, cfg)?;
 
-    #[cfg(any(unix, windows))]
-    let _raw = RawModeGuard::enter();
+    let code = if !io::stdin().is_terminal() {
+        let mut opts = ExecOptions::new("sh", ["-s"]);
+        opts.user = user;
+        opts.cwd = cwd;
+        opts.timeout_ms = None;
+        vm.run_stdio_pipes(&opts)?
+    } else {
+        let (cols, rows) = terminal_size();
 
-    let code = vm.interactive_pty(cols, rows, user.as_deref(), cwd.as_deref(), None, &[])?;
+        #[cfg(any(unix, windows))]
+        let _raw = RawModeGuard::enter();
+
+        vm.interactive_pty(cols, rows, user.as_deref(), cwd.as_deref(), None, &[])?
+    };
     vm.shutdown();
     Ok(code)
 }
@@ -1164,7 +1760,7 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
     let out = Arc::new(Mutex::new(io::stdout()));
     let ready_gate = Arc::new(AtomicBool::new(false));
     let cfg = vm_args.to_vm_config_with_serve_out(Some(out.clone()), Some(ready_gate.clone()))?;
-    let mut vm = Arc::new(Vm::boot(cfg)?);
+    let mut vm = Arc::new(boot_or_restore(&vm_args, cfg)?);
     let vm_gen = Arc::new(AtomicU64::new(0));
     let mut snapshots: HashMap<String, VmSnapshot> = HashMap::new();
     let timeline = if let Some(ref tl_dir) = vm_args.timeline {
@@ -1310,18 +1906,38 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
         }
         if let Some(guest_path) = req.diff {
             let resp = if guest_path == "*" || guest_path.is_empty() {
-                serde_json::json!({
+                let diffs = vm.diff_all_workspaces();
+                let mut payload = serde_json::json!({
                     "id": req.id,
                     "ok": true,
-                    "diffs": vm.diff_all_workspaces(),
-                })
+                    "diffs": diffs,
+                });
+                if req.unified {
+                    let patches: BTreeMap<String, String> = diffs
+                        .iter()
+                        .filter_map(|d| {
+                            let p = vm.workspace_diff_unified(&d.guest_path).ok()?;
+                            (!p.is_empty()).then(|| (d.guest_path.clone(), p))
+                        })
+                        .collect();
+                    payload["patches"] = serde_json::json!(patches);
+                }
+                payload
             } else {
                 match vm.workspace_diff(&guest_path) {
-                    Ok(diff) => serde_json::json!({
-                        "id": req.id,
-                        "ok": true,
-                        "diff": diff,
-                    }),
+                    Ok(diff) => {
+                        let mut payload = serde_json::json!({
+                            "id": req.id,
+                            "ok": true,
+                            "diff": diff,
+                        });
+                        if req.unified
+                            && let Ok(patch) = vm.workspace_diff_unified(&guest_path)
+                        {
+                            payload["patch"] = serde_json::json!(patch);
+                        }
+                        payload
+                    }
                     Err(e) => serde_json::json!({
                         "id": req.id,
                         "ok": false,
@@ -3119,5 +3735,64 @@ mod tests {
             }
             _ => panic!("expected Serve"),
         }
+    }
+
+    #[test]
+    fn parses_checkpoint_join_doctor_and_from_flags() {
+        let cli = Cli::parse_from([
+            "unkernel-rs",
+            "checkpoint",
+            "-o",
+            "/tmp/warm.kwsnap",
+            "--",
+            "sh",
+            "-c",
+            "echo ready > /tmp/ok",
+        ]);
+        match cli.command {
+            Commands::Checkpoint { output, cmd, .. } => {
+                assert_eq!(output, PathBuf::from("/tmp/warm.kwsnap"));
+                assert_eq!(cmd, vec!["sh", "-c", "echo ready > /tmp/ok"]);
+            }
+            _ => panic!("expected Checkpoint"),
+        }
+
+        let cli2 = Cli::parse_from([
+            "unkernel-rs",
+            "exec",
+            "--from",
+            "/tmp/warm.kwsnap",
+            "--",
+            "cat",
+            "/tmp/ok",
+        ]);
+        match cli2.command {
+            Commands::Exec { vm, cmd, .. } => {
+                assert_eq!(vm.from, Some(PathBuf::from("/tmp/warm.kwsnap")));
+                assert_eq!(cmd, vec!["cat", "/tmp/ok"]);
+            }
+            _ => panic!("expected Exec"),
+        }
+
+        let cli3 = Cli::parse_from([
+            "unkernel-rs",
+            "join",
+            "--from",
+            "/tmp/warm.ukram",
+            "--port",
+            "900",
+            "--tcp",
+        ]);
+        match cli3.command {
+            Commands::Join { vm, port, tcp, .. } => {
+                assert_eq!(vm.from, Some(PathBuf::from("/tmp/warm.ukram")));
+                assert_eq!(port, 900);
+                assert!(tcp);
+            }
+            _ => panic!("expected Join"),
+        }
+
+        let cli4 = Cli::parse_from(["unkernel-rs", "doctor", "--json"]);
+        assert!(matches!(cli4.command, Commands::Doctor { json: true, .. }));
     }
 }

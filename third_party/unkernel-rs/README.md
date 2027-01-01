@@ -2,17 +2,27 @@
 
 [![Crates.io](https://img.shields.io/crates/v/unkernel-rs.svg)](https://crates.io/crates/unkernel-rs)
 [![PyPI](https://img.shields.io/pypi/v/unkernel-rs.svg)](https://pypi.org/project/unkernel-rs/)
+[![Docs](https://img.shields.io/badge/docs-github%20pages-2563eb)](https://njannasch.github.io/unkernel-rs/)
 [![Docs.rs](https://docs.rs/unkernel-rs/badge.svg)](https://docs.rs/unkernel-rs)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE-MIT)
+[![Blog](https://img.shields.io/badge/deep%20dive-njannasch.dev-10b981)](https://njannasch.dev/blog/linux-vm-in-pip-install-unkernel-rs/)
 
-**Embeddable Linux 7.x micro-VMs for Python, Rust, CLI, and AI Agents (MCP)** — hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) directly on **`wasmtime`** across **Linux, macOS, and Windows** with **zero Docker, zero KVM, zero WSL2, zero Node.js, and zero root**.
+**Embeddable Linux 7.x micro-VMs for Python, Rust, CLI, and AI Agents (MCP)** — hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) directly on **`wasmtime`** across **Linux, macOS, Windows, and Android (experimental)** with **zero Docker, zero KVM, zero WSL2, zero Node.js, and zero root**.
 
 Boot a disposable Linux VM in **~185 ms** (**~51 MiB RAM**), mount your repo in draft mode (`:cow`), pull Docker images without a daemon, wrap untrusted MCP servers, or freeze the entire guest OS before `.env` leaves disk.
+
+> **Air-gapped by default:** Every VM boots with **no outbound network access** until you explicitly enable networking — pass `--net` (or `--allow-host <domain>`) in the CLI, `net=True` (or `allow_hosts=[...]`) in Python, or `NetConfig` in Rust.
+
+Engineering write-ups: [Linux VM in `pip install`](https://njannasch.dev/blog/linux-vm-in-pip-install-unkernel-rs/) · [Quickstart Snippet](https://njannasch.dev/snippets/unkernel-rs-quickstart/) · [Linux AI Agent Sandboxing Guide](https://njannasch.dev/guides/sandboxing-ai-agents-linux/).
+
+Reference docs: **[Live Docs](https://njannasch.github.io/unkernel-rs/)** · [`examples`](docs/examples.md) (CLI, Rust, Python & Android) · [`cli`](docs/cli.md) · [`python`](docs/python.md) · [`android-and-mobile`](docs/android-and-mobile.md) · [`llms.txt`](llms.txt).
+
+![unkernel-rs running an air-gapped Linux 7.3.4+ command with a :cow mount and unified diff preview](assets/demo.gif)
 
 ### Install
 
 ```bash
-# Python (Linux x86_64/aarch64, macOS arm64, Windows x64 — Python 3.9+)
+# Python (Linux x86_64/aarch64, macOS arm64, Windows x64, Android arm64/x86_64 PEP 738 — Python 3.9+)
 pip install unkernel-rs
 
 # Rust CLI & library
@@ -20,13 +30,35 @@ cargo install unkernel-rs
 cargo add unkernel-rs
 ```
 
+**Android / Termux (experimental, no root required):**
+- Download the precompiled `aarch64-linux-android` CLI archive from [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases), or build inside [Termux](https://termux.dev/en/) with `pkg install rust clang && cargo install unkernel-rs`.
+- For Python on Android (Python 3.13+ / PEP 738), `pip install unkernel-rs` installs prebuilt `android_24_arm64_v8a` / `android_24_x86_64` wheels.
+- To embed `unkernel-rs` directly inside an Android APK (`untrusted_app` SELinux sandbox, 16 KiB aligned, ~550–750 ms warm boot on Android 16), see the interactive Material 3 UniFFI Kotlin app in [`examples/android-kotlin/`](examples/android-kotlin/), the minimal raw-JNI demo in [`examples/android-app/`](examples/android-app/), or the UniFFI **Kotlin (Android) & Swift** bindings in [`bindings/uniffi/`](bindings/uniffi/) (including [`bindings/uniffi/examples/swift-cli/`](bindings/uniffi/examples/swift-cli/)).
+- Host Linux Landlock (`--sandbox`) is automatically skipped on Android; instead of running `dockerd` inside the guest, pull and run OCI/Docker Hub images directly with `unkernel-rs exec --net --image alpine:3.21 -- sh`.
+
+<details>
+<summary><strong>Why native <code>unkernel-rs</code> on Android instead of Wasm in a browser?</strong></summary>
+
+Use **browser Wasm** for zero-install demos, docs, or throwaway playgrounds where sending a URL beats everything else. Use **native `unkernel-rs` on Android** when building a native app, on-device AI agent sandbox, offline dev tool, or Termux/Python workflow that hits browser platform limits:
+
+| Capability | Wasm in Android Browser *(Chrome / WebView)* | Native `unkernel-rs` on Android *(APK / Termux / Python)* |
+| --- | --- | --- |
+| **Networking** | No raw TCP/UDP/DNS; blocked by CORS — requires a remote WebSocket/VPN relay server. | **Direct OS sockets:** air-gapped by default, opt-in `--allow-host` HTTPS, `--sinkhole`, and direct OCI/Docker Hub pulls with **zero relay server**. |
+| **Local files & `:cow`** | Android Chrome lacks `showDirectoryPicker()`; files live in evictable OPFS storage. | Mounts real app/Termux folders over **9P2000.L `:cow`** with unified patch preview (`workspaceDiff` / `commit` / `discard`). |
+| **JSPI & compatibility** | Browser `unkernel` requires **JSPI + `SharedArrayBuffer` (COOP/COEP)** — flaky or missing in Android WebView, Firefox, and older Chromium. | **Zero JSPI, zero browser headers.** Native `wasmtime` SMP host runs identically across Android API 24–36 (`arm64-v8a` / `x86_64`). |
+| **Startup, RAM & lifecycle** | Re-JITs on reload; heavy V8/Chromium RSS; Android aggressively kills background tabs. | **HMAC-signed `.cwasm` AOT cache** on disk (**~550 ms warm boot**) and survives app switches in a foreground service or Termux. |
+| **Security & agent hooks** | Browser JS lacks OS-level syscall interception outside the tab or Android Keystore separation. | Native **Freeze-on-Ask** (`AlertDialog` halting the guest kernel mid-syscall), **SharedMemory VMI**, host-side secret injection, live `fork()`, and portable **`KWSNAP1`** checkpoints across phone and desktop. |
+| **Distribution** | **Wins here:** open a link with zero install and no store review. | Ships via APK, Termux binary, or Python wheel (Play Store apps executing downloaded payloads require store policy compliance). |
+
+</details>
+
 ---
 
 ## Why `unkernel-rs`?
 
-- **Draft-mode workspaces (`:cow`):** Mount host folders in an in-memory Copy-on-Write overlay — review diffs, commit the good edits, or discard everything.
+- **Draft-mode workspaces (`:cow`):** Mount host folders in an in-memory Copy-on-Write overlay (up to 8,192 live 9P fids) — review unified diff hunks (`--show-diff`, `workspace_diff_unified`), commit the good edits, or discard everything.
 - **Run Docker Hub & OCI images without Docker (`--image`):** Pull and run any `linux/arm64` image (`alpine:3.21`, `ubuntu:24.04`, `python:3.13-alpine`, `node:22-alpine`) over HTTPS with zero Docker daemon — plus native `--distro alpine`, `debian`, and `freebsd`.
-- **Live-RAM checkpoints (`ram_snapshot`) & `< 1 ms` warm pools (`VmPool`):** Save a running VM's memory & `/tmp` state to a ~5 MB file and resume in ~40 ms, or keep pre-warmed branches ready for `< 1 ms` acquire.
+- **Live-RAM checkpoints (`checkpoint` / `--from`), 1-line `vm.fork()`, & `< 1 ms` warm pools (`VmPool`):** Fork any running VM in one call (`vm.fork()`) with automatic guest RNG reseeding, restore `exec`/`serve`/`wrap-mcp`/`shell`/`join` from `.ukram` or upstream **`KWSNAP1`** files in ~40 ms, or keep pre-warmed branches ready for `< 1 ms` acquire.
 - **Parallel Linux workloads** can use 1–16 vCPUs. The default is one. Set `--cpus 4` in the CLI, `Vm(cpus=4)` in Python, or `VmConfig { cpus: 4, ..Default::default() }` in Rust. Live-RAM checkpoints restore the saved CPU count.
 - **Sandbox untrusted MCP servers (`wrap-mcp`):** Lock third-party `npx` / `uvx` stdio MCP servers inside an air-gapped or domain-allowlisted micro-VM.
 - **Freeze-on-Ask & native `--sinkhole`:** Pause the entire guest OS mid-command for approval, or trap all HTTP/HTTPS locally with `200 OK` and zero egress.
@@ -41,18 +73,23 @@ cargo add unkernel-rs
 ```python
 import unkernel_rs
 
-# 1. Air-gapped Linux VM with safe draft-mode (:cow) folder mount
+# 1. Air-gapped Linux VM with safe draft-mode (:cow) folder mount & unified patch preview
 with unkernel_rs.Vm(mounts=["./repo:/work:cow"]) as vm:
     res = vm.shell("uname -a && echo hi > /work/out.txt")
-    print(res.stdout_text, vm.workspace_diff("/work"))  # ./repo untouched until commit!
+    print(res.stdout_text, vm.workspace_diff_unified("/work"))  # ./repo untouched until commit!
 
-# 2. Run a Docker Hub image without Docker, or save/restore live RAM in ~40 ms
+# 2. Fork a live running VM in 1 line (~40 ms), or save/load .ukram & upstream KWSNAP1
 with unkernel_rs.Vm(image="alpine:3.21") as vm:
     vm.shell("echo ready > /tmp/state.txt")
-    ram = vm.ram_snapshot()
-    ram.save("warm.ukram")  # ~5 MB compressed
 
-with unkernel_rs.RamSnapshot.load("warm.ukram").restore() as restored:
+    with vm.fork() as branch:  # independent live clone with identical RAM & freshly reseeded RNG
+        print(branch.shell("cat /tmp/state.txt").stdout_text)  # -> ready
+
+    ram = vm.ram_snapshot()
+    ram.save("warm.ukram")          # ~5 MB gzip (.ukram)
+    ram.save_kwsnap("warm.kwsnap")  # upstream Node unkernel / wasmkernel KWSNAP1
+
+with unkernel_rs.RamSnapshot.load("warm.kwsnap").restore(mounts=["./repo:/work:cow"]) as restored:
     print(restored.shell("cat /tmp/state.txt").stdout_text)  # -> ready (~40 ms restore!)
 ```
 
@@ -71,7 +108,12 @@ fn main() -> wasmtime::Result<()> {
     let parent = Vm::boot(cfg)?;
     parent.exec(&ExecOptions::shell("echo ready > /workspace/setup.txt"))?;
 
-    // 2. Snapshot once, fork counterfactual branches (allow vs. deny), or warm a <1 ms VmPool
+    // 2. Fork the live running VM in one line (~40 ms), or save KWSNAP1 / .ukram checkpoints
+    let live_clone = parent.fork()?;
+    println!("{}", live_clone.exec(&ExecOptions::shell("uname -sr"))?.stdout_lossy());
+    parent.ram_snapshot()?.save_kwsnap("warm.kwsnap")?; // readable by Node unkernel & wasmkernel
+
+    // 3. Snapshot disk+workspace once, branch with custom policies, or warm a <1 ms VmPool
     let snap = parent.snapshot()?;
     let branch_deny = snap.boot_branch(None, Some(MonitorConfig {
         ask_sensitive_read: true,
@@ -91,9 +133,16 @@ fn main() -> wasmtime::Result<()> {
 }
 ```
 
+See [`examples/cow_diff.rs`](examples/cow_diff.rs), [`examples/freeze_on_ask.rs`](examples/freeze_on_ask.rs), [`examples/fork_counterfactual.rs`](examples/fork_counterfactual.rs), and [`examples/python_warm_snapshot.rs`](examples/python_warm_snapshot.rs) for runnable `cargo run --release --example <name>` quickstarts.
+
 ### CLI & MCP (`unkernel-rs`)
 
 ```bash
+# Warm-checkpoint once, then restore into exec / serve / wrap-mcp / join in ~40 ms
+unkernel-rs checkpoint -o warm.ukram -- sh -c 'echo ready > /tmp/state.txt'
+unkernel-rs exec --from warm.ukram -- cat /tmp/state.txt
+unkernel-rs join --from warm.ukram --port 900  # bridge stdio directly to a pre-warmed vsock server
+
 # Run any Docker/OCI image without Docker
 unkernel-rs exec --image alpine:3.21 -- cat /etc/os-release
 
@@ -128,13 +177,34 @@ unkernel-rs replay ./tl diff-ram 0 1 --json
 }
 ```
 
+**For Coding Agents (`SKILL.md` & `llms.txt`):** Drop [`llms.txt`](llms.txt) into agent context or install the repo skill (`skills/unkernel-rs/SKILL.md` via `npx skills add NJannasch/unkernel-rs`) for deterministic `doctor --json`, `:cow`, `vm.fork()`, `--from`, and `wrap-mcp` workflows. See [`bindings/python/examples/agent_cow_fork.py`](bindings/python/examples/agent_cow_fork.py) and [`bindings/python/examples/tool_use_sandbox.py`](bindings/python/examples/tool_use_sandbox.py) for drop-in Python AI-agent recipes.
+
 ---
 
-## Honest Tradeoffs
+## When to Use `unkernel-rs` vs. Alternatives
 
-- **Where it shines:** Unprivileged, zero-KVM, zero-Docker, cross-OS Linux sandboxing inside nested VMs, CI runners, Kubernetes pods, or developer laptops for AI agent tools, MCP servers, untrusted scripts, and security labs.
-- **Where other tools win:** Guest userspace runs via emulated `aarch64` + Cranelift JIT. Heavy `cargo build`, `webpack`, or video encoding jobs belong on `/dev/kvm` microVMs (`Firecracker`, `libkrun`) or native OS sandboxing (`nono` / Landlock).
-- **Upstream ABI & scope:** Pinned and SHA-256-verified to `unkernel v0.3.0-261130-3ef745b` (Alpine 3.24.4 / Linux 7.3.4+). Headless by design (no GPU/audio/evdev; use `port_forwards` + Xvfb/x11vnc if you want a remote desktop).
+| Criterion | Docker / Podman | Firecracker / KVM | Pyodide | Landlock / `bwrap` | **`unkernel-rs`** |
+| --- | --- | --- | --- | --- | --- |
+| Needs `/dev/kvm`, daemon, or root? | Daemon (+ root or rootless setup) | `/dev/kvm` (Linux only) | None | Linux kernel only | **None** (single binary / `pip` wheel) |
+| Runs on Linux, macOS, and Windows? | Via VM on macOS/Win | Linux only | Browser / Node | Linux only | **Yes** (native Wasmtime) |
+| Real Linux binaries, `sh`, OCI images? | Yes | Yes | Python/Wasm only | Host OS binaries | **Yes** (Linux 7.x + `aarch64` / OCI) |
+| Live-RAM `fork()` / snapshot restore | Experimental (CRIU) | ~5–15 ms | N/A | N/A | **~40 ms** (`vm.fork()`, `.ukram`, `KWSNAP1`) |
+| Built-in `:cow` diff + host-side `--secret` | Manual | Manual | Virtual FS | No | **Built-in** (unified patches + scrubbing) |
+| Heavy native CPU builds (`cargo build`) | **Fast (native)** | **Fast (native)** | N/A | **Fast (native)** | Slow (emulated `aarch64` + JIT) |
+
+- **Where `unkernel-rs` shines:** Unprivileged, zero-KVM, zero-Docker, cross-OS Linux sandboxing inside nested VMs, CI runners, Kubernetes pods, or laptops for AI agent tools, MCP servers, untrusted scripts, network chaos tests, and security labs.
+- **Where other tools win:** Heavy `cargo build`, `webpack`, GPU, or video encoding jobs belong on `/dev/kvm` microVMs (`Firecracker`, `libkrun`) or native OS sandboxing (`pkgjail` / `nono` / Landlock).
+- **Upstream ABI & scope:** Pinned and SHA-256-verified to `unkernel v0.3.0-261130-3ef745b` (Alpine 3.24.4 / Linux 7.3.4+). Headless by design (use `port_forwards` + Xvfb/x11vnc if you want a remote desktop).
+
+---
+
+## Built with `unkernel-rs`
+
+- **[`cargo-unkernel`](https://github.com/conao3/cargo-unkernel)** — Run `aarch64` Linux `cargo test` binaries inside a real Linux 7.x kernel with zero Docker or KVM (~20–30 ms per test binary via a warm session).
+- **[`cloaksh`](https://github.com/conao3/rust-cloaksh)** — Hybrid POSIX shell for AI agents combining `:cow` workspaces, snapshot undo/fork, and `AF_VSOCK` host-bridged CLIs so secrets never enter guest RAM.
+- **[`wirebench`](https://github.com/conao3/rust-wirebench)** — Test unmodified Rust network binaries across real Linux micro-VMs with programmable L2 fault injection inside `cargo test` using `VirtualSwitch`.
+- **[`unkernel-nixos`](https://github.com/totto2727-org/unkernel-nixos)** — Minimal NixOS (`aarch64-linux`, `systemd` and `kw-init`) EROFS distro images built for `unkernel` and `unkernel-rs`.
+- **[`nautra`](https://github.com/nautrahq/nautra) / [`nautra-linux`](https://github.com/nautrahq/nautra-linux)** — Capability-based Wasm container engine whose Linux image backend started on `unkernel-rs 0.11.3`.
 
 ---
 
@@ -181,6 +251,9 @@ Upstream `unkernel` relies on V8/Node's experimental WebAssembly JSPI (`WebAssem
 ```bash
 # Download & SHA-256 verify pinned unkernel.wasm + alpine.erofs and build .cwasm cache
 unkernel-rs fetch
+
+# Check host readiness, cache state, and Landlock ABI support
+unkernel-rs doctor
 
 # List downloaded distro images and their paths, including in offline sessions
 unkernel-rs images
@@ -318,9 +391,10 @@ Unit and live Linux VM integration tests cover `kwpatch` SHA-256 identity, `exec
 
 ---
 
-## Release Notes
+## Security & Release Notes
 
-See [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
+- Threat model, isolation rings, and vulnerability reporting: [SECURITY.md](SECURITY.md)
+- Release notes: [CHANGELOG.md](CHANGELOG.md) and [GitHub Releases](https://github.com/NJannasch/unkernel-rs/releases).
 
 ## Licensing
 

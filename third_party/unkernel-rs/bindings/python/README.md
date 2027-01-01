@@ -4,11 +4,17 @@ Embeddable **Linux 7.x micro-VM sandbox** running inside WebAssembly (`wasmtime`
 
 Powered by [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) and [`pithings/unkernel`](https://github.com/pithings/unkernel).
 
+Full documentation: **[njannasch.github.io/unkernel-rs](https://njannasch.github.io/unkernel-rs/)** ([Python API Reference](https://njannasch.github.io/unkernel-rs/python.html) · [Examples](https://njannasch.github.io/unkernel-rs/examples.html) · [CLI](https://njannasch.github.io/unkernel-rs/cli.html)).
+
 ## Install
 
 ```bash
 pip install unkernel-rs
 ```
+
+> **Air-gapped by default:** Every VM starts with **zero outbound network access** until you explicitly pass `net=True` or `allow_hosts=[...]`.
+
+Prebuilt wheels ship for Linux (`x86_64`/`aarch64`), macOS (`arm64`), Windows (`x64`), and Android (`android_24_arm64_v8a` / `android_24_x86_64`, PEP 738 / Python 3.13+, experimental).
 
 On first boot, `unkernel-rs` downloads and SHA-256-verifies the pinned `unkernel.wasm` + `alpine.erofs` (~26 MB) into your local cache and AOT-compiles a `.cwasm` image for ~1s warm boots.
 
@@ -23,6 +29,12 @@ with unkernel_rs.Vm() as vm:
     res = vm.exec(["uname", "-a"])
     print(res.stdout_text)
     print(vm.active_processes())  # Level-3 SharedMemory VMI
+
+    # Fork the live running VM in 1 line (~40 ms, freshly reseeded RNG), or save KWSNAP1 / .ukram
+    with vm.fork(mounts=["./repo:/work:cow"]) as branch:
+        branch.shell("echo edited >> /work/README.md")
+        print(branch.workspace_diff_unified("/work"))
+    vm.ram_snapshot().save_kwsnap("warm.kwsnap")  # auto-detected by RamSnapshot.load()
 ```
 
 ### 2. Port Forwarding, SSH & Remote Desktop (VNC)
@@ -37,6 +49,8 @@ with unkernel_rs.Vm(net=True, port_forwards=["127.0.0.1:2222:22"]) as vm:
     input("SSH ready on 127.0.0.1:2222 — press Enter to stop...")
 ```
 
+- **AI Agent Counterfactual Branching:** [`examples/agent_cow_fork.py`](https://github.com/NJannasch/unkernel-rs/blob/main/bindings/python/examples/agent_cow_fork.py) (`vm.fork()` + `:cow` + `workspace_diff_unified()` + commit winning branch).
+- **Drop-in LLM Tool-Calling Sandbox:** [`examples/tool_use_sandbox.py`](https://github.com/NJannasch/unkernel-rs/blob/main/bindings/python/examples/tool_use_sandbox.py) (warm `RamSnapshot` reuse + `--sinkhole` for OpenAI / Anthropic / PydanticAI / LangGraph).
 - **SSH example:** [`examples/ssh_into_vm.py`](https://github.com/NJannasch/unkernel-rs/blob/main/bindings/python/examples/ssh_into_vm.py) (automatic ED25519 key setup, ~345 ms SSH round-trip, ~33 ms HTTP round-trip).
 - **Remote Desktop (VNC) example:** [`examples/desktop_vnc.py`](https://github.com/NJannasch/unkernel-rs/blob/main/bindings/python/examples/desktop_vnc.py) (Xvfb + Fluxbox + `xterm` + `x11vnc` on `vnc://127.0.0.1:5900`, persisted on a 4 GiB sparse `ext4` disk so subsequent boots take ~3–5s).
 

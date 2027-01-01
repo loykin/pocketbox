@@ -623,6 +623,8 @@ struct PortableRamHeader {
     data_disk_identity: Option<DiskIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     links: Option<Links>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kernel_fingerprint: Option<String>,
 }
 
 impl PortableRamHeader {
@@ -744,6 +746,7 @@ pub struct RamSnapshot {
     base_config: VmConfig,
     data_disk_identity: Option<DiskIdentity>,
     vmi_offsets: Option<TaskStructOffsets>,
+    kernel_fingerprint: Option<String>,
     pub memory_bytes: usize,
     pub monotonic_ns: u64,
     pub vsock_init: Option<(u32, u32)>,
@@ -773,12 +776,28 @@ impl RamSnapshot {
         self.vmi_offsets
     }
 
+    /// Number of vCPUs recorded in this snapshot.
+    pub fn cpus(&self) -> u32 {
+        self.base_config.cpus
+    }
+
+    /// Kernel build banner (`linux_banner`) captured for `KWSNAP1` interoperability, if known.
+    pub fn kernel_fingerprint(&self) -> Option<&str> {
+        self.kernel_fingerprint.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_kernel_fingerprint_for_test(&mut self, fingerprint: String) {
+        self.kernel_fingerprint = Some(fingerprint);
+    }
+
     #[cfg(test)]
     pub(crate) fn from_runs_for_test(memory_bytes: usize, pages: Vec<(u64, Vec<u8>)>) -> Self {
         Self {
             base_config: VmConfig::default(),
             data_disk_identity: None,
             vmi_offsets: None,
+            kernel_fingerprint: None,
             memory_bytes,
             monotonic_ns: 0,
             vsock_init: None,
@@ -848,6 +867,57 @@ impl RamSnapshot {
         self.save_archive(path.as_ref(), true)
     }
 
+    /// Save this live-RAM checkpoint in upstream `pithings/unkernel`'s `KWSNAP1` format.
+    ///
+    /// Files written with `save_kwsnap` are directly readable by Node `unkernel`, `wasmkernel`,
+    /// and [`RamSnapshot::load`] / [`RamSnapshot::load_with_config`].
+    pub fn save_kwsnap(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let f = std::fs::File::create(path)
+            .with_context(|| format!("create KWSNAP1 snapshot file {}", path.display()))?;
+        let mut writer = std::io::BufWriter::new(f);
+        crate::kwsnap::encode_kwsnap(self, &mut writer)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    /// Encode this live-RAM checkpoint into upstream `KWSNAP1` bytes in memory.
+    pub fn to_kwsnap_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        crate::kwsnap::encode_kwsnap(self, &mut out)?;
+        Ok(out)
+    }
+
+    /// Decode an upstream `KWSNAP1` byte buffer using host capabilities from `local`.
+    pub fn from_kwsnap_bytes(bytes: &[u8], local: &VmConfig) -> Result<Self> {
+        let decoded = crate::kwsnap::decode_kwsnap_reader(bytes, local.cpus, local.memory_mib)?;
+        Ok(Self::from_kwsnap_decoded(decoded, local))
+    }
+
+    fn from_kwsnap_decoded(decoded: crate::kwsnap::KwsnapDecoded, local: &VmConfig) -> Self {
+        let base_config = VmConfig {
+            cpus: decoded.cpus,
+            memory_mib: (decoded.memory_bytes / (1024 * 1024)) as u32,
+            ..local.clone()
+        };
+        Self {
+            base_config,
+            data_disk_identity: None,
+            vmi_offsets: None,
+            kernel_fingerprint: decoded.kernel_fingerprint,
+            memory_bytes: decoded.memory_bytes,
+            monotonic_ns: decoded.monotonic_ns,
+            vsock_init: decoded.vsock_init,
+            pages: decoded.pages,
+            links: None,
+        }
+    }
+
     fn header(&self) -> Result<Vec<u8>> {
         let header = PortableRamHeader {
             no_disk_cache: self.base_config.no_disk_cache,
@@ -862,6 +932,7 @@ impl RamSnapshot {
             vmi_offsets: self.vmi_offsets,
             data_disk_identity: self.data_disk_identity.clone(),
             links: self.links.clone(),
+            kernel_fingerprint: self.kernel_fingerprint.clone(),
             run_meta: self.pages.iter().map(|(off, b)| (*off, b.len())).collect(),
         };
         header.validate_pages()?;
@@ -915,7 +986,9 @@ impl RamSnapshot {
         Ok(())
     }
 
-    /// Load a checkpoint written by [`RamSnapshot::save`] or [`RamSnapshot::save_uncompressed`].
+    /// Load a checkpoint written by [`RamSnapshot::save`], [`RamSnapshot::save_uncompressed`],
+    /// [`RamSnapshot::save_kwsnap`], Node `unkernel`, or `wasmkernel` (raw or gzip-compressed
+    /// `KWSNAP1` and `.ukram` are detected automatically).
     /// Checkpoints with a data disk identity require [`RamSnapshot::load_with_config`].
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
         Self::load_with_config(
@@ -931,33 +1004,68 @@ impl RamSnapshot {
 
     /// Restore host capabilities exclusively from the caller's configuration.
     ///
-    /// When the checkpoint records a data disk identity, the caller must supply a matching
-    /// base image. The check covers the file size and first 64 KiB. Keep the original backing
-    /// image unchanged while using the checkpoint. The RAM archive does not include disk
-    /// contents or the in-memory copy-on-write overlay.
+    /// Automatically detects `.ukram` (`UKRM1`/`UKRM2`/`UKRM3`) as well as upstream `KWSNAP1`
+    /// snapshots (raw or gzip-compressed). When the checkpoint records a data disk identity,
+    /// the caller must supply a matching base image. The check covers the file size and first
+    /// 64 KiB. Keep the original backing image unchanged while using the checkpoint. The RAM
+    /// archive does not include disk contents or the in-memory copy-on-write overlay.
     pub fn load_with_config(path: impl AsRef<std::path::Path>, local: &VmConfig) -> Result<Self> {
         use flate2::bufread::GzDecoder;
-        use std::io::{BufRead, BufReader, Read};
+        use std::io::{BufReader, Cursor, Read};
 
         let path = path.as_ref();
         let f = std::fs::File::open(path)
             .with_context(|| format!("open RAM snapshot file {}", path.display()))?;
+        let file_len = f.metadata()?.len();
         let mut reader = BufReader::new(f);
-        let snapshot = if reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+
+        let mut head = [0u8; 8];
+        let mut head_len = 0usize;
+        while head_len < head.len() {
+            let n = reader.read(&mut head[head_len..])?;
+            if n == 0 {
+                break;
+            }
+            head_len += n;
+        }
+        let prefix = &head[..head_len];
+
+        if prefix.starts_with(&crate::kwsnap::ZSTD_MAGIC) {
+            bail!(
+                "zstd-compressed KWSNAP1 snapshot detected ({}); decompress it first (e.g. `zstd -d`) before loading",
+                path.display()
+            );
+        }
+        if prefix == crate::kwsnap::KWSNAP_MAGIC {
+            let decoded = crate::kwsnap::decode_kwsnap_body(reader, local.cpus, local.memory_mib)?;
+            return Ok(Self::from_kwsnap_decoded(decoded, local));
+        }
+
+        let chained = Cursor::new(prefix).chain(reader);
+        let snapshot = if prefix.starts_with(&[0x1f, 0x8b]) {
             // Also bound the optional filename and comment in the outer gzip header.
-            let mut gz = GzDecoder::new(reader.take(1 << 20));
+            let mut gz = GzDecoder::new(BufReader::new(chained).take(1 << 20));
             if gz.header().is_none() {
                 bail!("invalid or oversized gzip RAM snapshot header");
             }
             gz.get_mut().set_limit(u64::MAX);
-            let snapshot = Self::read_archive(&mut gz, local, None)?;
+
+            let mut inner_head = [0u8; 8];
+            gz.read_exact(&mut inner_head)?;
+            let snapshot = if &inner_head == crate::kwsnap::KWSNAP_MAGIC {
+                let decoded =
+                    crate::kwsnap::decode_kwsnap_body(&mut gz, local.cpus, local.memory_mib)?;
+                Self::from_kwsnap_decoded(decoded, local)
+            } else {
+                let mut inner_chain = Cursor::new(inner_head).chain(&mut gz);
+                Self::read_archive(&mut inner_chain, local, None)?
+            };
             if gz.read(&mut [0])? != 0 || gz.into_inner().read(&mut [0])? != 0 {
                 bail!("unexpected data after RAM snapshot page runs");
             }
             snapshot
         } else {
-            let file_len = reader.get_ref().metadata()?.len();
-            let mut crc = flate2::CrcReader::new(reader);
+            let mut crc = flate2::CrcReader::new(chained);
             let snapshot = Self::read_archive(&mut crc, local, Some(file_len))?;
             let expected = crc.crc().sum();
             let mut reader = crc.into_inner();
@@ -1056,6 +1164,7 @@ impl RamSnapshot {
             base_config,
             data_disk_identity: header.data_disk_identity,
             vmi_offsets: header.vmi_offsets,
+            kernel_fingerprint: header.kernel_fingerprint,
             memory_bytes: header.memory_bytes,
             monotonic_ns: header.monotonic_ns,
             vsock_init: header.vsock_init,
@@ -1232,6 +1341,8 @@ struct VmState {
 
     // Exported linear-memory address of `wasm_host_irqs` (0 until boot instance attaches)
     irq_addr: AtomicUsize,
+    // Exported linear-memory address of `linux_banner` for KWSNAP1 fingerprinting
+    linux_banner_addr: AtomicUsize,
 
     switches: AtomicI32,
 
@@ -1248,6 +1359,7 @@ struct VmState {
     monitor: Arc<Monitor>,
     vmi: Arc<VmiTracker>,
     last_monotonic_ns: AtomicU64,
+    random_get_calls: AtomicU64,
 
     // Shutdown coordination
     // Each worker holds one sender until it has released its VM state.
@@ -2617,6 +2729,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 fill_random(chunk);
                 vm.mem_write(addr, chunk);
             }
+            vm.random_get_calls.fetch_add(1, Ordering::Release);
             ESUCCESS
         },
     )?;
@@ -3100,6 +3213,18 @@ fn instantiate_for_task(
             vm.irq_addr.store(addr, Ordering::Release);
         }
     }
+    if vm.linux_banner_addr.load(Ordering::Acquire) == 0
+        && let Some(g) = instance.get_global(&mut store, "linux_banner")
+    {
+        let addr = match g.get(&mut store) {
+            Val::I32(v) => v as u32 as usize,
+            Val::I64(v) => v as usize,
+            _ => 0,
+        };
+        if addr != 0 {
+            vm.linux_banner_addr.store(addr, Ordering::Release);
+        }
+    }
 
     let handles = GlobalHandles::from_instance(&instance, &mut store)?;
     let table = instance.get_table(&mut store, "__indirect_function_table");
@@ -3134,7 +3259,7 @@ fn run_forked_task(
 ///
 /// Sharing one `Engine` across boots/branches avoids repeated Cranelift/runtime initialization
 /// and allows compiled `Module`s to be reused directly from memory.
-fn shared_engine() -> Result<Engine> {
+pub fn shared_engine() -> Result<Engine> {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     if let Some(eng) = ENGINE.get() {
         return Ok(eng.clone());
@@ -3157,6 +3282,11 @@ fn engine_config() -> Config {
     wt_cfg.wasm_multi_memory(false);
     wt_cfg.wasm_simd(true);
     wt_cfg.epoch_interruption(true);
+    // Wasmtime walks its own frames; disabling OS native unwind tables on non-Windows avoids
+    // global libgcc/OS unwind-table registration overhead for dynamically JIT-compiled blocks.
+    // Windows SEH requires native unwind info to remain enabled.
+    #[cfg(not(windows))]
+    wt_cfg.native_unwind_info(false);
     wt_cfg
 }
 
@@ -3545,6 +3675,7 @@ impl Vm {
             pending_snapshot: Mutex::new(None),
             snapshot_hold: Mutex::new(None),
             irq_addr: AtomicUsize::new(0),
+            linux_banner_addr: AtomicUsize::new(0),
             cpus: (0..cfg.cpus)
                 .map(|id| {
                     let direct = pocketbox_cpu::enabled()
@@ -3569,6 +3700,7 @@ impl Vm {
             monitor: monitor.clone(),
             vmi: vmi.clone(),
             last_monotonic_ns: AtomicU64::new(ram_restore.map(|s| s.monotonic_ns).unwrap_or(0)),
+            random_get_calls: AtomicU64::new(0),
             workers: Mutex::new(Some(Arc::new(workers))),
             idle: Arc::default(),
             workers_done: Mutex::new(workers_done),
@@ -3943,6 +4075,19 @@ impl Vm {
         }
         let ready_ms = t_boot.elapsed().as_millis() as u64;
 
+        // Guarantee fresh guest entropy after RAM restore/fork: stock unkernel calls
+        // `wasi_snapshot_preview1::random_get` during `kw_resume`, so this fallback only runs
+        // on custom kernels that did not pull host entropy during resume.
+        if is_ram_restore && !is_freebsd && state.random_get_calls.load(Ordering::Acquire) == 0 {
+            let mut seed = [0u8; 64];
+            fill_random(&mut seed);
+            let mut reseed = ExecOptions::shell("cat > /dev/urandom");
+            reseed.user = Some("root".to_string());
+            reseed.stdin = Some(seed.to_vec());
+            reseed.timeout_ms = Some(5_000);
+            let _ = exec_subprocess(&vsock, &reseed);
+        }
+
         // If transparent MITM TLS inspection is enabled, install the ephemeral lab Root CA into
         // the disposable guest trust store (never touches host files).
         if let Some(ca_pem) = &mitm_ca_pem {
@@ -4174,10 +4319,24 @@ impl Vm {
                 .min(Duration::from_secs(5));
             match rx.recv_timeout(wait) {
                 Ok(Ok(captured)) => {
+                    let kernel_fingerprint = {
+                        let addr = self.state.linux_banner_addr.load(Ordering::Acquire);
+                        if addr != 0 && addr < self.state.memory_bytes {
+                            let mut buf = [0u8; 512];
+                            let n = buf.len().min(self.state.memory_bytes - addr);
+                            self.state.mem_read(addr, &mut buf[..n]);
+                            let nul = buf[..n].iter().position(|&b| b == 0).unwrap_or(n);
+                            let s = String::from_utf8_lossy(&buf[..nul]).trim().to_string();
+                            (!s.is_empty()).then_some(s)
+                        } else {
+                            None
+                        }
+                    };
                     let snapshot = RamSnapshot {
                         base_config: self.boot_config.clone(),
                         data_disk_identity: captured.data_disk_identity,
                         vmi_offsets: self.vmi.offsets(),
+                        kernel_fingerprint,
                         memory_bytes: captured.memory_bytes,
                         monotonic_ns: captured.monotonic_ns,
                         vsock_init: self.vsock.driver_params(),
@@ -4197,6 +4356,29 @@ impl Vm {
             }
         }
         Err(last_err)
+    }
+
+    /// Fork this running VM into an independent live clone via `ram_snapshot()` + `kw_resume`.
+    ///
+    /// Both the parent and the returned child continue running independently with identical
+    /// guest RAM, `/tmp` / `tmpfs` state, and running processes (~40 ms).
+    pub fn fork(&self) -> Result<Self> {
+        self.fork_with_options(RestoreOptions::default())
+    }
+
+    /// Fork this running VM into an independent live clone, overriding host-side settings
+    /// (network, switch, monitor, mounts, offline mode, timeout) on the child via [`RestoreOptions`].
+    pub fn fork_with_options(&self, opts: RestoreOptions) -> Result<Self> {
+        if self.boot_config.data_disk.is_some()
+            && !self.boot_config.data_disk_snapshot
+            && !self.boot_config.data_disk_ro
+            && self.boot_config.data_disk_snapshot_state.is_none()
+        {
+            bail!(
+                "Vm::fork requires data_disk_snapshot (copy-on-write) or data_disk_ro when a data_disk is attached"
+            );
+        }
+        self.ram_snapshot()?.restore_with_options(opts)
     }
 
     /// Connect directly to a TCP port listening on guest `127.0.0.1:guest_port` through `kwtty`
@@ -4294,6 +4476,12 @@ impl Vm {
     /// Return the pending created/modified/deleted file diff for a `:cow` workspace mount.
     pub fn workspace_diff(&self, guest_path: &str) -> Result<WorkspaceDiff> {
         self.p9.diff_workspace(guest_path)
+    }
+
+    /// Return a unified diff patch (`--- a/...`, `+++ b/...`, `@@ ... @@`) for all staged text
+    /// mutations inside a `:cow` workspace mount.
+    pub fn workspace_diff_unified(&self, guest_path: &str) -> Result<String> {
+        self.p9.diff_workspace_unified(guest_path)
     }
 
     /// Return pending diffs for all `:cow` workspace mounts.
@@ -4782,6 +4970,7 @@ mod tests {
             base_config,
             data_disk_identity: None,
             vmi_offsets: None,
+            kernel_fingerprint: None,
             memory_bytes: 48 << 20,
             monotonic_ns: 0,
             vsock_init: None,
@@ -5029,6 +5218,7 @@ mod tests {
             base_config: VmConfig::default(),
             data_disk_identity: None,
             vmi_offsets: None,
+            kernel_fingerprint: None,
             memory_bytes: 48 << 20,
             monotonic_ns: 0,
             vsock_init: None,
@@ -5385,6 +5575,7 @@ mod tests {
             },
             data_disk_identity: None,
             vmi_offsets: None,
+            kernel_fingerprint: None,
             memory_bytes: 512 << 20,
             monotonic_ns: 0,
             vsock_init: None,
@@ -5440,6 +5631,7 @@ mod tests {
             pending_snapshot: Mutex::new(None),
             snapshot_hold: Mutex::new(None),
             irq_addr: AtomicUsize::new(0),
+            linux_banner_addr: AtomicUsize::new(0),
             cpus: Vec::new(),
             switches: AtomicI32::new(0),
             wake_mu: Mutex::new(VecDeque::new()),
@@ -5450,6 +5642,7 @@ mod tests {
             monitor,
             vmi,
             last_monotonic_ns: AtomicU64::new(0),
+            random_get_calls: AtomicU64::new(0),
             workers: Mutex::new(Some(Arc::new(workers))),
             idle: Arc::default(),
             workers_done: Mutex::new(workers_done),
@@ -5530,6 +5723,75 @@ mod tests {
             "sandbox-cow"
         );
         vm.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn vm_fork_and_kwsnap_live_roundtrip() -> Result<()> {
+        let cached = default_cache_dir().join(format!("v{DEFAULT_UNKERNEL_VERSION}"));
+        if !cached.join("unkernel.wasm").is_file() || !cached.join("alpine.erofs").is_file() {
+            return Ok(());
+        }
+        let parent = Vm::boot(VmConfig {
+            offline: true,
+            ..VmConfig::default()
+        })?;
+        let r = parent.exec(&ExecOptions::shell("echo base-state > /tmp/state.txt"))?;
+        assert_eq!(r.exit_code, Some(0));
+
+        // 1. Live fork() produces an independent running VM with identical /tmp state
+        //    and freshly reseeded guest kernel RNG entropy.
+        let child = parent.fork()?;
+        let child2 = parent.fork()?;
+        assert_eq!(
+            child
+                .exec(&ExecOptions::shell("cat /tmp/state.txt"))?
+                .stdout_lossy()
+                .trim(),
+            "base-state"
+        );
+        let rng1 = child
+            .exec(&ExecOptions::shell("head -c 32 /dev/urandom | sha256sum"))?
+            .stdout_lossy()
+            .trim()
+            .to_string();
+        let rng2 = child2
+            .exec(&ExecOptions::shell("head -c 32 /dev/urandom | sha256sum"))?
+            .stdout_lossy()
+            .trim()
+            .to_string();
+        assert_ne!(
+            rng1, rng2,
+            "two forked VMs must not share guest /dev/urandom output"
+        );
+        child2.shutdown();
+        child.exec(&ExecOptions::shell("echo child-only > /tmp/state.txt"))?;
+        assert_eq!(
+            parent
+                .exec(&ExecOptions::shell("cat /tmp/state.txt"))?
+                .stdout_lossy()
+                .trim(),
+            "base-state"
+        );
+        child.shutdown();
+
+        // 2. Bidirectional KWSNAP1 file save -> auto-detect load -> kw_resume restore.
+        let dir = tempfile::tempdir()?;
+        let kwsnap_path = dir.path().join("live.kwsnap");
+        let snap = parent.ram_snapshot()?;
+        snap.save_kwsnap(&kwsnap_path)?;
+        parent.shutdown();
+
+        let loaded = RamSnapshot::load(&kwsnap_path)?;
+        let restored = loaded.restore(None, None)?;
+        assert_eq!(
+            restored
+                .exec(&ExecOptions::shell("cat /tmp/state.txt"))?
+                .stdout_lossy()
+                .trim(),
+            "base-state"
+        );
+        restored.shutdown();
         Ok(())
     }
 }
