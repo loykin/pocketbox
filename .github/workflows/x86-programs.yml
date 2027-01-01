@@ -1,0 +1,128 @@
+name: x86-64 programs
+
+# An experiment, only on its own branch: see "x86-64 programs without QEMU" in docs/x64-speed.md.
+on:
+  push:
+    branches: [x86-kernel]
+
+concurrency:
+  group: x86-programs-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  POCKETBOX_CACHE_DIR: ${{ github.workspace }}/target/guest
+  UNKERNEL_RS_CACHE_DIR: ${{ github.workspace }}/target/guest
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  kernel:
+    uses: ./.github/workflows/kernel.yml
+
+  programs:
+    name: Programs (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - { arch: arm64, os: ubuntu-24.04-arm }
+          - { arch: amd64, os: ubuntu-latest }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: experiments/x86-programs/programs.sh programs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: programs-${{ matrix.arch }}
+          path: programs
+          if-no-files-found: error
+          retention-days: 1
+
+  measure:
+    needs: [kernel, programs]
+    name: Measure (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows x64, os: windows-latest, file: pocketbox-windows-x64.exe, exe: .exe }
+          - { name: Linux x64, os: ubuntu-latest, file: pocketbox-linux-x64 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: kernel
+          path: kernel
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: programs-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/programs
+      - name: Build
+        run: cargo build --release --locked -p pocketbox-cli
+      - name: Get the released one and pack QEMU into it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          gh release download v0.0.1-dev.2 -R "$GITHUB_REPOSITORY" -p "${{ matrix.file }}" -D released
+          chmod +x released/*
+          "released/${{ matrix.file }}" pack -f examples/x86/pocketbox.toml
+          ls -l examples/x86
+      - name: Measure
+        run: |
+          set -o pipefail
+          top=$PWD
+          cd "$RUNNER_TEMP/programs"
+          "$top/experiments/x86-programs/measure.sh" "$(ls "$top"/examples/x86/x86box*)" \
+            "$top/target/release/pocketbox${{ matrix.exe }}" "$top/kernel/unkernel.wasm"
+          cat table.md >> "$GITHUB_STEP_SUMMARY"
+
+  test:
+    needs: kernel
+    name: VM library (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows x64, os: windows-latest }
+          - { name: Linux x64, os: ubuntu-latest }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-on-failure: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: kernel
+          path: kernel
+      - name: VM library on the new kernel
+        env:
+          POCKETBOX_JIT: "1"
+          UNKERNEL_BUNDLE_PATH: ${{ github.workspace }}/kernel/unkernel.wasm
+        run: >
+          cargo test --release --locked -p unkernel-rs --no-fail-fast --test integration --
+          --skip smp_guest_runs_concurrent_jobs_with_jit
+          --skip cranelift_jit_compiles_blocks_without_errors

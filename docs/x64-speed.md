@@ -58,9 +58,9 @@ The readiness figures above were taken before that.
 
 - KVM only runs guests of the host's own kind, so there would be two kinds of boxes, and the x86-64 one would be slow on a Mac.
 - It needs access to `/dev/kvm`, and on Windows the same work again for the Windows Hypervisor Platform.
-- It needs a second kernel. unkernel's x86-64 support is [a draft](https://github.com/pithings/unkernel/pull/100).
+- It needs a second kernel. unkernel's x86-64 support, [merged since](#x86-64-programs-without-qemu), is for programs in its emulator, not for KVM.
 
-The experiment is on the branch `x86-jit`, in `experiments/x86/kvm`. It is worth another look when that draft is merged, and somebody has long computations on x64 servers and no need to move the box to a Mac.
+The experiment is on the branch `x86-jit`, in `experiments/x86/kvm`. It is worth another look when unkernel runs x86-64 on the processor itself, and somebody has long computations on x64 servers and no need to move the box to a Mac.
 
 **Mapping the guest's pages into our process, for arm64 boxes: not built.** The host's processor would then translate the addresses, as in [ESPT](https://experts.umn.edu/en/publications/efficient-memory-virtualization-for-cross-isa-system-mode-emulati/) (1.51 times as fast for arm on x64). The gain was estimated first, by doing the present check and the one that would remain once more for each access, and taking the time that adds as its cost:
 
@@ -81,3 +81,27 @@ A check has to remain, or the guest could reach our own memory. The mapping itse
 - Running x86-64 programs directly and catching only their system calls, as gVisor does with [Systrap](https://gvisor.dev/blog/2023/04/28/systrap-release/). That needs seccomp, so Linux, and an x86-64 box.
 
 x86-64 *programs* are another matter: they run in the arm64 box through QEMU, see [examples](../examples/README.md#programs-for-x86-64).
+
+## x86-64 programs without QEMU
+
+unkernel merged [x86-64 and i386 programs beside arm64](https://github.com/pithings/unkernel/pull/100) on 28 December 2026: the kernel starts them itself, and its emulator translates them to WebAssembly, which Cranelift compiles. Tried with the kernel at `688b42a` (Linux 7.4), which has the first improvements of that translator too. Our engine runs the arm64 tasks as before and the library's JIT the x86-64 ones, in the same box. It took new places in `patch.rs` and one condition in `host.rs`. The 41 tests of the VM library that `check.sh` runs with our engine pass, on the hypervisor and on our JIT. The other tests were not run.
+
+Seconds on an Apple silicon Mac that was in use, the best of 2 or 3, of one for QEMU on our JIT. The programs are in `experiments/x86-programs`.
+
+| x86-64 program | New kernel | QEMU, hypervisor | QEMU, our JIT | arm64 program, hypervisor |
+|---|---:|---:|---:|---:|
+| calls, `fib(37)` | 0.52 | 0.24 | 0.96 | 0.03 |
+| random memory, 60 M | 2.81 | 2.62 | 12.19 | 0.32 |
+| floating point | 1.80 | 4.84 | 20.27 | 0.05 |
+| gzip and back, 60 MB | 1.73 | 1.42 | 4.61 | 0.59 |
+| 300 processes | 0.19 | 2.04 | 13.08 | 0.15 |
+| shell loop, 200,000 rounds | 11.16 | 2.46 | 14.15 | 0.21 |
+| Python that says hi | 0.86 | 0.21 | 3.99 | 0.02 |
+| Python, `fib(30)` | 3.54 | 1.08 | not measured | not measured |
+
+- Against QEMU on our JIT it was faster in all that was measured. Against QEMU on the hypervisor it is faster for processes and floating point, about the same for gzip and memory, and 2 to 5 times slower for calls, the shell loop and Python.
+- arm64 programs took the same time as with the old kernel.
+- The root of an x86-64 container image works with `chroot`: Python with OpenSSL, SQLite, threads and processes. With QEMU as we install it, it does not start there.
+- The Alpine in the box still hands x86-64 programs to QEMU. For this that was turned off by hand: `echo -1 > /proc/sys/fs/binfmt_misc/x86_64`.
+
+Not known: x64 hosts, where none of this was measured, why the shell loop is slow, and large programs other than Python. In the product it would also need the pins in `cache.rs`, a higher `VERSION` in `paused.rs`, and an Alpine image without that entry for QEMU.

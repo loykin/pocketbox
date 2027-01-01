@@ -4,8 +4,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 cache=${POCKETBOX_CACHE_DIR:-$PWD/target/guest}
-out=$cache/v0.3.0-261222-a7fd3fa/unkernel.wasm
-pin=addeec77894011e974afb2c31cfc42ae9f5199c53fde87a7ceb11c0b08598821
+out=$cache/v0.3.0-261229-688b42a/unkernel.wasm
+pin=96e932342aa02d22e3f958f0853b767c5334be80045e8ab97f6d735c80d2e049
 verify() {
     [ -f "$1" ] || return 1
     if command -v sha256sum >/dev/null; then
@@ -29,10 +29,10 @@ fetch() {
     verify "$file.tmp" "$2" || { echo "Checksum mismatch for $1" >&2; exit 1; }
     mv "$file.tmp" "$file"
 }
-fetch unkernel.tar.gz 6a3edeb1f33305db7d1bef97e61de6ca17f872402504c451626cd1db0911e2c1 \
-    https://codeload.github.com/pithings/unkernel/tar.gz/a7fd3fa4192e11c239b2aca9126d99271acd2cfb
-fetch linux.tar.xz 92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec \
-    https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz
+fetch unkernel.tar.gz 0468259bf301662053878b521cde8899b001ed0895ce2906ac8a63f99b3f7b5d \
+    https://codeload.github.com/pithings/unkernel/tar.gz/688b42a077518df47f421e04b916966f31f05f9d
+fetch linux.tar.xz 59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6 \
+    https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz
 fetch llvm.tar.gz 9dd0aba32a0c2b9e8e808e9b67502cc977f22220f67268bbfd937fa07e5ee6ce \
     https://codeload.github.com/llvm/llvm-project/tar.gz/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
 fetch base.wasm a0a4efd7c0d321fab7fb1d287659550586fc7aad0cd41c645fe0e3f090ba12ab \

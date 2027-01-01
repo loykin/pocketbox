@@ -24,17 +24,17 @@ use wasmtime::{Result, format_err};
 
 const IMPORTS: u32 = 89;
 const ADDED: u32 = 4;
-const USER_LOOP: u32 = 245;
+const USER_LOOP: u32 = 255;
 /// First and last instruction of the inlined `kw_run`.
-const REGION: (usize, usize) = (307, 20770);
-const LOCAL_CPU: u32 = 3;
+const REGION: (usize, usize) = (54725, 75227);
+const LOCAL_CPU: u32 = 12;
 const LOCAL_REGS: u32 = 0;
-const LOCAL_EVENT: u32 = 60;
-const FLUSH_RANGE: u32 = 17066;
+const LOCAL_EVENT: u32 = 104;
+const FLUSH_RANGE: u32 = 21338;
 // kw_flush_tlb_all is folded into Cpu.flushAll, also called by kw_set_pgd.
-const FLUSH_ALL: u32 = 15943;
+const FLUSH_ALL: u32 = 16684;
 /// Address of the emulator's code epoch, bumped by every guest `IC IVAU`.
-pub const CODE_EPOCH: usize = 12_092_032;
+pub const CODE_EPOCH: usize = 2_731_648;
 
 const RUN: u32 = 0;
 const AFTER: u32 = 1;
@@ -162,7 +162,7 @@ impl Reencode for Hooks {
                 func.instruction(&Instruction::Call(KICK));
             }
             if index == USER_LOOP && n == REGION.1 {
-                if depth != 0 || !matches!(op, Instruction::LocalSet(LOCAL_EVENT)) {
+                if depth != 0 || !matches!(op, Instruction::GlobalSet(0)) {
                     self.problem = Some("kw_run does not end where expected");
                 }
                 func.instruction(&Instruction::LocalGet(LOCAL_CPU));
