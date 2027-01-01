@@ -32,7 +32,7 @@
 extern "C" {
 #endif
 
-#define POCKETBOX_VERSION "0.0.1-dev.2"
+#define POCKETBOX_VERSION "0.0.1"
 
 /* How a machine is to start. */
 typedef struct pocketbox_options pocketbox_options;
