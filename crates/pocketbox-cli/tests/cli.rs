@@ -807,7 +807,9 @@ fn a_server_answers_after_a_pause() {
         command
     };
     let ask = || {
-        let mut to = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        // Windows asks a closed port again for a while, and has been seen to wait forever for that.
+        let address = ([127, 0, 0, 1], port).into();
+        let mut to = TcpStream::connect_timeout(&address, Duration::from_secs(1)).ok()?;
         to.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         to.write_all(b"hello\n").ok()?;
         let mut said = String::new();
