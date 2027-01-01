@@ -1,7 +1,9 @@
 #!/bin/sh
 # In the guest, as root: guest.sh arm64|amd64 [native]. Each line is a name, seconds, and a
 # checksum of the result. `native` takes the entry away that hands x86-64 programs to QEMU.
-a=/b/$1; bb=$a/busybox
+a=/tmp/programs; bb=$a/busybox
+# What made the files here may have lost that they are programs, as the CI and Windows do.
+mkdir $a; cp "/b/$1/calc" "/b/$1/busybox" $a; chmod 755 $a/*
 if [ "$2" = native ]; then echo -1 >/proc/sys/fs/binfmt_misc/x86_64; fi
 now() { cut -d' ' -f1 /proc/uptime; }
 t() {
@@ -19,7 +21,7 @@ t processes procs 100
 t loop loop 50000
 
 mkdir -p /tmp/r
-tar xf "$a/py.tar" -C /tmp/r
+tar xf "/b/$1/py.tar" -C /tmp/r
 if [ "$1" = amd64 ] && [ "$2" != native ]; then
 	# Not with chroot, where the kernel does not find QEMU.
 	py() { PYTHONHOME=/tmp/r/usr/local "$(command -v qemu-x86_64)" -L /tmp/r /tmp/r/usr/local/bin/python3 -E -c "$1"; }

@@ -6,7 +6,10 @@ old=$1 new=$2 kernel=$3
 here=$(cd "$(dirname "$0")" && pwd)
 # Git Bash would make Windows paths of those in the guest.
 export MSYS_NO_PATHCONV=1
-cp "$here/guest.sh" .
+# Git on Windows may have given it other ends of lines.
+tr -d '\r' <"$here/guest.sh" >guest.sh
+# The path of Git Bash is not one for Windows.
+if command -v cygpath >/dev/null; then kernel=$(cygpath -m "$kernel"); fi
 guest() {
 	local name=$1 box=$2; shift 2
 	"$box" exec "${more[@]}" --mem 1500 --timeout-ms 400000 -m .:/b -- sudo sh /b/guest.sh "$@" 2>&1 </dev/null |
@@ -26,3 +29,7 @@ awk 'NF == 4 && $3 ~ /^[0-9.]+$/ {
 	for (i = 1; i <= n; i++) { p = order[i]
 		printf "| %-13s | %9s | %9s | %9s | %9s |%s\n", p, m[p " new-x86"], m[p " qemu"], m[p " new-arm64"], m[p " old-arm64"], (p in bad) ? " RESULTS DIFFER" : "" }
 }' all.txt | tee table.md
+if grep -qE 'RESULTS DIFFER' table.md || grep -q 'did not end well' all.txt || [ "$(grep -c '^| [a-z]' table.md)" != 9 ]; then
+	echo "these are no good measurements" >&2
+	exit 1
+fi

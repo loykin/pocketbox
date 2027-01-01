@@ -118,6 +118,11 @@ jobs:
         with:
           name: kernel
           path: kernel
+      # The tests do not download it.
+      - name: Get the Alpine image
+        run: |
+          cargo build --release --locked -p pocketbox-cli
+          target/release/pocketbox exec --bundle kernel/unkernel.wasm -- uname -a
       - name: VM library on the new kernel
         env:
           POCKETBOX_JIT: "1"
