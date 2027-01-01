@@ -29,7 +29,7 @@ Three others know the system: `pocketbox-cpu` and the vendored VM library, which
 
 Who has the lock on its file has the box, and the system takes the lock from a process that ends, however it does. So `Free::take` in `qcow2.rs` is what says whether there is anybody to ask, and `ask` in `control.rs`, through which all go who want something of a run, begins with it. Only then does it connect. A run that was killed leaves the file that says where to ask; the next one to get the lock deletes it.
 
-- To look takes the lock for a moment. So who opens a box tries it for 200 ms before it says that it is in use (`GLANCE`).
+- To look takes the lock for a moment. So who opens a box tries it for 200 ms before it says that it is in use (`GLANCE`). `pocketbox open` therefore asks for a run first: otherwise each command for a box that runs would wait that long.
 - On Unix the lock is that of the open file, which a child has too if it was made with `fork` and did not start another program. A program that has the library and does that keeps its boxes in use until the child ends. Children started in the usual way do not get the file.
 
 ## To add something

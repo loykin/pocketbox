@@ -574,6 +574,7 @@ impl Template {
 mod tests {
     use super::*;
     use pocketbox_host::fake::{Fake, Ports};
+    use std::net::TcpStream;
 
     /// A box whose run was killed, so that it says where to ask, but nobody has its file.
     fn killed() -> (tempfile::TempDir, PathBuf, control::Left) {
@@ -622,6 +623,27 @@ mod tests {
         // It has nothing in it, but that is found out later.
         assert!(Open::new(&path).is_err());
         assert!(!left.is_there());
+    }
+
+    /// Who has the file may only look at it. If nobody has it any more when nobody answered, there
+    /// is no run that could have.
+    #[test]
+    fn who_only_looked_is_not_a_run_that_does_not_answer() {
+        struct Looks(Fake, std::sync::Mutex<Option<Free>>);
+        impl Driver for Looks {
+            fn lock(&self, file: &std::fs::File, how: pocketbox_host::Lock) -> io::Result<bool> {
+                self.0.lock(file, how)
+            }
+            fn connect(&self, port: u16, patience: Duration) -> io::Result<Option<TcpStream>> {
+                self.1.lock().unwrap().take();
+                self.0.connect(port, patience)
+            }
+        }
+        let (_dir, path, _left) = killed();
+        let looks = Free::take(&System, &path, Duration::ZERO).unwrap();
+        assert!(looks.is_some());
+        let host = Looks(Fake::new(Ports::Silent), looks.into());
+        assert!(control::session(&host, &path).unwrap().is_none());
     }
 
     /// It may be a run of this user that only does not answer.

@@ -113,34 +113,31 @@ pub fn cmd_open(file: &Path, start: Start, mut command: Command) -> Result<i32> 
     let (sender, events) = events(terminal_size);
     let end = Instant::now() + Duration::from_secs(3);
     let open = loop {
+        // First, as a run that is there has the file: to open that tries for a while.
+        if let Some(running) = Attached::new(file)? {
+            if start.start.is_some() || start.work.is_some() || start.read_only || start.anew {
+                bail!(
+                    "{} is running already, and what it may use is said when it starts: \
+                     stop it first",
+                    file.display()
+                );
+            }
+            let work = running.info().work.clone();
+            if let Some(work) = work.filter(|_| !start.no_work) {
+                if std::env::current_dir().ok().as_ref() != Some(&work) {
+                    eprintln!("It is running already, with {} at /work.", work.display());
+                }
+                command.cwd = Some("/work".into());
+            }
+            check_terminal(&command)?;
+            let _raw = command.terminal.then(RawMode::enter);
+            let input = Box::new(io::stdin());
+            let code = running.run(&command, input, &mut pass_on, events, terminal_size)?;
+            return Ok(code);
+        }
         match Open::new(file) {
             Ok(open) => break open,
             Err(e) if e.kind() == ErrorKind::Busy => {
-                if let Some(running) = Attached::new(file)? {
-                    if start.start.is_some()
-                        || start.work.is_some()
-                        || start.read_only
-                        || start.anew
-                    {
-                        bail!(
-                            "{} is running already, and what it may use is said when it starts: \
-                             stop it first",
-                            file.display()
-                        );
-                    }
-                    let work = running.info().work.clone();
-                    if let Some(work) = work.filter(|_| !start.no_work) {
-                        if std::env::current_dir().ok().as_ref() != Some(&work) {
-                            eprintln!("It is running already, with {} at /work.", work.display());
-                        }
-                        command.cwd = Some("/work".into());
-                    }
-                    check_terminal(&command)?;
-                    let _raw = command.terminal.then(RawMode::enter);
-                    let input = Box::new(io::stdin());
-                    let code = running.run(&command, input, &mut pass_on, events, terminal_size)?;
-                    return Ok(code);
-                }
                 // It may be about to start, or to end.
                 if Instant::now() > end {
                     return Err(e.into());

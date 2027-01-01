@@ -487,9 +487,12 @@ fn ask(
     let Ok(door) = serde_json::from_slice::<Key>(&door) else {
         return Ok(None);
     };
-    let found = driver.connect(door.port, PATIENCE);
-    let Some(mut stream) = found.map_err(|_| no_answer(path))? else {
-        return Ok(None);
+    let mut stream = match driver.connect(door.port, PATIENCE) {
+        Ok(Some(stream)) => stream,
+        Ok(None) => return Ok(None),
+        // Who had the file may only have looked at it, and there is nobody where we asked.
+        Err(_) if Free::take(driver, path, Duration::ZERO)?.is_some() => return Ok(None),
+        Err(_) => return Err(no_answer(path)),
     };
     let talk = || -> Result<(TcpStream, RunInfo)> {
         stream.set_nodelay(true)?;

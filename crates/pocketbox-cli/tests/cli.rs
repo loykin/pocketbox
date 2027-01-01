@@ -788,6 +788,49 @@ impl Drop for Killed {
     }
 }
 
+/// Agents send many short commands to a box that runs. None may wait for its file, which the run has:
+/// this is measured against `status`, which only asks the run.
+#[test]
+fn a_box_that_runs_takes_commands_at_once() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = pocketbox(args);
+        command
+            .current_dir(&dir)
+            .env("POCKETBOX_DATA_DIR", dir.path().join("data"))
+            .stdin(Stdio::null());
+        command
+    };
+    assert!(run(&["new", "a.qcow2"]).status().unwrap().success());
+    let mut first = run(&["a.qcow2", "--no-work", "sh", "-c", "echo up; sleep 60"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut up = [0; 3];
+    std::io::Read::read_exact(first.stdout.as_mut().unwrap(), &mut up).unwrap();
+    // The fastest of some, as the computer may be busy.
+    let fastest = |args: &[&str]| {
+        let times = (0..10).map(|_| {
+            let start = Instant::now();
+            let out = run(args).output().unwrap();
+            let errors = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {errors}");
+            start.elapsed()
+        });
+        times.min().unwrap()
+    };
+    let asks = fastest(&["status", "a.qcow2"]);
+    let runs = fastest(&["a.qcow2", "--no-work", "true"]);
+    assert!(run(&["stop", "a.qcow2"]).status().unwrap().success());
+    first.wait().unwrap();
+    assert!(
+        runs < asks + Duration::from_millis(100),
+        "a command took {runs:?}, status {asks:?}"
+    );
+}
+
 /// Nobody is asked about a run that was killed: nobody is there to answer, and a system may take
 /// long to say so.
 #[test]

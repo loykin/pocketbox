@@ -418,10 +418,14 @@ fn a_paused_machine_goes_on_with_its_commands() {
 
     let machine = Machine::open(&path).start().unwrap();
     // Input that nobody takes cannot go on elsewhere.
-    let stuck = machine.command(["sleep", "6"]).input(vec![0; 10 << 20]);
-    let stuck = stuck.spawn().unwrap();
+    // It runs for much longer than a pause tries, and has all that fits when that begins.
+    let stuck = machine.command(["sh", "-c", "echo up; exec sleep 100"]);
+    let stuck = stuck.input(vec![0; 10 << 20]).spawn().unwrap();
+    assert_eq!(stuck.read(&mut first), 3);
+    std::thread::sleep(Duration::from_millis(500));
     assert!(machine.pause().is_err());
     assert_eq!(machine.run(["echo", "on"]).unwrap().text(), "on\n");
+    stuck.kill();
     let _ = stuck.wait();
     machine.pause().unwrap();
     let machine = Machine::open(&path).anew().start().unwrap();
