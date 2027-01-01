@@ -65,6 +65,39 @@ func TestCommands(t *testing.T) {
 		t.Fatalf("%d bytes, %q", back.Len(), errs.String())
 	}
 
+	// Answers to each line, before the next.
+	cmd = machine.Command(ctx, "sh", "-c", "while read a; do echo got $a; done; echo over")
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	answers, answer := io.Pipe()
+	cmd.Stdout = answer
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	lines := bufio.NewReader(answers)
+	for _, word := range []string{"one", "two"} {
+		if _, err := fmt.Fprintln(input, word); err != nil {
+			t.Fatal(err)
+		}
+		if line, err := lines.ReadString('\n'); line != "got "+word+"\n" {
+			t.Fatalf("%q, %v", line, err)
+		}
+	}
+	if err := input.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := lines.ReadString('\n'); line != "over\n" {
+		t.Fatalf("%q, %v", line, err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := input.Write([]byte("late")); err == nil {
+		t.Fatal("it was written")
+	}
+
 	// The program goes on, whatever Go and the machine do with signals. Not on Windows: there Go
 	// itself may not survive this on new processors, https://go.dev/issue/81238.
 	for i := 0; i < 100 && runtime.GOOS != "windows"; i++ {

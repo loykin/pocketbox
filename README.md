@@ -232,11 +232,13 @@ let there = valkey.run(["valkey-cli", "DBSIZE"])?.success()?.text();
 
 - `Machine::open` starts a box and keeps what changes in it. With `temporary` that is forgotten, and many can start from the same file at the same time. `Machine::plain` needs no file.
 - `publish` finds a free port of this computer, which `port` tells. A machine reaches only the hosts of its box and those named with `allow_host`.
+- A name that is not allowed does not exist for the programs in it, and an address refuses them, both at once.
+- With `open_input` a command that was started gets input with `write` while it runs, until `close_input`.
 - It stops with `stop`, or when it is dropped.
 - `Machine::open(file).create(size)` makes the box. While a machine runs, `snapshot` and `backup` keep what is on its disk.
 - `pause` keeps the box with its memory and the commands that run in it. `Machine::open(file).resume().start()` goes on from there, also on another computer. With `temporary` too, many machines start from the same moment, with their servers already up.
 - `pocketbox::boxes` has the rest of what the command does with the files of boxes, such as `restore` and `fetch`. The `kind` of an error says whether a box is in use, for one.
-- The Linux is not in this repository. `pocketbox embed-files guest` writes that of a release to a folder, and with `POCKETBOX_EMBED` naming it your build includes it. Take the library of the same version. Whoever passes such a program on has to provide the source of the parts under the GPL, see [Licence](#licence).
+- The Linux is not in this repository. `pocketbox embed-files guest` writes that of a release to a folder, and with `POCKETBOX_EMBED` naming it your build includes it. Take the library of the same version. `guest_files` says whether a program has it. Where the compiled kernel in it does not fit, as with another version of wasmtime, the first start compiles one, which can take a minute; `on_kernel_compile` tells your program before. Whoever passes such a program on has to provide the source of the parts under the GPL, see [Licence](#licence).
 - On macOS the program needs the entitlement in `scripts/pocketbox.entitlements` to use the hypervisor; without it the JIT runs the guest.
 - The interface may still change.
 

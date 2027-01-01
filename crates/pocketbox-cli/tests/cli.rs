@@ -257,6 +257,21 @@ fn new_cache() -> tempfile::TempDir {
 }
 
 #[test]
+fn it_says_why_the_first_start_takes_long() {
+    let cache = new_cache();
+    let run = || {
+        let mut exec = pocketbox(&["exec", "--", "true"]);
+        let out = exec.env("POCKETBOX_CACHE_DIR", cache.path()).output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let first = run();
+    assert!(first.contains("compiling the Linux kernel"), "{first}");
+    assert_eq!(run(), "");
+}
+
+#[test]
 fn recipes_share_a_base_and_what_was_built() {
     let dir = tempfile::tempdir().unwrap();
     let cache = new_cache();

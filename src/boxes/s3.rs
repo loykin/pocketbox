@@ -45,6 +45,7 @@ pub struct Object {
 }
 
 /// An answer that is an error.
+#[derive(Debug)]
 pub struct Refused {
     pub code: String,
     message: String,

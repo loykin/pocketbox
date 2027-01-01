@@ -1,5 +1,8 @@
 //! A box that runs in this process, from its start until its file is free again, and its commands,
 //! with a terminal or without. Another process can start more of them, and stop or pause it.
+//!
+//! This is what the command `pocketbox` needs, and changes with it. [`Machine`](crate::Machine) is
+//! the one for programs.
 
 pub use super::session::{Command, Event, GRACE, Output, code_of};
 
@@ -20,6 +23,7 @@ use wasmtime::{Result, bail};
 pub type Size = fn() -> (u16, u16);
 
 /// How a box starts this time.
+#[derive(Clone, Debug)]
 pub struct Plan {
     /// Instead of those in its file.
     pub settings: Settings,
@@ -51,6 +55,15 @@ struct Inside {
 fn now() -> u64 {
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     since.unwrap_or_default().as_secs()
+}
+
+impl std::fmt::Debug for Running {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Running")
+            .field("command", &self.command.program)
+            .field("paused", &self.is_paused())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Running {
@@ -107,7 +120,11 @@ impl Running {
             );
             (vm, line)
         } else {
+            let network = cfg.net.enabled;
             let vm = Arc::new(Vm::boot(cfg)?);
+            if !network {
+                no_names(&vm)?;
+            }
             let stream = control::connect(&vm)?;
             let line = Line::new(stream, control::another(&vm), Rest::default());
             (vm, line)
@@ -261,6 +278,15 @@ pub struct Attached {
     info: RunInfo,
 }
 
+impl std::fmt::Debug for Attached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attached")
+            .field("path", &self.path)
+            .field("info", &self.info)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Attached {
     /// None if the box at `path` does not run, or belongs to another user.
     pub fn new(path: &Path) -> crate::Result<Option<Self>> {
@@ -310,6 +336,19 @@ pub(crate) fn sync(vm: &Vm) -> Result<()> {
 /// The guest's clock stood still while it was paused.
 pub(crate) fn set_clock(vm: &Vm) -> Result<()> {
     as_root(vm, "date", &["-s", &format!("@{}", now())])?;
+    Ok(())
+}
+
+/// For a guest without a network, run by root. Nobody answers there what the address of a name is,
+/// and programs would wait for that. With a network the guest writes the file itself, which then
+/// stays in the box. What a user wrote there stays, too.
+#[doc(hidden)]
+pub const NO_NAMES: &str = "f=/etc/resolv.conf; \
+    if [ ! -e $f ] || [ \"$(cat $f)\" = 'nameserver 10.0.2.3' ]; then \
+    rm -f $f; echo 'options timeout:0 attempts:1' > $f; fi";
+
+pub(crate) fn no_names(vm: &Vm) -> Result<()> {
+    as_root(vm, "sh", &["-c", NO_NAMES])?;
     Ok(())
 }
 

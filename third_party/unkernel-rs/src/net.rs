@@ -1301,7 +1301,8 @@ impl NetStack {
                 (0, Vec::new(), "no_ipv6")
             }
         } else if self.cfg.deny_all_egress || !self.is_domain_allowed(&name) {
-            (5, Vec::new(), "deny_allowlist") // REFUSED with zero host UDP egress
+            // NXDOMAIN with zero host UDP egress: musl waits for another answer after REFUSED.
+            (3, Vec::new(), "deny_allowlist")
         } else if qtype == 1 && qclass == 1 {
             let dns_denied = if let Some(mon) = &self.monitor
                 && mon.ask_net()
@@ -1319,7 +1320,7 @@ impl NetStack {
                 false
             };
             if dns_denied {
-                (5, Vec::new(), "deny_user")
+                (3, Vec::new(), "deny_user")
             } else {
                 match resolve_a_records(&name, &self.resolvers) {
                     Ok((raw_ips, lifetime)) => {
@@ -1347,7 +1348,7 @@ impl NetStack {
         };
 
         if let Some(mon) = &self.monitor
-            && (qtype == 1 || rcode == 5)
+            && (qtype == 1 || decision.starts_with("deny_"))
         {
             mon.emit(AuditEvent::NetDns {
                 ts_ms: now_unix_ms(),
@@ -3541,9 +3542,9 @@ mod tests {
         stack.handle_dns_query(&q, GUEST_IP, 53001, DNS_IP);
         assert_eq!(prompts.load(Ordering::SeqCst), 1);
 
-        let reply = stack.recv_frame().expect("expected DNS REFUSED frame");
+        let reply = stack.recv_frame().expect("expected DNS NXDOMAIN frame");
         let dns_payload = &reply[42..];
-        assert_eq!(dns_payload[3] & 0x0f, 5, "expected RCODE=REFUSED (5)");
+        assert_eq!(dns_payload[3] & 0x0f, 3, "expected RCODE=NXDOMAIN (3)");
         let mut sink = [0u8; 64];
         assert!(
             matches!(resolver.recv_from(&mut sink), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
@@ -3577,8 +3578,8 @@ mod tests {
         )?;
         stack2.handle_dns_query(&q, GUEST_IP, 53002, DNS_IP);
         assert_eq!(deny_prompts.load(Ordering::SeqCst), 0);
-        let reply2 = stack2.recv_frame().expect("expected DNS REFUSED frame");
-        assert_eq!(reply2[42 + 3] & 0x0f, 5);
+        let reply2 = stack2.recv_frame().expect("expected DNS NXDOMAIN frame");
+        assert_eq!(reply2[42 + 3] & 0x0f, 3);
         assert!(
             matches!(resolver.recv_from(&mut sink), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
         );

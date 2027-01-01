@@ -1118,8 +1118,12 @@ pub fn prepare_artifacts_for_cpus(
         },
     ));
     let parts = BundleParts::parse(&bundle_bytes)?;
-    let compile = || {
+    let compile = |refused: Option<wasmtime::Error>| {
         load_or_compile(engine, &cwasm_path, cache_mode, || {
+            crate::embedded::compiling(&match refused {
+                Some(e) => format!("the one in this program does not fit: {e:#}"),
+                None => "there is no compiled one for this program yet".into(),
+            });
             let mut wasm = parts.smp_kernel()?;
             if pocketbox_cpu::enabled() {
                 wasm = pocketbox_cpu::patch::hook_kernel(&wasm)?;
@@ -1130,13 +1134,12 @@ pub fn prepare_artifacts_for_cpus(
         })
     };
     // SAFETY: `embedded::write` serialized it. It is refused if this processor or build differs.
-    let ready =
-        embedded_kernel.and_then(|files| unsafe { Module::deserialize(engine, files.kernel) }.ok());
+    let ready = embedded_kernel.map(|files| unsafe { Module::deserialize(engine, files.kernel) });
     let (module, from_cwasm_cache) = match ready {
-        Some(module) => (module, true),
-        None => {
+        Some(Ok(module)) => (module, true),
+        refused => {
             fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
-            compile()?
+            compile(refused.and_then(Result::err))?
         }
     };
     if smp && module.get_export("kw_secondary_entry").is_none() {

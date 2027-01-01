@@ -2,13 +2,14 @@
 
 use crate::args::CommonVmArgs;
 use crate::{lock, private};
+use pocketbox::boxes::running::NO_NAMES;
 use pocketbox::places::cache_dir;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use unkernel_rs::{
-    AuditEvent, MonitorConfig, MountSpec, NetConfig, Vm, VmConfig, open_audit_file,
+    AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig, Vm, VmConfig, open_audit_file,
     terminal_approval_callback,
 };
 use wasmtime::{Result, bail};
@@ -22,12 +23,19 @@ impl CommonVmArgs {
 
     pub fn boot(&self) -> Result<Vm> {
         let mut cfg = self.vm_config(None, None)?;
-        if self.private.is_empty() {
-            return Vm::boot(cfg);
+        if !self.private.is_empty() {
+            cfg.private_disk = Some(private::disk(&self.private)?);
         }
-        cfg.private_disk = Some(private::disk(&self.private)?);
+        let waits_for_names = !cfg.net.enabled && self.distro == "alpine";
         let vm = Vm::boot(cfg)?;
-        private::mount(&vm, &self.private)?;
+        if waits_for_names {
+            let mut script = ExecOptions::shell(NO_NAMES);
+            script.user = Some("root".into());
+            vm.exec(&script)?;
+        }
+        if !self.private.is_empty() {
+            private::mount(&vm, &self.private)?;
+        }
         Ok(vm)
     }
 

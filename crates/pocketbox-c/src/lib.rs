@@ -30,6 +30,7 @@ struct Parts {
     folder: Option<String>,
     env: Vec<(String, String)>,
     input: Option<Vec<u8>>,
+    open: bool,
     timeout: Option<Duration>,
 }
 
@@ -152,6 +153,40 @@ pub extern "C" fn pocketbox_version() -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pocketbox_string_free(text: *mut c_char) {
     unsafe { free_text(text) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pocketbox_carries_linux() -> bool {
+    pocketbox::guest_files().is_some()
+}
+
+/// What a caller wants back. It said that any thread may have it.
+struct Data(*mut c_void);
+
+unsafe impl Send for Data {}
+unsafe impl Sync for Data {}
+
+impl Data {
+    fn get(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_on_kernel_compile(
+    tell: Option<unsafe extern "C" fn(*const c_char, *mut c_void)>,
+    data: *mut c_void,
+) {
+    let data = Data(data);
+    pocketbox::on_kernel_compile(move |why| {
+        if let Some(tell) = tell {
+            let (why, _) = c_text(why.into());
+            unsafe {
+                tell(why, data.get());
+                free_text(why);
+            }
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -483,6 +518,16 @@ pub unsafe extern "C" fn pocketbox_command_input(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_command_open_input(command: *mut Command) {
+    unsafe {
+        add(command, |c| {
+            c.open = true;
+            Ok(())
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pocketbox_command_timeout(command: *mut Command, timeout_ms: u64) {
     unsafe {
         add(command, |c| {
@@ -515,6 +560,9 @@ unsafe fn command<'a>(
     }
     if let Some(input) = &parts.input {
         command = command.input(input.clone());
+    }
+    if parts.open {
+        command = command.open_input();
     }
     if let Some(timeout) = parts.timeout {
         command = command.timeout(timeout);
@@ -605,6 +653,32 @@ pub unsafe extern "C" fn pocketbox_process_read_errors(
     size: usize,
 ) -> usize {
     unsafe { read(process, to, size, Process::read_errors) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_process_write(
+    process: *const Process,
+    bytes: *const c_void,
+    size: usize,
+    error: *mut *mut c_char,
+) -> bool {
+    unsafe {
+        told(error, false, || {
+            let process = known(process, "process")?;
+            if size > 0 {
+                let bytes = known(bytes.cast::<u8>(), "input")?;
+                process.write(std::slice::from_raw_parts(bytes, size))?;
+            }
+            Ok(true)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pocketbox_process_close_input(process: *const Process) {
+    if let Some(process) = unsafe { process.as_ref() } {
+        process.close_input();
+    }
 }
 
 #[unsafe(no_mangle)]

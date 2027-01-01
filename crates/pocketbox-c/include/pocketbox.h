@@ -57,6 +57,14 @@ typedef struct pocketbox_output {
 /* The version of the library. Not to be freed. */
 const char *pocketbox_version(void);
 void pocketbox_string_free(char *text);
+/* Whether the Linux is inside the library. If not, the first machine looks for it in the cache of
+ * this user, or downloads it. */
+bool pocketbox_carries_linux(void);
+/* Has `tell` called with the reason before the kernel is compiled for this computer, by the thread
+ * that starts a machine then. That can take a minute, and is done once. A library with the Linux
+ * inside does it only if the compiled kernel in there does not fit. `data` is passed on, and is used
+ * until this is called again; NULL for `tell` ends it. The reason is freed after the call. */
+void pocketbox_on_kernel_compile(void (*tell)(const char *why, void *data), void *data);
 
 /* A machine with the box in this file, which `pocketbox new` or pocketbox_create made. What changes in it stays,
  * unless it is temporary. */
@@ -135,6 +143,9 @@ void pocketbox_command_folder(pocketbox_command *command, const char *path);
 void pocketbox_command_env(pocketbox_command *command, const char *name, const char *value);
 /* What it reads from its standard input. */
 void pocketbox_command_input(pocketbox_command *command, const void *bytes, size_t size);
+/* Lets one that pocketbox_spawn starts have more input while it runs, after that of
+ * pocketbox_command_input. */
+void pocketbox_command_open_input(pocketbox_command *command);
 /* Has pocketbox_run kill it, and fail, if it takes longer than this. */
 void pocketbox_command_timeout(pocketbox_command *command, uint64_t timeout_ms);
 
@@ -153,13 +164,19 @@ char *pocketbox_process_command(const pocketbox_process *process);
 size_t pocketbox_process_read(const pocketbox_process *process, void *to, size_t size);
 /* The same of its output for errors. */
 size_t pocketbox_process_read_errors(const pocketbox_process *process, void *to, size_t size);
+/* Gives it more to read from its standard input, if that is open. Waits while the command does not
+ * take what is there already. That this returns does not mean that the command has read it. */
+bool pocketbox_process_write(const pocketbox_process *process, const void *bytes, size_t size,
+                             char **error);
+/* Ends its input: the command reads the end of it after what was written. */
+void pocketbox_process_close_input(const pocketbox_process *process);
 /* Asks it to end (SIGTERM), and kills it if it does not within this time. */
 void pocketbox_process_stop(const pocketbox_process *process, uint64_t grace_ms);
 /* Ends it at once. */
 void pocketbox_process_kill(const pocketbox_process *process);
 /* Waits until it ends, and returns what was not read of its output. */
 pocketbox_output *pocketbox_process_wait(const pocketbox_process *process, char **error);
-/* The process goes on, until the machine stops. */
+/* The process goes on, until the machine stops. Its input ends. */
 void pocketbox_process_free(pocketbox_process *process);
 
 /* What there is to do with the files of boxes that do not run. Lists are in JSON, as the command

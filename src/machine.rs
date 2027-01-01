@@ -16,12 +16,13 @@
 use crate::Error;
 use crate::boxes::backup::copy_of;
 use crate::boxes::paused::PauseInfo;
-use crate::boxes::running::{pause, set_clock, sync};
+use crate::boxes::running::{no_names, pause, set_clock, sync};
 use crate::boxes::session::{self, Event, Line, Rest};
 use crate::boxes::{self, ALL_HOSTS, Open, Sent, Settings, Watch, control};
 use crate::error::{ErrorKind, known, outside};
+use crate::input::{Full, Input, Reader};
 use serde::{Deserialize, Serialize};
-use std::io::{self, Cursor};
+use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ use unkernel_rs::{MountSpec, PortForward, RestoreOptions, Vm, VmConfig, VsockStr
 use wasmtime::{Result, bail, format_err};
 
 /// How a [`Machine`] is to start.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 #[must_use]
 pub struct Start {
     file: Option<PathBuf>,
@@ -48,7 +49,7 @@ pub struct Start {
 }
 
 /// What to do with a box that is paused.
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum IfPaused {
     #[default]
     Refuse,
@@ -244,7 +245,12 @@ impl Start {
                 snapshot.restore_with_options(RestoreOptions::new().net(cfg.net))
             })?
         } else {
-            boot(cfg, ports, Vm::boot)?
+            let network = cfg.net.enabled;
+            let (vm, ports) = boot(cfg, ports, Vm::boot)?;
+            if !network {
+                no_names(&vm)?;
+            }
+            (vm, ports)
         };
         let streams = vm.take_kept();
         if streams.len() != before.len() {
@@ -263,7 +269,7 @@ impl Start {
             ports,
             settings,
             has_work,
-            starting: RwLock::default(),
+            starting: Arc::default(),
             running: Arc::default(),
             resumed: Mutex::default(),
         };
@@ -271,10 +277,11 @@ impl Start {
             let line = Arc::new(Line::new(stream, control::another(&vm), ran.rest));
             let command = session::Command {
                 program: ran.program,
+                stdin: ran.open,
                 ..session::Command::default()
             };
             session::go_on(&line, &command, SIZE);
-            let process = machine.follow(line, command, Vec::new());
+            let process = machine.follow(line, command, Input::new(Vec::new(), ran.open));
             machine.resumed.lock().unwrap().push(process);
         }
         if paused.is_some() {
@@ -339,6 +346,9 @@ impl Start {
 struct Ran {
     program: Vec<String>,
     rest: Rest,
+    /// Whether its input goes on.
+    #[serde(default)]
+    open: bool,
 }
 
 impl Ran {
@@ -350,6 +360,7 @@ impl Ran {
         Ok(vec![Self {
             program: info.command.clone(),
             rest: serde_json::from_slice(bytes)?,
+            open: false,
         }])
     }
 }
@@ -403,14 +414,21 @@ pub struct Machine {
     /// With which it started, for when it is paused.
     settings: Settings,
     has_work: bool,
-    /// Held by whoever starts a command, and alone by who pauses.
-    starting: RwLock<()>,
+    /// Held by whoever starts a command or writes to one, and alone by who pauses.
+    starting: Arc<RwLock<()>>,
     running: Arc<Commands>,
     resumed: Mutex<Vec<Process>>,
 }
 
 /// The commands that run, in the order they were started.
-type Commands = Mutex<Vec<(Arc<Line<VsockStream>>, Vec<String>)>>;
+type Commands = Mutex<Vec<Runs>>;
+
+#[derive(Clone)]
+struct Runs {
+    line: Arc<Line<VsockStream>>,
+    program: Vec<String>,
+    input: Arc<Input>,
+}
 
 struct Inside {
     vm: Arc<Vm>,
@@ -490,6 +508,7 @@ impl Machine {
         Command {
             machine: self,
             input: None,
+            open: false,
             timeout: None,
             command: session::Command {
                 program: parts.into_iter().map(Into::into).collect(),
@@ -589,7 +608,8 @@ impl Machine {
     /// the machine goes on.
     ///
     /// Whoever waits for a command in it is told that it was paused. What nobody read of its
-    /// output until then stays with its [`Process`].
+    /// output until then stays with its [`Process`]. One whose input is [open](Command::open_input)
+    /// can be written to again when it goes on.
     pub fn pause(&self) -> crate::Result<()> {
         outside(|| {
             let _alone = self.starting.write().unwrap();
@@ -598,27 +618,38 @@ impl Machine {
             let settings = &self.settings;
             let info = PauseInfo::of_machine(settings, self.has_work);
             // Those of the last look, for what is written about them.
-            let programs = Mutex::new(Vec::new());
+            let looked = Mutex::new(Vec::new());
             let lines = || {
                 let running = self.running.lock().unwrap();
-                let all = running.iter().filter(|(line, _)| line.is_running());
-                let (lines, names) = all.cloned().unzip();
-                *programs.lock().unwrap() = names;
+                let all = running.iter().filter(|one| one.line.is_running());
+                let all: Vec<Runs> = all.cloned().collect();
+                let lines = all.iter().map(|one| one.line.clone()).collect();
+                *looked.lock().unwrap() = all;
                 lines
             };
             let what = |rest: &[Rest]| {
-                // The rest of the input is in this process.
-                if rest.iter().any(|rest| !rest.stdin_over) {
-                    bail!("a command has not taken all of its input yet");
-                }
-                let programs = programs.lock().unwrap();
-                let all = programs.iter().zip(rest).map(|(program, rest)| Ran {
-                    program: program.clone(),
-                    rest: rest.clone(),
+                let all = looked.lock().unwrap();
+                let all = all.iter().zip(rest).map(|(one, rest)| {
+                    let open = !rest.stdin_over;
+                    // What did not arrive yet is in this process.
+                    if open && !one.input.is_idle() {
+                        bail!("a command has not taken all of its input yet");
+                    }
+                    Ok(Ran {
+                        program: one.program.clone(),
+                        rest: rest.clone(),
+                        open,
+                    })
                 });
-                Ok(serde_json::to_vec(&all.collect::<Vec<_>>())?)
+                Ok(serde_json::to_vec(&all.collect::<Result<Vec<_>>>()?)?)
             };
             pause(&inside.vm, inside.kept()?, info, settings, lines, what)?;
+            // Who writes now is not told that it went on with the box.
+            looked
+                .lock()
+                .unwrap()
+                .iter()
+                .for_each(|one| one.input.end());
             there.take().map_or(Ok(()), Inside::end)
         })
     }
@@ -657,41 +688,55 @@ impl Machine {
         &self,
         line: Arc<Line<VsockStream>>,
         command: session::Command,
-        input: Vec<u8>,
+        input: Arc<Input>,
     ) -> Process {
         let program = command.program.clone();
         line.set_running();
         let running = self.running.clone();
-        let one = (line.clone(), program.clone());
-        running.lock().unwrap().push(one);
+        running.lock().unwrap().push(Runs {
+            line: line.clone(),
+            program: program.clone(),
+            input: input.clone(),
+        });
         let shared = Arc::new(Shared::default());
         let (signals, events) = channel();
         {
-            let shared = shared.clone();
+            let (shared, input) = (shared.clone(), input.clone());
             std::thread::spawn(move || {
                 let mut output = |errors: bool, bytes: &[u8]| {
                     shared.add(errors, bytes);
                     Ok(())
                 };
-                let input = Box::new(Cursor::new(input));
+                let from = Box::new(Reader(input.clone()));
                 let to = line.clone();
-                let run = || session::run(to, &command, input, &mut output, events, SIZE);
+                let run = || session::run(to, &command, from, &mut output, events, SIZE);
                 // Whoever waits is always told.
                 let end = catch_unwind(AssertUnwindSafe(run))
                     .unwrap_or_else(|_| Err(format_err!("the connection to it broke")));
                 let mut all = running.lock().unwrap();
-                all.retain(|(other, _)| !Arc::ptr_eq(other, &line));
+                all.retain(|other| !Arc::ptr_eq(&other.line, &line));
                 drop((all, line));
                 let end = outside(|| end).map_err(|e| (e.kind(), format!("{e:#}")));
                 shared.said.lock().unwrap().end = Some(end);
                 shared.more.notify_all();
+                input.end();
             });
         }
         Process {
             shared,
             signals,
             program,
+            input,
+            starting: self.starting.clone(),
         }
+    }
+}
+
+impl std::fmt::Debug for Machine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Machine")
+            .field("ports", &self.ports)
+            .finish_non_exhaustive()
     }
 }
 
@@ -707,7 +752,20 @@ pub struct Command<'a> {
     machine: &'a Machine,
     command: session::Command,
     input: Option<Vec<u8>>,
+    open: bool,
     timeout: Option<Duration>,
+}
+
+// Without its variables and input, which may be secret.
+impl std::fmt::Debug for Command<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Command")
+            .field("program", &self.command.program)
+            .field("user", &self.command.user)
+            .field("folder", &self.command.cwd)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Command<'_> {
@@ -735,6 +793,14 @@ impl Command<'_> {
         self
     }
 
+    /// Lets a command that is [started](Self::spawn) have more input while it runs, with
+    /// [`Process::write`]. It comes after that of [`input`](Self::input), if there is some, and ends
+    /// with [`Process::close_input`].
+    pub fn open_input(mut self) -> Self {
+        self.open = true;
+        self
+    }
+
     /// Kills it if [`output`](Self::output) has to wait longer than this.
     pub fn timeout(mut self, time: Duration) -> Self {
         self.timeout = Some(time);
@@ -757,6 +823,8 @@ impl Command<'_> {
     fn wait(self) -> Result<Option<Output>> {
         let timeout = self.timeout;
         let process = self.spawn()?;
+        // Nobody could write to it.
+        process.close_input();
         let Some(timeout) = timeout else {
             return Ok(Some(process.wait()?));
         };
@@ -778,27 +846,33 @@ impl Command<'_> {
             machine,
             mut command,
             input,
+            open,
             ..
         } = self;
         if command.program.is_empty() {
             bail!("there is no command to run");
         }
-        command.stdin = input.is_some();
+        command.stdin = open || input.is_some();
         let settings = &machine.settings;
         command.or(&settings.env, &settings.user, &settings.workdir);
         let _starting = machine.starting.read().unwrap();
         let line = Arc::new(machine.connect()?);
         session::start(&line, &command, SIZE)?;
-        Ok(machine.follow(line, command, input.unwrap_or_default()))
+        let input = Input::new(input.unwrap_or_default(), open);
+        Ok(machine.follow(line, command, input))
     }
 }
 
 /// A command that runs in a [`Machine`]. What it says is kept here until it is read. It goes on if
-/// this is dropped, until the machine stops, and what it says then is lost.
+/// this is dropped, until the machine stops, with the end of its input, and what it says then is
+/// lost.
 pub struct Process {
     shared: Arc<Shared>,
     signals: Sender<Event>,
     program: Vec<String>,
+    input: Arc<Input>,
+    /// That of the machine.
+    starting: Arc<RwLock<()>>,
 }
 
 /// What a command says, and who waits for more.
@@ -824,8 +898,17 @@ impl Shared {
     }
 }
 
+impl std::fmt::Debug for Process {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Process")
+            .field("command", &self.program)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
+        self.close_input();
         // The command may go on for long.
         let said = &mut *self.shared.said.lock().unwrap();
         said.unwanted = true;
@@ -909,6 +992,42 @@ impl Process {
         which(&mut said).read(to)
     }
 
+    /// Gives it more to read from its standard input, if that is [open](Command::open_input).
+    /// Waits while the command does not take what is there already. That this returns does not
+    /// mean that the command has read it.
+    pub fn write(&self, mut bytes: &[u8]) -> crate::Result<()> {
+        while !bytes.is_empty() {
+            self.input.wait_for_room();
+            let written = {
+                // All of it goes on with the box, or comes too late.
+                let _starting = self.starting.read().unwrap();
+                self.input.write(bytes)
+            };
+            match written {
+                Ok(count) => bytes = &bytes[count..],
+                Err(Full::Closed) => {
+                    return Err(Error::other("the input of the command is not open"));
+                }
+                Err(Full::Over) => {
+                    let said = self.shared.said.lock().unwrap();
+                    let runs = |said: &mut Said| said.end.is_none();
+                    let said = self.shared.more.wait_while(said, runs).unwrap();
+                    return match &said.end {
+                        Some(Err((kind, why))) => outside(|| Err(known(*kind, why))),
+                        _ => Err(Error::other("the command has ended")),
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends its input: the command reads the end of it after what was written. Without
+    /// [`open_input`](Command::open_input) that was so from the start.
+    pub fn close_input(&self) {
+        self.input.close();
+    }
+
     /// Asks it to end (SIGTERM), and kills it if it does not within `grace`.
     pub fn stop(&self, grace: Duration) {
         let _ = self.signals.send(Event::Stop("TERM", grace));
@@ -953,6 +1072,7 @@ impl Process {
 
 /// How a command ended, and what it said.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Output {
     /// Its exit status; 128 and the number of the signal, if one ended it.
     pub code: i32,
@@ -991,12 +1111,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn threads_can_share_machines_and_processes() {
+        fn all<T: Send + Sync + std::fmt::Debug>() {}
+        all::<Start>();
+        all::<Machine>();
+        all::<Process>();
+        all::<Output>();
+        all::<Error>();
+    }
+
+    #[test]
     fn nothing_is_kept_of_what_nobody_can_read() {
         let shared = Arc::new(Shared::default());
         let process = Process {
             shared: shared.clone(),
             signals: channel().0,
             program: Vec::new(),
+            input: Input::new(Vec::new(), true),
+            starting: Arc::default(),
         };
         shared.add(false, b"out");
         shared.add(true, b"err");

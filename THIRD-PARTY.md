@@ -10,11 +10,13 @@ Changed there, in what is listed here only (compare with that commit), and witho
 - `embedded.rs`, `cache.rs`, `host.rs`: a guest the program carries itself, with a kernel for any processor the engine runs on
 - `disk.rs`, `embedded.rs`, `host.rs`: a root disk that is not a file
 - `net.rs`: connections to published ports are taken at once instead of every 15 ms, asked for again soon when the guest had no room, and wait instead of being dropped when there are too many, and end an older connection the guest still has with the same port
+- `net.rs`: a name that is not allowed does not exist, where it is refused there and musl goes on waiting
 - `disk.rs`, `embedded.rs`, `host.rs`, `main.rs`: disks the program brings itself, for each VM its own, and what new disks are made from
 - `disk.rs`, `host.rs`, `lib.rs`: a second writable disk, with a label of its own
 - `kwtty.rs`, `host.rs`: command output as it arrives
 - `kwtty.rs`, `vsock.rs`: retry a refused connection as soon as the guest signals that kwtty is listening
 - `cache.rs`: use the locally built SMP kernel and keep the release pins for distro images
+- `cache.rs`, `embedded.rs`: tells the program before it compiles the kernel, and why
 - `cache.rs`: no warning about a kernel without `atomic.fence`, as ours makes its barriers of an atomic store and load instead
 - `host.rs`: accept the kernel's two IRQ_SYNC progress notifications
 - `host.rs`: reuse finished fork workers within one VM through `pocketbox-cpu`, retaining the worker limit and sandbox

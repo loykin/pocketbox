@@ -335,11 +335,15 @@ type Cmd struct {
 	machine *Machine
 	context context.Context
 	started bool
+	// Whether it gets more input while it runs.
+	open bool
 	// Until Wait frees it.
 	lock    sync.Mutex
 	process *C.pocketbox_process
 	copies  sync.WaitGroup
-	ended   chan struct{}
+	// Those that use the process without the lock.
+	writes sync.WaitGroup
+	ended  chan struct{}
 	// The first error of Stdout or Stderr.
 	lost error
 }
@@ -425,6 +429,9 @@ func (c *Cmd) spawn() error {
 	}
 	if len(c.Stdin) > 0 {
 		C.pocketbox_command_input(command, unsafe.Pointer(&c.Stdin[0]), C.size_t(len(c.Stdin)))
+	}
+	if c.open {
+		C.pocketbox_command_open_input(command)
 	}
 	var why *C.char
 	c.process = C.pocketbox_spawn(c.machine.machine, command, &why)
@@ -513,6 +520,57 @@ func (c *Cmd) copy(to io.Writer, read func(unsafe.Pointer, C.size_t) C.size_t) {
 	}()
 }
 
+// StdinPipe is for input while the command runs, after that of Stdin. Close ends it, as Wait does
+// not. It has to be called before Start, or for a command of Resumed, whose input goes on if it
+// was open.
+func (c *Cmd) StdinPipe() (io.WriteCloser, error) {
+	if c.started {
+		return nil, errors.New("the command was started before")
+	}
+	c.open = true
+	return &pipe{c: c}, nil
+}
+
+type pipe struct {
+	c *Cmd
+	// One after the other, and not while the process is freed.
+	lock sync.Mutex
+}
+
+func (p *pipe) Write(bytes []byte) (int, error) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	// A piece at a time, as the command can end, and be freed, in between.
+	written := 0
+	for written < len(bytes) {
+		piece := bytes[written:min(written+32<<10, len(bytes))]
+		if err := p.c.write(piece); err != nil {
+			return written, err
+		}
+		written += len(piece)
+	}
+	return written, nil
+}
+
+func (c *Cmd) write(piece []byte) error {
+	c.lock.Lock()
+	if c.process == nil {
+		c.lock.Unlock()
+		return io.ErrClosedPipe
+	}
+	process := c.process
+	c.writes.Add(1)
+	c.lock.Unlock()
+	defer c.writes.Done()
+	var why *C.char
+	return done(C.pocketbox_process_write(process, unsafe.Pointer(&piece[0]), C.size_t(len(piece)), &why), &why)
+}
+
+func (p *pipe) Close() error {
+	p.c.signal(func() { C.pocketbox_process_close_input(p.c.process) })
+	return nil
+}
+
 // Stop asks the command to end, and kills it if it does not within grace. Wait is still to be called.
 func (c *Cmd) Stop(grace time.Duration) {
 	c.signal(func() { C.pocketbox_process_stop(c.process, C.uint64_t(grace.Milliseconds())) })
@@ -538,9 +596,12 @@ func (c *Cmd) Wait() error {
 	output := C.pocketbox_process_wait(c.process, &why)
 	close(c.ended)
 	c.lock.Lock()
-	C.pocketbox_process_free(c.process)
+	process := c.process
 	c.process = nil
 	c.lock.Unlock()
+	// They fail now, as it is over.
+	c.writes.Wait()
+	C.pocketbox_process_free(process)
 	defer C.pocketbox_output_free(output)
 	if output != nil && output.code == 0 {
 		return c.lost

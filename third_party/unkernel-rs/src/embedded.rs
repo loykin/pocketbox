@@ -54,6 +54,23 @@ pub unsafe fn provide(files: Files) {
     let _ = FILES.set(files);
 }
 
+/// Gets the reason why a kernel is compiled.
+pub type Tell = Arc<dyn Fn(&str) + Send + Sync>;
+
+static TELL: Mutex<Option<Tell>> = Mutex::new(None);
+
+/// Has `tell` called before a kernel is compiled, which takes long.
+pub fn tell_of_compiling(tell: Tell) {
+    *TELL.lock().unwrap() = Some(tell);
+}
+
+pub(crate) fn compiling(why: &str) {
+    let tell = TELL.lock().unwrap().clone();
+    if let Some(tell) = tell {
+        tell(why);
+    }
+}
+
 pub(crate) fn get() -> Option<&'static Files> {
     FILES.get()
 }

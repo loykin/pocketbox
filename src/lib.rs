@@ -7,16 +7,16 @@
 //! What it is made of itself does not show: of other libraries, only the traits of serde are part of
 //! the interface.
 
-#![warn(missing_docs)]
+#![warn(missing_docs, missing_debug_implementations)]
 
 pub mod boxes;
 mod embedded;
 mod error;
+mod input;
 pub mod machine;
 pub mod places;
 
-#[doc(hidden)]
-pub use embedded::files as guest_files;
+pub use embedded::{GuestFile, guest_files};
 pub use error::{Error, ErrorKind, Result};
 pub use machine::{Machine, Output, Process};
 
@@ -28,6 +28,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `Config` needs `macos_use_mach_ports(false)` then: wasmtime allows only one way in a process.
 pub fn use_signals() {
     unkernel_rs::FAULTS_AS_SIGNALS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Has `tell` called with the reason before the kernel is compiled for this computer, by whichever
+/// thread starts a machine then. That can take a minute, and is done once: what came out is kept in
+/// [`places::cache_dir`]. A program that [carries](guest_files) a compiled one does it only if that
+/// does not fit, as after it was built with another version of wasmtime. The last `tell` counts.
+pub fn on_kernel_compile(tell: impl Fn(&str) + Send + Sync + 'static) {
+    unkernel_rs::embedded::tell_of_compiling(std::sync::Arc::new(tell));
 }
 
 /// Makes VMs of this process use our engine, and the guest in the executable if there is one. The

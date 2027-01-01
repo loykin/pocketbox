@@ -2,7 +2,7 @@
 
 use pocketbox::boxes::running::{Command, Event, Plan, Running};
 use pocketbox::boxes::{self, Open, Settings, State};
-use pocketbox::{ErrorKind, Machine};
+use pocketbox::{ErrorKind, Machine, Process};
 use std::io::{Cursor, Read, empty};
 use std::path::Path;
 use std::sync::mpsc::channel;
@@ -493,6 +493,108 @@ fn a_command_that_does_not_take_its_input_can_be_ended() {
     assert!(start.elapsed() < Duration::from_secs(4));
     let left = machine.run(["pgrep", "sleep"]).unwrap();
     assert_eq!(left.text(), "");
+}
+
+#[test]
+fn a_command_gets_input_while_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_box(dir.path(), "a.qcow2");
+    let machine = Machine::open(&path).start().unwrap();
+    let line = |process: &Process| {
+        let (mut line, mut piece) = (Vec::new(), [0; 1]);
+        while !line.ends_with(b"\n") && process.read(&mut piece) != 0 {
+            line.extend(piece);
+        }
+        String::from_utf8(line).unwrap()
+    };
+    let talk = "while read a; do echo \"got $a\"; done; echo over; exit 3";
+    let begin = || machine.command(["sh", "-c", talk]).open_input();
+    let process = begin().input("one\n").spawn().unwrap();
+    assert_eq!(line(&process), "got one\n");
+    // An answer to each, before the next.
+    for word in ["two", "three"] {
+        process.write(format!("{word}\n").as_bytes()).unwrap();
+        assert_eq!(line(&process), format!("got {word}\n"));
+    }
+    process.close_input();
+    assert!(process.write(b"late\n").is_err());
+    let end = process.wait().unwrap();
+    assert_eq!((end.code, &*end.text()), (3, "over\n"));
+    assert!(process.write(b"later\n").is_err());
+
+    // Much more than there is room for, to one that takes it, and to one that does not.
+    let much = vec![b'x'; 3_000_000];
+    let count = machine.command(["wc", "-c"]).open_input().spawn().unwrap();
+    count.write(&much).unwrap();
+    count.close_input();
+    assert_eq!(count.wait().unwrap().text().trim(), "3000000");
+    let deaf = machine.command(["sleep", "100"]).open_input().spawn();
+    let deaf = deaf.unwrap();
+    std::thread::scope(|scope| {
+        let write = scope.spawn(|| deaf.write(&much));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!write.is_finished());
+        deaf.kill();
+        assert!(write.join().unwrap().is_err());
+    });
+    // Nobody can write to these any more.
+    assert_eq!(begin().output().unwrap().text(), "over\n");
+    let left = "cat > /dev/null; touch /tmp/left";
+    drop(machine.command(["sh", "-c", left]).open_input().spawn());
+    let long = Duration::from_secs(10);
+    machine.wait_for(["test", "-e", "/tmp/left"], long).unwrap();
+    let none = machine.command(["sleep", "1"]).spawn().unwrap();
+    assert!(none.write(b"x").is_err());
+
+    // It goes on with the box.
+    let process = begin().spawn().unwrap();
+    process.write(b"before\n").unwrap();
+    machine.pause().unwrap();
+    let error = process.write(b"x\n").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Stopped);
+    let first = process.text();
+    let machine = Machine::open(&path).resume().start().unwrap();
+    let resumed = machine.resumed();
+    let again = resumed
+        .iter()
+        .find(|p| p.command().last().unwrap() == talk)
+        .unwrap();
+    again.write(b"after\n").unwrap();
+    again.close_input();
+    let end = again.wait().unwrap();
+    let all = first + &end.text();
+    assert_eq!((end.code, &*all), (3, "got before\ngot after\nover\n"));
+    machine.stop().unwrap();
+}
+
+#[test]
+fn names_that_are_not_there_are_told_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_box(dir.path(), "a.qcow2");
+    let soon = |machine: &Machine| {
+        let since = Instant::now();
+        let look = machine.run(["getent", "hosts", "blocked.example.com"]);
+        assert_ne!(look.unwrap().code, 0);
+        assert!(since.elapsed() < Duration::from_secs(3), "{since:?}");
+        machine.run(["cat", "/etc/resolv.conf"]).unwrap().text()
+    };
+    let start = |start: pocketbox::machine::Start| start.start().unwrap();
+    let plain = soon(&start(Machine::plain().memory(256)));
+    assert!(plain.contains("timeout:0"), "{plain}");
+    let none = soon(&start(Machine::open(&path)));
+    let some = soon(&start(Machine::open(&path).allow_host("example.org")));
+    let ports = soon(&start(Machine::open(&path).publish(80)));
+    assert!(some.contains("nameserver") && ports == some, "{some}");
+    // What the network left in the box is no good without one.
+    let machine = start(Machine::open(&path));
+    assert_eq!(soon(&machine), none);
+    // What a user wrote is.
+    let write = "echo 'nameserver 127.0.0.1' | sudo tee /etc/resolv.conf";
+    machine.run(["sh", "-c", write]).unwrap().success().unwrap();
+    machine.stop().unwrap();
+    let machine = start(Machine::open(&path));
+    let there = machine.run(["cat", "/etc/resolv.conf"]).unwrap().text();
+    assert_eq!(there, "nameserver 127.0.0.1\n");
 }
 
 // Windows does not let anybody rename a file that is open.

@@ -94,7 +94,7 @@ The tests run at the same time, each with its own port and data, and leave the b
 
 ## From Go
 
-[go](go) is a package that starts machines in a Go program, runs commands in them, connects to their ports, and makes, keeps and pauses their boxes. It needs cgo and the library in its folder `lib`:
+[go](go) is a package that starts machines in a Go program, runs commands in them and talks with them while they run, connects to their ports, and makes, keeps and pauses their boxes. It needs cgo and the library in its folder `lib`:
 
 ```sh
 scripts/lib.sh

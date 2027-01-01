@@ -52,6 +52,9 @@ fn main() -> ExitCode {
 
 fn run() -> Result<i32> {
     pocketbox::prepare();
+    pocketbox::on_kernel_compile(|why| {
+        eprintln!("pocketbox: compiling the Linux kernel, which can take a minute: {why}");
+    });
     let mut args = pack::install(std::env::args_os().collect())?;
     let runs = |args: &[OsString]| {
         let runs = |arg: &OsString| ["open", "resume", "exec", "shell"].iter().any(|c| arg == c);

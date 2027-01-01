@@ -109,10 +109,18 @@ static void boxes(const char *folder) {
     failed("the file of the box is NULL", __LINE__);
 }
 
+static void compiles(const char *why, void *data) {
+    printf("the kernel is compiled: %s\n", why);
+    ++*(int *)data;
+}
+
 /* The argument is an empty folder for boxes. */
 int main(int count, char **arguments) {
     CHECK(count == 2);
     CHECK(!strcmp(pocketbox_version(), POCKETBOX_VERSION));
+
+    int compiled = 0;
+    pocketbox_on_kernel_compile(compiles, &compiled);
 
     /* Mistakes are told, and never end the program. */
     CHECK(!pocketbox_start(NULL, &error));
@@ -144,6 +152,9 @@ int main(int count, char **arguments) {
     pocketbox_machine *second = pocketbox_start(options, &error);
     CHECK(second);
     pocketbox_options_free(options);
+    /* With the Linux inside, it is there as soon as it starts. */
+    CHECK(!pocketbox_carries_linux() || !compiled);
+    pocketbox_on_kernel_compile(NULL, NULL);
     CHECK(pocketbox_port(machine, 8080, &error) > 0);
     CHECK(pocketbox_port(machine, 8080, &error) != pocketbox_port(second, 8080, &error));
     CHECK(pocketbox_port(machine, 80, &error) == -1);
@@ -197,6 +208,32 @@ int main(int count, char **arguments) {
     CHECK(pocketbox_process_read(server, piece, 1) == 0);
     pocketbox_output_free(end);
     pocketbox_process_free(server);
+
+    /* One that gets its input while it runs. */
+    pocketbox_command *talk = command("while read a; do echo \"got $a\"; done; exit 4");
+    pocketbox_command_open_input(talk);
+    pocketbox_process *talks = pocketbox_spawn(machine, talk, &error);
+    CHECK(talks);
+    pocketbox_command_free(talk);
+    char answer[9] = {0};
+    for (int i = 0; i < 2; i++) {
+        CHECK(pocketbox_process_write(talks, "one\n", 4, &error));
+        for (size_t size = 0; size < 8;) {
+            size_t more = pocketbox_process_read(talks, answer + size, 8 - size);
+            CHECK(more);
+            size += more;
+        }
+        CHECK(!strcmp(answer, "got one\n"));
+    }
+    CHECK(!pocketbox_process_write(talks, NULL, 1, &error));
+    failed("the input is NULL", __LINE__);
+    pocketbox_process_close_input(talks);
+    CHECK(!pocketbox_process_write(talks, "two\n", 4, &error));
+    failed("not open", __LINE__);
+    end = pocketbox_process_wait(talks, &error);
+    CHECK(end && end->code == 4 && !end->out_size);
+    pocketbox_output_free(end);
+    pocketbox_process_free(talks);
 
     /* It is there after the machine, and freed later. */
     pocketbox_command *sleeps = command("sleep 50");
