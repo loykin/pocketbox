@@ -61,8 +61,9 @@ mod tests {
     fn a_build_and_a_program_get_the_same_kernel() {
         let script = include_str!("../scripts/kernel.sh");
         let (release, pin) = (KERNEL_RELEASE, DEFAULT_BUNDLE_SHA256);
-        for line in [format!("release={release}\n"), format!("pin={pin}\n")] {
-            assert!(script.contains(&line), "{line}");
+        for line in [format!("release={release}"), format!("pin={pin}")] {
+            // Git may give it the line ends of Windows.
+            assert!(script.lines().any(|other| other == line), "{line}");
         }
         assert!(script.contains(&format!("/v{DEFAULT_UNKERNEL_VERSION}/unkernel.wasm")));
     }
