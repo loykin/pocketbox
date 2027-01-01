@@ -3,7 +3,7 @@
 
 use super::image::BUSYBOX;
 use super::recipe::Step;
-use super::{SKIPPED, hex, new_archive};
+use super::{archive_script, hex, new_archive};
 use crate::args::CommonVmArgs;
 use pocketbox::ErrorKind;
 use pocketbox::boxes::{self, Open, Settings};
@@ -20,6 +20,10 @@ use wasmtime::{Result, bail, format_err};
 
 /// Where the guest sees what is copied into it. It is not in the result.
 const SHARED: &str = "/mnt/pocketbox";
+
+/// Goes into all names in the cache. Another one if what is there is not to be used any more: the first
+/// ones may have come of folders that were mounted.
+const FORMAT: &str = "steps 2";
 
 /// As large as a box can get.
 const SIZE: u64 = 32 << 30;
@@ -61,7 +65,7 @@ impl Steps<'_> {
     /// Gives an archive of all files after the last step, or the exit status of the one that failed.
     pub fn run(&self) -> Result<std::result::Result<File, i32>> {
         let shared = tempfile::tempdir()?;
-        let mut keys = vec![name_of(&["steps", &self.base])];
+        let mut keys = vec![name_of(&[FORMAT, &self.base])];
         let mut copies = Vec::new();
         for (i, step) in self.list.iter().enumerate() {
             let what = match step {
@@ -80,8 +84,9 @@ impl Steps<'_> {
             let around = format!("{:?} {:?}", self.workdir, self.env);
             keys.push(name_of(&[&keys[i], &around, &what]));
         }
-        // What the commands take from there may be something else next time.
-        let refresh = self.refresh || !self.vm.mounts.is_empty();
+        // What the commands take from there may be something else next time, and the keys do not tell.
+        let keeps = self.vm.mounts.is_empty();
+        let refresh = self.refresh || !keeps;
         let last = keys.last().unwrap();
         if !refresh && let Some(file) = super::kept(self.cache, last) {
             eprintln!("All steps were done already (--refresh does them again).");
@@ -90,9 +95,17 @@ impl Steps<'_> {
 
         std::fs::create_dir_all(self.cache)?;
         let output = std::path::absolute(self.output)?.display().to_string();
-        let path = self
-            .cache
-            .join(format!("{}.qcow2", name_of(&[&keys[0], &output])));
+        // So nothing of it is where others look. It goes after the machine, which has the file.
+        let alone = match keeps {
+            true => None,
+            false => Some(
+                tempfile::Builder::new()
+                    .prefix("new-")
+                    .tempdir_in(self.cache)?,
+            ),
+        };
+        let dir = alone.as_ref().map_or(self.cache, |dir| dir.path());
+        let path = dir.join(format!("{}.qcow2", name_of(&[&keys[0], &output])));
         let done = match rewind(&path, &keys[..if refresh { 1 } else { keys.len() }])? {
             Some(done) => done,
             None => {
@@ -138,18 +151,19 @@ impl Steps<'_> {
                 }
                 _ => unreachable!("each copy was gathered"),
             }
-            machine.snapshot(&keys[i + 1])?;
+            if keeps {
+                machine.snapshot(&keys[i + 1])?;
+            }
         }
         let mut archive = new_archive(self.cache)?;
-        let skip = SKIPPED.map(|(name, _)| name).join("|");
-        let pack = format!("cd / && ls -A | grep -vxE '{skip}' | tar -cf - -T -");
-        let code = self.follow(self.tool(&machine, &["sh", "-c", &pack]), &mut archive)?;
+        let pack = self.tool(&machine, &["sh", "-c", &archive_script()]);
+        let code = self.follow(pack, &mut archive)?;
         if code != 0 {
             bail!("the guest could not hand over its files");
         }
         machine.stop()?;
         let file = archive.reopen()?;
-        if self.vm.mounts.is_empty() {
+        if keeps {
             super::keep(archive, self.cache, last)?;
         }
         Ok(Ok(file))

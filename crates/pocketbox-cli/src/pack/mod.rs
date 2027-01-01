@@ -179,7 +179,10 @@ fn run(vm: &CommonVmArgs, image: Option<Image>, opts: Options) -> Result<i32> {
         image.root()?
     } else {
         let key = cache_key(&cfg, origin.as_ref(), &opts.run);
-        let kept = kept(&opts.cache, &key).filter(|_| !opts.refresh && !opts.run.is_empty());
+        // What the commands take from mounted directories may be other files next time, and the key
+        // does not tell. So nothing is taken from the cache then, nor put there.
+        let keeps = !opts.run.is_empty() && cfg.mounts.is_empty();
+        let kept = kept(&opts.cache, &key).filter(|_| keeps && !opts.refresh);
         from_archive(match kept {
             Some(archive) => {
                 eprintln!(
@@ -187,7 +190,7 @@ fn run(vm: &CommonVmArgs, image: Option<Image>, opts: Options) -> Result<i32> {
                 );
                 archive
             }
-            None => match build(cfg, &opts, &key)? {
+            None => match build(cfg, &opts, keeps.then_some(&key))? {
                 Ok(archive) => archive,
                 Err(code) => return Ok(code),
             },
@@ -295,10 +298,13 @@ fn kept(cache: &Path, key: &str) -> Option<File> {
     Some(file)
 }
 
-/// Runs the commands in a guest and gives an archive of its files, or a command's exit code.
-fn build(cfg: VmConfig, opts: &Options, key: &str) -> Result<std::result::Result<File, i32>> {
-    // What the commands took from mounted directories may be other files next time.
-    let cache = (!opts.run.is_empty() && cfg.mounts.is_empty()).then_some(&opts.cache);
+/// Runs the commands in a guest and gives an archive of its files, or a command's exit code. It
+/// is kept under `key`, if there is one.
+fn build(
+    cfg: VmConfig,
+    opts: &Options,
+    key: Option<&String>,
+) -> Result<std::result::Result<File, i32>> {
     let vm = Vm::boot(cfg)?;
     for command in &opts.run {
         eprintln!("+ {command}");
@@ -309,24 +315,18 @@ fn build(cfg: VmConfig, opts: &Options, key: &str) -> Result<std::result::Result
             return Ok(Err(code));
         }
     }
-    let mut archive = match cache {
-        Some(dir) => new_archive(dir)?,
+    let mut archive = match key {
+        Some(_) => new_archive(&opts.cache)?,
         None => tempfile::NamedTempFile::new()?,
     };
-    let skip = SKIPPED.map(|(name, _)| name).join("|");
-    let code = guest(
-        &vm,
-        &format!("cd / && ls -A | grep -vxE '{skip}' | tar -cf - -T -"),
-        opts.timeout_ms,
-        &mut archive,
-    )?;
+    let code = guest(&vm, &archive_script(), opts.timeout_ms, &mut archive)?;
     vm.shutdown();
     if code != 0 {
         bail!("the guest could not hand over its files");
     }
     let file = archive.reopen()?;
-    if let Some(dir) = cache {
-        keep(archive, dir, key)?;
+    if let Some(key) = key {
+        keep(archive, &opts.cache, key)?;
     }
     Ok(Ok(file))
 }
@@ -357,6 +357,27 @@ fn forget_oldest(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A shell script that writes an archive of the guest's files to its output.
+///
+/// What the host lends the guest is taken away first, as it is not for those who get the result. The
+/// kernel is asked what that is: it knows of links in a path, and of what a command mounted again.
+/// To leave these paths out would not do, as the image may have files below them.
+fn archive_script() -> String {
+    let skip = SKIPPED.map(|(name, _)| name).join("|");
+    // The last one first, as it may lie in or over another. Spaces in a path are octal there.
+    format!(
+        r#"while :; do
+            on=
+            while read -r _ path kind _; do
+                if [ "$kind" = 9p ]; then on=$path; fi
+            done < /proc/mounts || exit
+            [ "$on" ] || break
+            {BUSYBOX} umount -l "$(printf %b "$on")" || exit
+        done
+        cd / && ls -A | grep -vxE '{skip}' | tar -cf - -T -"#
+    )
 }
 
 /// Runs a shell command as root with its output to `out`.

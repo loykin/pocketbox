@@ -470,6 +470,66 @@ fn steps_on_an_image_run_again_from_what_changed() {
     assert!(said.contains("the image is for amd64"), "{said}");
 }
 
+/// What the host lends to the commands of a pack is not for those who get the executable, and the
+/// next one that is made without it does not have what came of it.
+#[test]
+fn a_pack_has_nothing_of_the_folders_mounted_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = new_cache();
+    let path = |name: &str| dir.path().join(name);
+    std::fs::create_dir_all(path("lent/sub")).unwrap();
+    std::fs::write(path("lent/of-the-host"), "secret\n").unwrap();
+    // On one that has files, with a space, one in another, and by a link.
+    let lent = path("lent").display().to_string();
+    let mounts = [
+        "/work:ro",
+        "/etc/apk:ro",
+        "/srv/a b",
+        "/srv/a b/sub",
+        "/var/run/lent",
+        "/opt/x:ro",
+    ];
+    let mounts = mounts.map(|to| format!("{lent}:{to}"));
+    // A command may show it elsewhere, too.
+    let command = "test -f /work/of-the-host && echo lent > /result || echo none > /result; \
+                   mkdir -p /srv/again; mount --bind /work /srv/again; true";
+    let steps = format!(
+        "output = 'app.exe'\nsteps = [{{ run = '{command}' }}]\n[start]\ncommand = ['sh']\n"
+    );
+    std::fs::write(path("steps.toml"), steps).unwrap();
+    let run = format!("output = 'app.exe'\nrun = ['{command}']\n[start]\ncommand = ['sh']\n");
+    std::fs::write(path("run.toml"), run).unwrap();
+
+    for recipe in ["steps.toml", "run.toml"] {
+        let pack = |with: &[String]| {
+            let mut command = pocketbox(&["pack", "-f", recipe, "--cache-dir"]);
+            command.arg(cache.path()).current_dir(dir.path());
+            for mount in with {
+                command.args(["--mount", mount]);
+            }
+            let out = command.output().unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{recipe}: {err}");
+            let look = "cat /result; find / -xdev -name of-the-host; ls /etc/apk/world";
+            let out = Command::new(path("app.exe"))
+                .args(["--pocketbox", "exec", "--", "sh", "-c", look])
+                .output()
+                .unwrap();
+            (err, String::from_utf8(out.stdout).unwrap())
+        };
+        let (_, seen) = pack(&mounts);
+        assert_eq!(seen, "lent\n/etc/apk/world\n", "{recipe}");
+        let (said, seen) = pack(&[]);
+        assert_eq!(seen, "none\n/etc/apk/world\n", "{recipe}: {said}");
+        assert!(!said.contains("already"), "{recipe}: {said}");
+        // That one is kept, whatever is made with a folder in between.
+        assert_eq!(pack(&mounts).1, "lent\n/etc/apk/world\n", "{recipe}");
+        let (said, seen) = pack(&[]);
+        assert_eq!(seen, "none\n/etc/apk/world\n", "{recipe}: {said}");
+        assert!(said.contains("already"), "{recipe}: {said}");
+    }
+}
+
 #[test]
 fn our_engine_runs_the_guest_where_the_host_allows() {
     let out = pocketbox(&["exec", "--", "true"])
@@ -888,9 +948,8 @@ fn a_box_that_runs_takes_commands_at_once() {
 /// Nobody is asked about a run that was killed: nobody is there to answer, and a system may take
 /// long to say so.
 #[test]
-fn a_killed_run_is_over_at_once() {
+fn nobody_asks_a_run_that_was_killed() {
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
         let mut command = pocketbox(args);
@@ -901,17 +960,20 @@ fn a_killed_run_is_over_at_once() {
         command
     };
     let said = |args: &[&str]| {
-        let start = Instant::now();
         let out = run(args).output().unwrap();
         let errors = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(out.status.success(), "{args:?}: {errors}");
-        // Most of it is for the start of the program, on a busy computer.
-        assert!(start.elapsed() < Duration::from_secs(4), "{args:?}");
         (String::from_utf8(out.stdout).unwrap(), errors)
     };
-    let doors = || std::fs::read_dir(dir.path().join("data/running")).map_or(0, Iterator::count);
+    let doors = || -> Vec<_> {
+        let all = std::fs::read_dir(dir.path().join("data/running")).unwrap();
+        all.map(|door| door.unwrap().path()).collect()
+    };
+    // Who would ask there is noticed, however fast or slow the computer is.
+    let listens = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listens.set_nonblocking(true).unwrap();
     assert!(run(&["new", "a.qcow2"]).status().unwrap().success());
-    for ask in ["status", "stop"] {
+    for ask in ["status", "stop", "open"] {
         let mut first = run(&["a.qcow2", "--no-work", "sh", "-c", "echo up; sleep 60"])
             .stdout(Stdio::piped())
             .spawn()
@@ -919,20 +981,33 @@ fn a_killed_run_is_over_at_once() {
         let mut up = [0; 3];
         std::io::Read::read_exact(first.stdout.as_mut().unwrap(), &mut up).unwrap();
         assert!(said(&["status", "a.qcow2"]).0.starts_with("running"));
-        assert_eq!(doors(), 1);
         first.kill().unwrap();
         first.wait().unwrap();
-        assert_eq!(doors(), 1, "it could not delete that");
-        let (out, errors) = said(&[ask, "a.qcow2"]);
+
+        let left = doors();
+        assert_eq!(left.len(), 1, "it could not delete that");
+        let mut door: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&left[0]).unwrap()).unwrap();
+        assert!(door["port"].is_u64(), "{door}");
+        door["port"] = listens.local_addr().unwrap().port().into();
+        std::fs::write(&left[0], door.to_string()).unwrap();
+
         match ask {
-            "status" => assert_eq!(out.trim(), "stopped"),
-            _ => assert!(errors.contains("is not running"), "{errors}"),
+            "status" => assert_eq!(said(&[ask, "a.qcow2"]).0.trim(), "stopped"),
+            "stop" => {
+                let (_, errors) = said(&[ask, "a.qcow2"]);
+                assert!(errors.contains("is not running"), "{errors}");
+            }
+            // And it is as good as before.
+            _ => {
+                let (out, _) = said(&[ask, "a.qcow2", "--no-work", "--", "echo", "again"]);
+                assert_eq!(out, "again\n");
+            }
         }
-        assert_eq!(doors(), 0);
+        let asked = listens.accept().map(|_| ()).map_err(|e| e.kind());
+        assert_eq!(asked, Err(std::io::ErrorKind::WouldBlock), "{ask} asked");
+        assert!(doors().is_empty(), "{ask} left it");
     }
-    // And it is as good as before.
-    let (out, _) = said(&["a.qcow2", "--no-work", "echo", "again"]);
-    assert_eq!(out, "again\n");
 }
 
 #[test]
