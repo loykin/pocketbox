@@ -56,7 +56,7 @@ static void boxes(const char *folder) {
     CHECK(!pocketbox_resumed(machine));
     has(pocketbox_box_state(file, &error), "busy", __LINE__);
     CHECK(pocketbox_snapshot(machine, "first", &error));
-    pocketbox_command *late = command("echo up; sleep 1; echo down; exit 9");
+    pocketbox_command *late = command("echo up; until [ -e /tmp/go ]; do sleep 0.1; done; echo down; exit 9");
     pocketbox_process *process = pocketbox_spawn(machine, late, &error);
     CHECK(process);
     char piece[8];
@@ -79,6 +79,11 @@ static void boxes(const char *folder) {
     process = pocketbox_resumed(machine);
     CHECK(process && !pocketbox_resumed(machine));
     has(pocketbox_process_command(process), "[\"sh\",\"-c\",\"echo up;", __LINE__);
+    /* Not before, however long the backup took. */
+    pocketbox_command *go = command("touch /tmp/go");
+    pocketbox_output_free(pocketbox_run(machine, go, &error));
+    CHECK(!error);
+    pocketbox_command_free(go);
     pocketbox_output *output = pocketbox_process_wait(process, &error);
     CHECK(output && output->code == 9 && !strcmp(output->out, "down\n"));
     pocketbox_output_free(output);
