@@ -217,7 +217,16 @@ The isolation has had a review by the project itself, and none by anyone else: [
 
 ## In a Rust program
 
-The library runs the same Linux inside your program, for tests that need a server or for code that is to stay apart:
+The library runs the same Linux inside your program, for tests that need a server or for code that is to stay apart. It is not on crates.io yet. In `Cargo.toml`, with a tag of this repository to stay at one version:
+
+```toml
+[dependencies]
+pocketbox = { git = "https://github.com/loykin/pocketbox" }
+
+# The kernel is wasm that runs in your program, far too slow in a debug build without this.
+[profile.dev.package."*"]
+opt-level = 3
+```
 
 ```rust
 use pocketbox::Machine;
@@ -238,7 +247,7 @@ let there = valkey.run(["valkey-cli", "DBSIZE"])?.success()?.text();
 - `Machine::open(file).create(size)` makes the box. While a machine runs, `snapshot` and `backup` keep what is on its disk.
 - `pause` keeps the box with its memory and the commands that run in it. `Machine::open(file).resume().start()` goes on from there, also on another computer. With `temporary` too, many machines start from the same moment, with their servers already up.
 - `pocketbox::boxes` has the rest of what the command does with the files of boxes, such as `restore` and `fetch`. The `kind` of an error says whether a box is in use, for one.
-- The Linux is not in this repository. `pocketbox embed-files guest` writes that of a release to a folder, and with `POCKETBOX_EMBED` naming it your build includes it. Take the library of the same version. `guest_files` says whether a program has it. Where the compiled kernel in it does not fit, as with another version of wasmtime, the first start compiles one, which can take a minute; `on_kernel_compile` tells your program before. Whoever passes such a program on has to provide the source of the parts under the GPL, see [Licence](#licence).
+- The Linux is not in this repository. The first machine downloads it, about 20 MB, checks it against digests in the library, compiles the kernel, and keeps both in the cache of the user (`POCKETBOX_CACHE_DIR`). To have it inside your program instead, so that it needs no network: `pocketbox embed-files guest` writes that of a release to a folder, and with `POCKETBOX_EMBED` naming it your build includes it. Take the library of the same version. `guest_files` says whether a program has it. Where the compiled kernel in it does not fit, as with another version of wasmtime, the first start compiles one, which can take a minute; `on_kernel_compile` tells your program before. Whoever passes such a program on has to provide the source of the parts under the GPL, see [Licence](#licence).
 - On macOS the program needs the entitlement in `scripts/pocketbox.entitlements` to use the hypervisor; without it the JIT runs the guest.
 - The interface may still change.
 

@@ -28,7 +28,7 @@ pub mod vsock;
 
 pub use cache::{
     DEFAULT_ALPINE_SHA256, DEFAULT_BUNDLE_SHA256, DEFAULT_DEBIAN_SHA256, DEFAULT_SMP_SHA256,
-    DEFAULT_UNKERNEL_VERSION, default_cache_dir,
+    DEFAULT_UNKERNEL_VERSION, KERNEL_RELEASE, default_cache_dir,
 };
 pub use disk::{DiskSnapshot, PRIVATE_LABEL};
 pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};

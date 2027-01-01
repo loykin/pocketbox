@@ -22,7 +22,7 @@ impl std::fmt::Debug for GuestFile {
 
 /// The files of the Linux that this program carries. None if it was built without one
 /// (`POCKETBOX_EMBED`): then the first machine takes one from [`cache_dir`](crate::places::cache_dir),
-/// or downloads what is not there.
+/// or downloads what is not there: about 20 MB, checked against the digests in this library, and kept.
 pub fn guest_files() -> Option<Vec<GuestFile>> {
     let files = FILES.as_ref()?;
     let named = [
@@ -50,5 +50,20 @@ pub fn install() {
                 alpine,
             })
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use unkernel_rs::{DEFAULT_BUNDLE_SHA256, DEFAULT_UNKERNEL_VERSION, KERNEL_RELEASE};
+
+    #[test]
+    fn a_build_and_a_program_get_the_same_kernel() {
+        let script = include_str!("../scripts/kernel.sh");
+        let (release, pin) = (KERNEL_RELEASE, DEFAULT_BUNDLE_SHA256);
+        for line in [format!("release={release}\n"), format!("pin={pin}\n")] {
+            assert!(script.contains(&line), "{line}");
+        }
+        assert!(script.contains(&format!("/v{DEFAULT_UNKERNEL_VERSION}/unkernel.wasm")));
     }
 }

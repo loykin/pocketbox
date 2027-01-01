@@ -20,6 +20,8 @@ pub(crate) fn oci_recipe_key(identity: &str) -> Option<ring::hmac::Key> {
 
 /// Source build of the SMP kernel with the released guest files.
 pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261229-688b42a";
+/// The release of pocketbox that has this kernel, as no release of unkernel does.
+pub const KERNEL_RELEASE: &str = "kernel-7.4-261229-688b42a";
 const DISTRO_VERSION: &str = "0.3.0-261130-3ef745b";
 
 /// Expected SHA-256 of `unkernel.wasm` for `DEFAULT_UNKERNEL_VERSION`.
@@ -106,6 +108,11 @@ fn artifact_base_url() -> Result<Option<String>> {
 fn bundle_urls(version: &str, base_override: Option<&str>) -> Vec<String> {
     if let Some(base) = base_override {
         return vec![format!("{base}/v{version}/unkernel.wasm")];
+    }
+    if version == DEFAULT_UNKERNEL_VERSION {
+        return vec![format!(
+            "https://github.com/loykin/pocketbox/releases/download/{KERNEL_RELEASE}/unkernel.wasm"
+        )];
     }
     vec![
         format!("https://cdn.jsdelivr.net/npm/unkernel@{version}/dist/unkernel.wasm"),
@@ -722,13 +729,6 @@ fn resolve_bundle(
     }
 
     let base_override = artifact_base_url()?;
-    if version == DEFAULT_UNKERNEL_VERSION && base_override.is_none() {
-        bail!(
-            "missing or mismatched kernel at {}: build it in the source of pocketbox with POCKETBOX_CACHE_DIR='{}' scripts/kernel.sh",
-            cached.display(),
-            cache_root.display()
-        );
-    }
     let urls = bundle_urls(version, base_override.as_deref());
     download_to_file(&urls, &cached, &expected_sha, None)?;
     Ok((cached, Some(expected_sha)))

@@ -15,7 +15,7 @@ Changed there, in what is listed here only (compare with that commit), and witho
 - `disk.rs`, `host.rs`, `lib.rs`: a second writable disk, with a label of its own
 - `kwtty.rs`, `host.rs`: command output as it arrives
 - `kwtty.rs`, `vsock.rs`: retry a refused connection as soon as the guest signals that kwtty is listening
-- `cache.rs`: use the locally built SMP kernel and keep the release pins for distro images
+- `cache.rs`: use our SMP kernel, which a release of pocketbox has, and keep the release pins for distro images
 - `cache.rs`, `embedded.rs`: tells the program before it compiles the kernel, and why
 - `cache.rs`: no warning about a kernel without `atomic.fence`, as ours makes its barriers of an atomic store and load instead
 - `host.rs`: accept the kernel's two IRQ_SYNC progress notifications
