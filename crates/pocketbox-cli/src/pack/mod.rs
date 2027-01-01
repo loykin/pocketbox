@@ -22,7 +22,7 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use steps::Steps;
 use unkernel_rs::{ExecOptions, Vm, VmConfig};
 use wasmtime::{Result, bail};
@@ -235,7 +235,7 @@ fn run(vm: &CommonVmArgs, image: Option<Image>, opts: Options) -> Result<i32> {
         exe::sign(out.path(), &opts.sign)?;
     }
     let len = std::fs::metadata(out.path())?.len();
-    out.persist(&opts.output)?;
+    put_in_place(out, &opts.output)?;
     eprintln!(
         "{}: {} MB, with a Linux root of {} MB",
         opts.output.display(),
@@ -243,6 +243,31 @@ fn run(vm: &CommonVmArgs, image: Option<Image>, opts: Options) -> Result<i32> {
         size / 1_000_000
     );
     Ok(0)
+}
+
+/// Puts a finished file in the place of another. Windows refuses that while anything has either open:
+/// a scanner that reads what was just written, or an executable that ended a moment ago. So it is
+/// asked again for a while, longer than for the small files of boxes, as these are large.
+fn put_in_place(mut file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    let since = Instant::now();
+    loop {
+        let Err(e) = file.persist(path) else {
+            return Ok(());
+        };
+        // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION.
+        if !cfg!(windows) || !matches!(e.error.raw_os_error(), Some(5) | Some(32)) {
+            return Err(e.error.into());
+        }
+        if since.elapsed() >= Duration::from_secs(10) {
+            bail!(
+                "{} is in use, or may not be replaced: {}",
+                path.display(),
+                e.error
+            );
+        }
+        file = e.file;
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// How many results of commands are kept, and how many boxes with those of single steps.
@@ -326,7 +351,7 @@ fn new_archive(dir: &Path) -> Result<tempfile::NamedTempFile> {
 
 /// Keeps a result, and forgets others.
 fn keep(archive: tempfile::NamedTempFile, dir: &Path, key: &str) -> Result<()> {
-    archive.persist(dir.join(format!("{key}.tar")))?;
+    put_in_place(archive, &dir.join(format!("{key}.tar")))?;
     forget_oldest(dir)
 }
 

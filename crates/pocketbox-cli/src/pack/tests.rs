@@ -339,3 +339,31 @@ fn the_schema_has_what_a_recipe_can_have() {
     both.sort();
     assert_eq!(known("output = 'x'\nsteps = [{ nothing = 1 }]"), both);
 }
+
+/// What the CI met once: an executable that had just run could not be replaced. Made here on
+/// purpose, as it comes and goes.
+#[cfg(windows)]
+#[test]
+fn an_executable_is_replaced_once_nothing_has_it_open() {
+    use super::put_in_place;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.exe");
+    std::fs::write(&path, b"old").unwrap();
+    // FILE_SHARE_READ and no FILE_SHARE_DELETE, so the file cannot be replaced meanwhile.
+    let mut options = std::fs::OpenOptions::new();
+    let held = options.read(true).share_mode(1).open(&path).unwrap();
+    let new = || {
+        let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        file.write_all(b"new").unwrap();
+        file
+    };
+    assert!(new().persist(&path).is_err());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    put_in_place(new(), &path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+}
