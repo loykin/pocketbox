@@ -14,7 +14,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::take;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::null_mut;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 
 /// How a machine is to start, or what is wrong with that.
@@ -160,29 +160,27 @@ pub extern "C" fn pocketbox_carries_linux() -> bool {
     pocketbox::guest_files().is_some()
 }
 
-/// What a caller wants back. It said that any thread may have it.
-struct Data(*mut c_void);
+type Tell = unsafe extern "C" fn(*const c_char, *mut c_void);
 
-unsafe impl Send for Data {}
-unsafe impl Sync for Data {}
+/// Whom to tell, and what they want back.
+struct Told(Option<Tell>, *mut c_void);
 
-impl Data {
-    fn get(&self) -> *mut c_void {
-        self.0
-    }
-}
+// The caller said that any thread may have it.
+unsafe impl Send for Told {}
+unsafe impl Sync for Told {}
+
+/// Held while somebody is told, so that whoever changes it knows that the one before is not in use.
+static TOLD: RwLock<Told> = RwLock::new(Told(None, null_mut()));
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pocketbox_on_kernel_compile(
-    tell: Option<unsafe extern "C" fn(*const c_char, *mut c_void)>,
-    data: *mut c_void,
-) {
-    let data = Data(data);
-    pocketbox::on_kernel_compile(move |why| {
-        if let Some(tell) = tell {
+pub unsafe extern "C" fn pocketbox_on_kernel_compile(tell: Option<Tell>, data: *mut c_void) {
+    *TOLD.write().unwrap() = Told(tell, data);
+    pocketbox::on_kernel_compile(|why| {
+        let told = TOLD.read().unwrap();
+        if let Told(Some(tell), data) = *told {
             let (why, _) = c_text(why.into());
             unsafe {
-                tell(why, data.get());
+                tell(why, data);
                 free_text(why);
             }
         }

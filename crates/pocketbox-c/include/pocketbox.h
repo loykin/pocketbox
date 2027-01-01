@@ -63,7 +63,9 @@ bool pocketbox_carries_linux(void);
 /* Has `tell` called with the reason before the kernel is compiled for this computer, by the thread
  * that starts a machine then. That can take a minute, and is done once. A library with the Linux
  * inside does it only if the compiled kernel in there does not fit. `data` is passed on, and is used
- * until this is called again; NULL for `tell` ends it. The reason is freed after the call. */
+ * until this is called again; NULL for `tell` ends it. That waits for a `tell` that runs, so neither
+ * it nor its `data` is in use once this returns, and `tell` itself must not call this or start a
+ * machine. The reason is freed after the call. */
 void pocketbox_on_kernel_compile(void (*tell)(const char *why, void *data), void *data);
 
 /* A machine with the box in this file, which `pocketbox new` or pocketbox_create made. What changes in it stays,

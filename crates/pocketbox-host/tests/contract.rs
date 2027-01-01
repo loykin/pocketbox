@@ -5,10 +5,16 @@ use pocketbox_host::{Driver, Lock, System, contract, places};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// On Unix a process that is being started has copies of all handles for a moment, and with them
+/// the locks, so whoever looks for those to be gone does not start one meanwhile.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 #[test]
 fn locks() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     contract::locks(&System, dir.path());
     let dir = tempfile::tempdir().unwrap();
@@ -43,6 +49,7 @@ fn holder() {
 
 #[test]
 fn a_lock_goes_with_a_process_that_is_killed() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("held");
     let file = File::create(&path).unwrap();

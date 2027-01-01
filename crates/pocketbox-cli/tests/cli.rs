@@ -704,6 +704,45 @@ fn a_box_survives_being_killed() {
     }
 }
 
+/// Windows does not let anybody rename a box that runs.
+#[cfg(unix)]
+#[test]
+fn a_box_that_was_renamed_leaves_the_next_one_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = pocketbox(args);
+        command
+            .current_dir(&dir)
+            .env("POCKETBOX_DATA_DIR", dir.path().join("data"));
+        command
+    };
+    let say = |args: &[&str]| {
+        let out = run(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let start = || {
+        let script = ["a.qcow2", "--no-work", "sh", "-c", "echo up; sleep 60"];
+        let mut child = run(&script);
+        let mut child = child.stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut up = [0; 3];
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut up).unwrap();
+        Killed(child)
+    };
+    say(&["new", "a.qcow2"]);
+    let mut first = start();
+    std::fs::rename(dir.path().join("a.qcow2"), dir.path().join("b.qcow2")).unwrap();
+    say(&["new", "a.qcow2"]);
+    let _second = start();
+    let pid = first.0.id().to_string();
+    let end = Command::new("kill").arg(pid).status().unwrap();
+    assert!(end.success());
+    first.0.wait().unwrap();
+    assert!(say(&["status", "a.qcow2"]).starts_with("running"));
+    say(&["stop", "a.qcow2"]);
+    assert!(say(&["status", "a.qcow2"]).starts_with("stopped"));
+}
+
 #[test]
 fn a_box_goes_on_on_another_computer() {
     use std::io::{BufRead, BufReader, Read};

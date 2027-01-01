@@ -98,6 +98,23 @@ func TestCommands(t *testing.T) {
 		t.Fatal("it was written")
 	}
 
+	// Closed before the start, it ends after what there was.
+	while, enough := context.WithTimeout(ctx, 30*time.Second)
+	defer enough()
+	cmd = machine.Command(while, "cat")
+	cmd.Stdin = []byte("abc")
+	var all bytes.Buffer
+	cmd.Stdout = &all
+	if input, err = cmd.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	if err := input.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Run(); err != nil || all.String() != "abc" {
+		t.Fatalf("%q, %v", all.String(), err)
+	}
+
 	// The program goes on, whatever Go and the machine do with signals. Not on Windows: there Go
 	// itself may not survive this on new processors, https://go.dev/issue/81238.
 	for i := 0; i < 100 && runtime.GOOS != "windows"; i++ {

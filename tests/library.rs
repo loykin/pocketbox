@@ -597,6 +597,27 @@ fn names_that_are_not_there_are_told_at_once() {
     assert_eq!(there, "nameserver 127.0.0.1\n");
 }
 
+#[test]
+fn what_the_host_has_in_etc_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new_box(dir.path(), "a.qcow2");
+    let etc = dir.path().join("etc");
+    std::fs::create_dir(&etc).unwrap();
+    let file = etc.join("resolv.conf");
+    for start in [Machine::plain().memory(256), Machine::open(&path)] {
+        let text = "nameserver 10.0.2.3\n";
+        std::fs::write(&file, text).unwrap();
+        let machine = start.clone().share(&etc, "/etc").start().unwrap();
+        machine.stop().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        // Nor is there one that was not.
+        std::fs::remove_file(&file).unwrap();
+        let machine = start.share(&etc, "/etc").start().unwrap();
+        machine.stop().unwrap();
+        assert!(!file.exists());
+    }
+}
+
 // Windows does not let anybody rename a file that is open.
 #[cfg(unix)]
 #[test]

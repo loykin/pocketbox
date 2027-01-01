@@ -318,7 +318,12 @@ impl Host {
     /// Lets go of the VM, and nobody finds it any more. This is to be before its file is free:
     /// the next one who has that is found in the same way.
     pub fn leave(&self) {
-        let _ = std::fs::remove_file(&self.file);
+        // If ours was renamed, another box may run where it was, and be the one that is found.
+        let found = std::fs::read(&self.file).ok();
+        let found = found.and_then(|key| serde_json::from_slice::<Key>(&key).ok());
+        if found.is_some_and(|key| key.secret == self.door.secret) {
+            let _ = std::fs::remove_file(&self.file);
+        }
         self.door.inside.lock().unwrap().take();
         self.door.events.lock().unwrap().take();
     }

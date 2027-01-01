@@ -341,11 +341,13 @@ pub(crate) fn set_clock(vm: &Vm) -> Result<()> {
 
 /// For a guest without a network, run by root. Nobody answers there what the address of a name is,
 /// and programs would wait for that. With a network the guest writes the file itself, which then
-/// stays in the box. What a user wrote there stays, too.
+/// stays in the box. What a user wrote there stays, too, and so does what is not in the box: /etc may
+/// be a folder of the host. A file that is one cannot be removed, and is not written to then.
 #[doc(hidden)]
 pub const NO_NAMES: &str = "f=/etc/resolv.conf; \
+    on=$(stat -Lc %d /etc) && [ \"$on\" = \"$(stat -Lc %d /)\" ] || exit 0; \
     if [ ! -e $f ] || [ \"$(cat $f)\" = 'nameserver 10.0.2.3' ]; then \
-    rm -f $f; echo 'options timeout:0 attempts:1' > $f; fi";
+    rm -f $f && echo 'options timeout:0 attempts:1' > $f; fi";
 
 pub(crate) fn no_names(vm: &Vm) -> Result<()> {
     as_root(vm, "sh", &["-c", NO_NAMES])?;

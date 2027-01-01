@@ -338,7 +338,9 @@ type Cmd struct {
 	// Whether it gets more input while it runs.
 	open bool
 	// Until Wait frees it.
-	lock    sync.Mutex
+	lock sync.Mutex
+	// Whether its input was closed, maybe before it started.
+	closed  bool
 	process *C.pocketbox_process
 	copies  sync.WaitGroup
 	// Those that use the process without the lock.
@@ -434,10 +436,16 @@ func (c *Cmd) spawn() error {
 		C.pocketbox_command_open_input(command)
 	}
 	var why *C.char
-	c.process = C.pocketbox_spawn(c.machine.machine, command, &why)
+	process := C.pocketbox_spawn(c.machine.machine, command, &why)
 	runtime.KeepAlive(c.machine)
-	if c.process == nil {
+	if process == nil {
 		return reason(why)
+	}
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.process = process
+	if c.closed {
+		C.pocketbox_process_close_input(process)
 	}
 	return nil
 }
@@ -567,7 +575,12 @@ func (c *Cmd) write(piece []byte) error {
 }
 
 func (p *pipe) Close() error {
-	p.c.signal(func() { C.pocketbox_process_close_input(p.c.process) })
+	p.c.lock.Lock()
+	defer p.c.lock.Unlock()
+	p.c.closed = true
+	if p.c.process != nil {
+		C.pocketbox_process_close_input(p.c.process)
+	}
 	return nil
 }
 
