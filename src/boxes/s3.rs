@@ -160,9 +160,7 @@ fn env(name: &str) -> Option<String> {
 /// What the files of the AWS tools say about the profile in use.
 fn profile() -> BTreeMap<String, String> {
     let name = env("AWS_PROFILE").unwrap_or_else(|| "default".into());
-    let home = PathBuf::from(
-        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default(),
-    );
+    let home = pocketbox_host::places::home().unwrap_or_default();
     let mut found = BTreeMap::new();
     for (variable, file) in [
         ("AWS_CONFIG_FILE", "config"),

@@ -788,6 +788,56 @@ impl Drop for Killed {
     }
 }
 
+/// Nobody is asked about a run that was killed: nobody is there to answer, and a system may take
+/// long to say so.
+#[test]
+fn a_killed_run_is_over_at_once() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let mut command = pocketbox(args);
+        command
+            .current_dir(&dir)
+            .env("POCKETBOX_DATA_DIR", dir.path().join("data"))
+            .stdin(Stdio::null());
+        command
+    };
+    let said = |args: &[&str]| {
+        let start = Instant::now();
+        let out = run(args).output().unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {errors}");
+        // Most of it is for the start of the program, on a busy computer.
+        assert!(start.elapsed() < Duration::from_secs(4), "{args:?}");
+        (String::from_utf8(out.stdout).unwrap(), errors)
+    };
+    let doors = || std::fs::read_dir(dir.path().join("data/running")).map_or(0, Iterator::count);
+    assert!(run(&["new", "a.qcow2"]).status().unwrap().success());
+    for ask in ["status", "stop"] {
+        let mut first = run(&["a.qcow2", "--no-work", "sh", "-c", "echo up; sleep 60"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut up = [0; 3];
+        std::io::Read::read_exact(first.stdout.as_mut().unwrap(), &mut up).unwrap();
+        assert!(said(&["status", "a.qcow2"]).0.starts_with("running"));
+        assert_eq!(doors(), 1);
+        first.kill().unwrap();
+        first.wait().unwrap();
+        assert_eq!(doors(), 1, "it could not delete that");
+        let (out, errors) = said(&[ask, "a.qcow2"]);
+        match ask {
+            "status" => assert_eq!(out.trim(), "stopped"),
+            _ => assert!(errors.contains("is not running"), "{errors}"),
+        }
+        assert_eq!(doors(), 0);
+    }
+    // And it is as good as before.
+    let (out, _) = said(&["a.qcow2", "--no-work", "echo", "again"]);
+    assert_eq!(out, "again\n");
+}
+
 #[test]
 fn a_server_answers_after_a_pause() {
     use std::io::{BufRead, BufReader, Read, Write};

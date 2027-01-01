@@ -1,7 +1,7 @@
 //! `replay`: the recorded memory of a VM.
 
 use crate::args::ReplayAction;
-use crate::terminal::{RawModeGuard, terminal_size};
+use crate::terminal::{RawMode, terminal_size};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use unkernel_rs::{ExecOptions, RamSnapshot, RestoreOptions, TimelineConfig, TimelineRecorder};
@@ -102,8 +102,7 @@ pub fn run(dir: PathBuf, action: ReplayAction) -> Result<i32> {
             drop(snap);
             if cmd.is_empty() {
                 let (cols, rows) = terminal_size();
-                #[cfg(any(unix, windows))]
-                let _raw = RawModeGuard::enter();
+                let _raw = RawMode::enter();
                 let code = restored.interactive_pty(cols, rows, None, None, None, &[])?;
                 restored.shutdown();
                 Ok(code)

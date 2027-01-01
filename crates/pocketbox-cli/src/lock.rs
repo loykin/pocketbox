@@ -1,7 +1,8 @@
 //! One system at a time for a disk that is written: two would destroy it.
 
+use pocketbox_host::{Driver, Lock, System};
 use std::collections::HashMap;
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use wasmtime::{Result, bail, format_err};
@@ -36,10 +37,10 @@ pub fn disk(disk: &Path, what: &str) -> Result<()> {
     if held.contains_key(&key) {
         return Ok(());
     }
-    match file.try_lock() {
-        Ok(()) => held.insert(key, file),
-        Err(TryLockError::WouldBlock) => bail!("{what} in use by another run; try again after it"),
-        Err(TryLockError::Error(e)) => bail!("{}: {e}", path.display()),
+    match System.lock(&file, Lock::Alone) {
+        Ok(true) => held.insert(key, file),
+        Ok(false) => bail!("{what} in use by another run; try again after it"),
+        Err(e) => bail!("{}: {e}", path.display()),
     };
     Ok(())
 }

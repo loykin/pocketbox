@@ -6,6 +6,7 @@ pub use super::session::{Command, Event, GRACE, Output, code_of};
 use super::session::{self, Line, Rest};
 use super::{Open, RunInfo, Settings, control, paused};
 use crate::error::outside;
+use pocketbox_host::System;
 use std::io::Read;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -263,7 +264,7 @@ pub struct Attached {
 impl Attached {
     /// None if the box at `path` does not run, or belongs to another user.
     pub fn new(path: &Path) -> crate::Result<Option<Self>> {
-        let found = outside(|| control::session(path))?;
+        let found = outside(|| control::session(&System, path))?;
         let path = path.to_path_buf();
         Ok(found.map(|(stream, info)| Self { path, stream, info }))
     }
@@ -284,7 +285,7 @@ impl Attached {
     ) -> crate::Result<i32> {
         outside(|| {
             let path = self.path;
-            let another = move || match control::session(&path)? {
+            let another = move || match control::session(&System, &path)? {
                 Some((stream, _)) => Ok(stream),
                 None => bail!("the box does not run"),
             };

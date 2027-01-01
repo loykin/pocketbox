@@ -15,6 +15,7 @@ use crate::args::CommonVmArgs;
 use erofs::{Kind, Node, Tree};
 use image::Image;
 use pocketbox::places::cache_dir;
+use pocketbox_host::files;
 use recipe::Step;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
@@ -22,7 +23,7 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use steps::Steps;
 use unkernel_rs::{ExecOptions, Vm, VmConfig};
 use wasmtime::{Result, bail};
@@ -122,7 +123,7 @@ fn run(vm: &CommonVmArgs, image: Option<Image>, opts: Options) -> Result<i32> {
         Some(path) => path.clone(),
         None => std::env::current_exe()?,
     })?;
-    if base.is_macho() && !cfg!(target_os = "macos") {
+    if base.is_macho() && !files::SIGNS_FOR_MACOS {
         bail!("an executable for macOS can only be made on macOS, which signs it");
     }
 
@@ -230,7 +231,7 @@ fn run(vm: &CommonVmArgs, image: Option<Image>, opts: Options) -> Result<i32> {
     };
     let macho = base.is_macho();
     base.finish(out.as_file_mut(), &pack)?;
-    exe::make_executable(out.as_file())?;
+    files::make_executable(out.as_file())?;
     if macho {
         exe::sign(out.path(), &opts.sign)?;
     }
@@ -245,28 +246,14 @@ fn run(vm: &CommonVmArgs, image: Option<Image>, opts: Options) -> Result<i32> {
     Ok(0)
 }
 
-/// Puts a finished file in the place of another. Windows refuses that while anything has either open:
-/// a scanner that reads what was just written, or an executable that ended a moment ago. So it is
-/// asked again for a while, longer than for the small files of boxes, as these are large.
-fn put_in_place(mut file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    let since = Instant::now();
-    loop {
-        let Err(e) = file.persist(path) else {
-            return Ok(());
-        };
-        // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION.
-        if !cfg!(windows) || !matches!(e.error.raw_os_error(), Some(5) | Some(32)) {
-            return Err(e.error.into());
+/// Puts a finished file in the place of another. It waits longer for that than for the small files
+/// of boxes, as these are large and may have just run.
+fn put_in_place(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    match files::replace(file, path, Duration::from_secs(10)) {
+        Err(e) if files::is_held(&e) => {
+            bail!("{} is in use, or may not be replaced: {e}", path.display())
         }
-        if since.elapsed() >= Duration::from_secs(10) {
-            bail!(
-                "{} is in use, or may not be replaced: {}",
-                path.display(),
-                e.error
-            );
-        }
-        file = e.file;
-        std::thread::sleep(Duration::from_millis(50));
+        done => Ok(done?),
     }
 }
 
@@ -504,11 +491,7 @@ fn mode_of(meta: &std::fs::Metadata) -> u16 {
     if meta.is_symlink() {
         return 0o777;
     }
-    #[cfg(unix)]
-    let mode = (std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777) as u16;
-    // Windows does not say what is a program.
-    #[cfg(not(unix))]
-    let mode = 0o755;
+    let mode = files::mode_of(meta);
     mode | (mode & 0o500) >> 3 | (mode & 0o500) >> 6
 }
 
@@ -526,11 +509,7 @@ fn target_of(link: &Path) -> Result<String> {
     let Some(target) = target.to_str() else {
         bail!("{}: the link is not Unicode", link.display());
     };
-    Ok(if cfg!(windows) {
-        target.replace('\\', "/")
-    } else {
-        target.into()
-    })
+    Ok(files::with_slashes(target))
 }
 
 /// Adds a file or a directory of the host. It belongs to the owner of the directory it goes to.
@@ -662,8 +641,9 @@ pub fn command(mut vm: CommonVmArgs, file: Option<PathBuf>, mut options: Options
         }
         start = recipe.start.filter(|_| options.args.is_empty());
     }
-    if options.into.is_none() && cfg!(windows) && options.output.extension().is_none() {
-        options.output.set_extension("exe");
+    let extension = std::env::consts::EXE_EXTENSION;
+    if options.into.is_none() && !extension.is_empty() && options.output.extension().is_none() {
+        options.output.set_extension(extension);
     }
     let cache = vm.cache_dir.clone().unwrap_or_else(cache_dir);
     options.cache = cache.join("packs");

@@ -2,10 +2,12 @@
 //! and has what one needs to know to be let in in a file that only its user can read.
 
 use super::hex;
+use super::qcow2::Free;
 use super::session::{
     Another, DATA, Event, OPEN, PORT, SIGNAL, frame, pid_of, read_frame, signal_aside,
 };
 use crate::error::{ErrorKind, known};
+use pocketbox_host::{Driver, files};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -79,6 +81,35 @@ fn door_file(path: &Path) -> Result<PathBuf> {
     let name = hex(&Sha256::digest(path.as_os_str().as_encoded_bytes()));
     let dir = crate::places::data_dir()?.join("running");
     Ok(dir.join(&name[..32]).with_extension("json"))
+}
+
+/// What a run that was killed leaves. Gone with the test.
+#[cfg(test)]
+pub(super) struct Left(PathBuf);
+
+#[cfg(test)]
+impl Left {
+    pub fn by(path: &Path) -> Self {
+        let file = door_file(path).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let key = Key {
+            port: 1,
+            secret: question(),
+        };
+        std::fs::write(&file, serde_json::to_vec(&key).unwrap()).unwrap();
+        Self(file)
+    }
+
+    pub fn is_there(&self) -> bool {
+        self.0.exists()
+    }
+}
+
+#[cfg(test)]
+impl Drop for Left {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Shows that one knows the secret, without saying it: who listens there may be somebody else by
@@ -234,7 +265,7 @@ impl Host {
         std::fs::create_dir_all(dir)?;
         let mut new = tempfile::NamedTempFile::new_in(dir)?;
         new.write_all(&serde_json::to_vec(&key)?)?;
-        new.persist(&file)?;
+        files::replace(new, &file, Duration::from_secs(2))?;
         let door = Arc::new(Door {
             port: key.port,
             secret: key.secret,
@@ -414,16 +445,53 @@ fn pass(mut stream: TcpStream, door: &Door) -> Result<()> {
     result
 }
 
-/// Asks the process that has the box. None if there is none that lets us in.
-fn ask(path: &Path, request: &Request) -> Result<Option<(TcpStream, RunInfo)>> {
+/// Deletes what one that was killed left, so that nobody asks there. Only for who has the file of the
+/// box, or it would be that of a run. A box is as good with it, so it does not matter if it stays.
+pub fn forget_door(path: &Path) {
+    if let Ok(file) = door_file(path) {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+fn no_answer(path: &Path) -> wasmtime::Error {
+    let why = format!(
+        "{} is in use, but who has it does not answer",
+        path.display()
+    );
+    known(ErrorKind::Busy, why)
+}
+
+fn timed_out(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+/// Asks the process that has the box. None if it does not run, or whoever has it does not let us in.
+/// It is an error if that cannot be found out.
+///
+/// Whether there is somebody to ask is for the lock to say: to ask where nobody is can take long.
+fn ask(
+    driver: &dyn Driver,
+    path: &Path,
+    request: &Request,
+) -> Result<Option<(TcpStream, RunInfo)>> {
+    if let Some(_free) = Free::take(driver, path, Duration::ZERO)? {
+        forget_door(path);
+        return Ok(None);
+    }
     let Ok(door) = std::fs::read(door_file(path)?) else {
         return Ok(None);
     };
-    // One that was killed left it.
-    let try_it = || -> Result<(TcpStream, RunInfo)> {
-        let door: Key = serde_json::from_slice(&door)?;
-        let address = (Ipv4Addr::LOCALHOST, door.port).into();
-        let mut stream = TcpStream::connect_timeout(&address, PATIENCE)?;
+    let Ok(door) = serde_json::from_slice::<Key>(&door) else {
+        return Ok(None);
+    };
+    let found = driver.connect(door.port, PATIENCE);
+    let Some(mut stream) = found.map_err(|_| no_answer(path))? else {
+        return Ok(None);
+    };
+    let talk = || -> Result<(TcpStream, RunInfo)> {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(PATIENCE))?;
         let ours = question();
@@ -443,20 +511,25 @@ fn ask(path: &Path, request: &Request) -> Result<Option<(TcpStream, RunInfo)>> {
         stream.set_read_timeout(None)?;
         Ok((stream, info))
     };
-    Ok(try_it().ok())
+    match talk() {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.downcast_ref().is_some_and(timed_out) => Err(no_answer(path)),
+        // It is somebody else, or it ended meanwhile.
+        Err(_) => Ok(None),
+    }
 }
 
-pub fn status(path: &Path) -> Result<Option<RunInfo>> {
-    Ok(ask(path, &Request::Status)?.map(|(_, info)| info))
+pub fn status(driver: &dyn Driver, path: &Path) -> Result<Option<RunInfo>> {
+    Ok(ask(driver, path, &Request::Status)?.map(|(_, info)| info))
 }
 
-pub fn session(path: &Path) -> Result<Option<(TcpStream, RunInfo)>> {
-    ask(path, &Request::Session)
+pub fn session(driver: &dyn Driver, path: &Path) -> Result<Option<(TcpStream, RunInfo)>> {
+    ask(driver, path, &Request::Session)
 }
 
 /// Whether it ran. It is paused when this returns.
-pub fn pause(path: &Path) -> Result<bool> {
-    let Some((mut stream, _)) = ask(path, &Request::Pause)? else {
+pub fn pause(driver: &dyn Driver, path: &Path) -> Result<bool> {
+    let Some((mut stream, _)) = ask(driver, path, &Request::Pause)? else {
         return Ok(false);
     };
     let error = read_line(&mut stream).map_err(|_| format_err!("the box ended meanwhile"))?;
@@ -468,19 +541,14 @@ pub fn pause(path: &Path) -> Result<bool> {
 }
 
 /// Whether it ran. It does not any more when this returns.
-pub fn stop(path: &Path, grace: Duration) -> Result<bool> {
-    let Some((mut stream, _)) = ask(path, &Request::Stop(grace.as_millis() as u64))? else {
+pub fn stop(driver: &dyn Driver, path: &Path, grace: Duration) -> Result<bool> {
+    let Some((mut stream, _)) = ask(driver, path, &Request::Stop(grace.as_millis() as u64))? else {
         return Ok(false);
     };
     // The guest needs some seconds of its own at most.
     stream.set_read_timeout(Some(grace + Duration::from_secs(20)))?;
     match stream.read(&mut [0]) {
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) =>
-        {
+        Err(e) if timed_out(&e) => {
             bail!("{} does not stop", path.display())
         }
         _ => Ok(true),

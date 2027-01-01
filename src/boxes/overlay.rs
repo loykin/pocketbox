@@ -1,6 +1,6 @@
 //! A disk whose changes are only for now: they go to a temporary file, and what is under it stays.
 
-use super::qcow2::{read_or_zeros, write_all};
+use pocketbox_host::files::{read_or_zeros, write_all_at};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -125,7 +125,7 @@ impl Image for Overlay {
                 next += 1;
             }
             let bytes = &whole[(i * BLOCK) as usize..(next * BLOCK) as usize];
-            write_all(&self.file, bytes, to)?;
+            write_all_at(&self.file, bytes, to)?;
             if old.is_none() {
                 changed.end += bytes.len() as u64;
                 let new = (i..next).map(|n| (first + n, to + (n - i) * BLOCK));

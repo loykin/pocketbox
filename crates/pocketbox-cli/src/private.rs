@@ -5,6 +5,7 @@
 //! logins, and those need shared memory and locks that a shared folder does not have.
 
 use pocketbox::places::data_dir;
+use pocketbox_host::files::create_private_folder;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use unkernel_rs::{ExecOptions, PRIVATE_LABEL, Vm};
@@ -51,13 +52,7 @@ fn file_name(text: &str) -> String {
 pub fn disk(guests: &[String]) -> Result<PathBuf> {
     guests.iter().try_for_each(|guest| check(guest))?;
     let dir = data_dir()?.join("private");
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(&dir)
-        .map_err(|e| format_err!("{}: {e}", dir.display()))?;
+    create_private_folder(&dir).map_err(|e| format_err!("{}: {e}", dir.display()))?;
     let disk = dir.join(disk_of(&std::env::current_exe()?.canonicalize()?));
     crate::lock::disk(&disk, "the private folders are")?;
     Ok(disk)

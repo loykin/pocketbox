@@ -51,6 +51,9 @@ jobs:
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --all -- --check
+      - name: Systems are asked for in one place
+        if: runner.os == 'Linux'
+        run: sh scripts/check-host.sh
       - name: Clippy
         run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
 
@@ -103,7 +106,7 @@ jobs:
       # Each part runs even if another failed, to see all that is wrong at once.
       - name: Engine and unit tests
         if: ${{ !cancelled() }}
-        run: cargo test --release --locked --workspace --lib --bins --no-fail-fast
+        run: cargo test --release --locked --workspace --lib --bins --test contract --test stops --no-fail-fast
       - name: Command
         if: ${{ !cancelled() }}
         run: cargo test --release --locked --workspace --test cli --test library

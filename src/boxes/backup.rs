@@ -2,9 +2,10 @@
 //! nothing but to be copied back. To S3 goes only what is new since the last one from here; the
 //! storage takes the rest from that.
 
-use super::qcow2::{is_one, read_or_zeros, write_all};
+use super::qcow2::is_one;
 use super::s3::{Object, S3, element, text};
 use super::{Open, hex};
+use pocketbox_host::files::{self, read_or_zeros, write_all_at};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -356,32 +357,17 @@ fn copy(file: &File, len: u64, to: &Path) -> Result<()> {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
-    #[cfg(unix)]
-    {
-        use std::io::{Seek, SeekFrom};
-        use std::os::fd::AsRawFd;
-        // The system may do without a copy of the data. On macOS this has the position of `file`.
-        (&*file).seek(SeekFrom::Start(0))?;
-        let from = format!("/dev/fd/{}", file.as_raw_fd());
-        let quick = tempfile::tempdir_in(folder)?;
-        let path = quick.path().join("copy");
-        if std::fs::copy(from, &path).is_ok_and(|count| count == len) {
-            // Nobody may be allowed to write to it.
-            File::open(&path)?.sync_all()?;
-            tempfile::TempPath::try_from_path(path)?.persist_noclobber(to)?;
-            return Ok(());
-        }
+    if files::copy_quickly(file, len, folder, to)? {
+        return Ok(());
     }
     let new = tempfile::NamedTempFile::new_in(folder)?;
     let mut part = vec![0; PART as usize];
     for at in (0..len).step_by(part.len()) {
         let part = &mut part[..(len - at).min(PART) as usize];
         read_or_zeros(file, part, at)?;
-        write_all(new.as_file(), part, at)?;
+        write_all_at(new.as_file(), part, at)?;
     }
-    #[cfg(unix)]
-    new.as_file()
-        .set_permissions(file.metadata()?.permissions())?;
+    files::copy_permissions(file, new.as_file())?;
     new.as_file().sync_all()?;
     new.persist_noclobber(to)?;
     Ok(())
@@ -520,13 +506,8 @@ pub fn fetch(from: &str, to: Option<PathBuf>, watch: &Watch) -> Result<PathBuf> 
                 bail!("{} is damaged", path.display());
             }
             copy(&file, file.metadata()?.len(), &to)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                // A backup may be one that nobody is to change, but a box has to be written to.
-                let mode = std::fs::metadata(&to)?.permissions().mode();
-                std::fs::set_permissions(&to, PermissionsExt::from_mode(mode | 0o200))?;
-            }
+            // A backup may be one that nobody is to change, but a box has to be written to.
+            files::let_owner_write(&to)?;
         }
         Place::S3 { s3, start } => {
             let new = tempfile::NamedTempFile::new_in(folder)?;
@@ -574,7 +555,7 @@ fn download(s3: &S3, key: &str, backup: &Backup, file: &File, watch: &Watch) -> 
                 bail!("the storage ended before all was there");
             }
         };
-        write_all(file, &bytes, at)?;
+        write_all_at(file, &bytes, at)?;
         progress.add(end - at);
         Ok(hex(&Sha256::digest(&bytes)))
     })?;

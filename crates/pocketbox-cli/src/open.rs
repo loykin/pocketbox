@@ -1,7 +1,7 @@
 //! `pocketbox open` and `resume`: a box with our terminal.
 
 use crate::args::BoxArgs;
-use crate::terminal::{RawModeGuard, events, terminal_size};
+use crate::terminal::{RawMode, events, terminal_size};
 use pocketbox::ErrorKind;
 use pocketbox::boxes::running::{Attached, Command, Plan, Running};
 use pocketbox::boxes::{Open, Settings};
@@ -97,8 +97,7 @@ pub fn ask_for_network(open: &Open, path: &Path, settings: &Settings) -> Result<
 fn work_folder() -> Result<Option<PathBuf>> {
     let dir = std::env::current_dir()?;
     let real = dir.canonicalize()?;
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .and_then(|home| Path::new(&home).canonicalize().ok());
+    let home = pocketbox_host::places::home().and_then(|home| home.canonicalize().ok());
     let too_much = real.parent().is_none() || home.is_some_and(|home| home.starts_with(&real));
     Ok((!too_much).then_some(dir))
 }
@@ -137,7 +136,7 @@ pub fn cmd_open(file: &Path, start: Start, mut command: Command) -> Result<i32> 
                         command.cwd = Some("/work".into());
                     }
                     check_terminal(&command)?;
-                    let _raw = command.terminal.then(RawModeGuard::enter);
+                    let _raw = command.terminal.then(RawMode::enter);
                     let input = Box::new(io::stdin());
                     let code = running.run(&command, input, &mut pass_on, events, terminal_size)?;
                     return Ok(code);
@@ -230,7 +229,7 @@ pub fn cmd_open(file: &Path, start: Start, mut command: Command) -> Result<i32> 
     let terminal = command.terminal;
     let mut running = Running::start(file, open, plan, command, (sender, events))?;
     let result = {
-        let _raw = terminal.then(RawModeGuard::enter);
+        let _raw = terminal.then(RawMode::enter);
         running.run(Box::new(io::stdin()), &mut pass_on, terminal_size)
     };
     let paused = running.is_paused();

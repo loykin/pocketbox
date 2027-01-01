@@ -1150,6 +1150,7 @@ version = "0.0.1-dev.2"
 dependencies = [
  "flate2",
  "pocketbox-cpu",
+ "pocketbox-host",
  "serde",
  "serde_json",
  "sha2",
@@ -1173,9 +1174,9 @@ version = "0.0.1-dev.2"
 dependencies = [
  "clap",
  "flate2",
- "libc",
  "pocketbox",
  "pocketbox-cpu",
+ "pocketbox-host",
  "serde",
  "serde_json",
  "sha2",
@@ -1194,6 +1195,15 @@ dependencies = [
  "wasm-encoder",
  "wasmparser",
  "wasmtime",
+]
+
+[[package]]
+name = "pocketbox-host"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "pocketbox-host",
+ "tempfile",
 ]
 
 [[package]]

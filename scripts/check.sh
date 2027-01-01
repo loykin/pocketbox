@@ -41,6 +41,7 @@ machines() {
 
 step Lints
 cargo fmt --all -- --check
+sh scripts/check-host.sh
 cargo clippy --release --locked --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --release --locked --no-deps -p pocketbox --lib
 
@@ -50,7 +51,7 @@ tests --no-run
 target/release/pocketbox fetch-guest
 
 step Engine and unit tests
-tests --lib --bins
+tests --lib --bins --test contract --test stops
 
 hypervisor=
 if [ "$(uname -sm)" = "Darwin arm64" ] && [ "$(sysctl -n kern.hv_support)" = 1 ]; then

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/pocketbox-c", "crates/pocketbox-cli", "crates/pocketbox-cpu", "third_party/unkernel-rs"]
+members = ["crates/pocketbox-c", "crates/pocketbox-cli", "crates/pocketbox-cpu", "crates/pocketbox-host", "third_party/unkernel-rs"]
 # What `cargo build` makes: the command.
 default-members = ["crates/pocketbox-cli"]
 exclude = ["third_party/unkernel-rs/bindings", "examples/testing"]
@@ -22,6 +22,7 @@ publish = false
 [dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 pocketbox-cpu = { path = "crates/pocketbox-cpu" }
+pocketbox-host = { path = "crates/pocketbox-host" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -29,6 +30,9 @@ tempfile = "3"
 unkernel-rs = { path = "third_party/unkernel-rs", default-features = false }
 ureq = { version = "2.12", default-features = false, features = ["proxy-from-env", "tls"] }
 wasmtime = { version = "48.0.12", default-features = false, features = ["runtime", "std"] }
+
+[dev-dependencies]
+pocketbox-host = { path = "crates/pocketbox-host", features = ["testing"] }
 
 [profile.release]
 strip = "symbols"

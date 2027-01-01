@@ -86,12 +86,17 @@ pub(crate) fn known(kind: ErrorKind, reason: impl Into<String>) -> wasmtime::Err
     wasmtime::Error::new(Known(kind, reason.into()))
 }
 
+/// Which kind of reason it was, still inside.
+pub(crate) fn kind_of(inner: &wasmtime::Error) -> ErrorKind {
+    let known = inner.chain().find_map(|e| e.downcast_ref::<Known>());
+    known.map_or(ErrorKind::Other, |known| known.0)
+}
+
 /// The error of the parts inside, for those outside.
 fn outside_error(inner: wasmtime::Error) -> Error {
     // A function for them may have been used inside.
     inner.downcast::<Error>().unwrap_or_else(|inner| {
-        let known = inner.chain().find_map(|e| e.downcast_ref::<Known>());
-        let kind = known.map_or(ErrorKind::Other, |known| known.0);
+        let kind = kind_of(&inner);
         Error { kind, inner }
     })
 }

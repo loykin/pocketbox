@@ -4,6 +4,7 @@
 use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
+use pocketbox_host::files::read_exact_at;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -135,7 +136,7 @@ impl Chunks {
             return Err(io::Error::other("the packed image is damaged"));
         }
         let mut raw = vec![0; len];
-        read_at(&self.file, &mut raw, self.start + from)?;
+        read_exact_at(&self.file, &mut raw, self.start + from)?;
         let chunk = if len == want {
             raw
         } else {
@@ -181,22 +182,4 @@ impl Image for Chunks {
         }
         Ok(())
     }
-}
-
-#[cfg(unix)]
-pub fn read_at(file: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(file, buf, off)
-}
-
-#[cfg(windows)]
-pub fn read_at(file: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
-    while !buf.is_empty() {
-        let n = std::os::windows::fs::FileExt::seek_read(file, buf, off)?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        buf = &mut buf[n..];
-        off += n as u64;
-    }
-    Ok(())
 }

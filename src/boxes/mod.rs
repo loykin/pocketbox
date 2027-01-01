@@ -16,9 +16,10 @@ pub use control::RunInfo;
 pub use paused::PauseInfo;
 pub use qcow2::{Snapshot, is_one};
 
-use crate::error::{ErrorKind, known, outside};
+use crate::error::{ErrorKind, kind_of, known, outside};
 use parts::{MARGIN, Part};
-use qcow2::Qcow2;
+use pocketbox_host::{Driver, System, files};
+use qcow2::{Free, GLANCE, Qcow2};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -224,31 +225,44 @@ pub enum State {
     Running(RunInfo),
     /// It was doing something, which can go on.
     Paused(PauseInfo),
-    /// Something else has its file: a [`Machine`](crate::Machine), a snapshot or a backup, or
-    /// another user.
+    /// Something else has its file: a [`Machine`](crate::Machine), a snapshot or a backup, another
+    /// user, or a run that does not answer.
     Busy,
 }
 
 /// What the box at `path` is doing.
 pub fn state(path: &Path) -> crate::Result<State> {
-    outside(|| {
-        if let Some(info) = control::status(path)? {
+    outside(|| state_on(&System, path))
+}
+
+fn state_on(driver: &dyn Driver, path: &Path) -> Result<State> {
+    loop {
+        // One that does not answer has the file, too.
+        if let Ok(Some(info)) = control::status(driver, path) {
             return Ok(State::Running(info));
         }
-        if qcow2::is_busy(path)? {
+        if Free::take(driver, path, GLANCE)?.is_none() {
             return Ok(State::Busy);
         }
-        let memory = paused::Memory::new(Arc::new(Qcow2::open(path, false)?));
-        Ok(memory.info()?.map_or(State::Stopped, State::Paused))
-    })
+        // With a lock that others who only look can have too, so that nobody starts it meanwhile.
+        match Qcow2::open_shared(path) {
+            Ok(disk) => {
+                let info = paused::Memory::new(Arc::new(disk)).info()?;
+                return Ok(info.map_or(State::Stopped, State::Paused));
+            }
+            // Somebody was faster.
+            Err(e) if kind_of(&e) == ErrorKind::Busy => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Tries it until the box at `path` runs. One whose file is in use may be about to.
-fn when_it_runs(path: &Path, ask: impl Fn() -> Result<bool>) -> Result<()> {
+fn when_it_runs(driver: &dyn Driver, path: &Path, ask: impl Fn() -> Result<bool>) -> Result<()> {
     let end = Instant::now() + Duration::from_secs(3);
     while !ask()? {
         let path_shown = path.display();
-        if !qcow2::is_busy(path)? {
+        if Free::take(driver, path, Duration::ZERO)?.is_some() {
             let why = format!("{path_shown} is not running");
             return Err(known(ErrorKind::NotRunning, why));
         }
@@ -264,13 +278,17 @@ fn when_it_runs(path: &Path, ask: impl Fn() -> Result<bool>) -> Result<()> {
 /// Keeps the box that runs at `path` as it is now, with its memory, in its file, and ends its run.
 /// [`Plan::resume`](running::Plan::resume) lets it go on, also on another computer.
 pub fn pause(path: &Path) -> crate::Result<()> {
-    outside(|| when_it_runs(path, || control::pause(path)))
+    outside(|| when_it_runs(&System, path, || control::pause(&System, path)))
 }
 
 /// Ends the box that runs at `path`: its commands are asked to, and get `grace` for it. Its file
 /// is free when this returns.
 pub fn stop(path: &Path, grace: Duration) -> crate::Result<()> {
-    outside(|| when_it_runs(path, || control::stop(path, grace)))
+    outside(|| stop_on(&System, path, grace))
+}
+
+fn stop_on(driver: &dyn Driver, path: &Path, grace: Duration) -> Result<()> {
+    when_it_runs(driver, path, || control::stop(driver, path, grace))
 }
 
 /// Puts a copy of the box at `path` under `place`, a folder or `s3://BUCKET/PATH`, into a folder
@@ -293,7 +311,11 @@ pub fn fetch(from: &str, to: Option<PathBuf>, watch: &Watch) -> crate::Result<Pa
 impl Open {
     /// Opens it. Its settings can be changed, and it can run.
     pub fn new(path: &Path) -> crate::Result<Self> {
-        outside(|| Self::with(path, Qcow2::open(path, true)?))
+        outside(|| {
+            let disk = Qcow2::open(path, true)?;
+            control::forget_door(path);
+            Self::with(path, disk)
+        })
     }
 
     /// What it was doing when it was paused, if it was.
@@ -483,30 +505,8 @@ fn grant(id: &str, change: impl FnOnce(Vec<String>) -> Vec<String>) -> Result<()
     all.insert(id.into(), wanted);
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&serde_json::to_vec_pretty(&all)?)?;
-    put_in_place(file, &path)
-}
-
-/// Puts a finished file in the place of another. Windows refuses to do that while anything else
-/// has either of them open, a scanner reading what was just written most often, so it is asked
-/// again for a moment. Whoever comes here holds the lock, so the waiting keeps nobody else out.
-fn put_in_place(mut file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    const STEP: Duration = Duration::from_millis(20);
-    let mut waited = Duration::ZERO;
-    loop {
-        match file.persist(path) {
-            Ok(_) => return Ok(()),
-            Err(e) => {
-                // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION: another handle, not our doing.
-                let held = matches!(e.error.raw_os_error(), Some(5) | Some(32));
-                if !cfg!(windows) || !held || waited >= Duration::from_secs(2) {
-                    return Err(e.error.into());
-                }
-                file = e.file;
-            }
-        }
-        std::thread::sleep(STEP);
-        waited += STEP;
-    }
+    // Whoever comes here holds the lock, so the waiting keeps nobody else out.
+    Ok(files::replace(file, &path, Duration::from_secs(2))?)
 }
 
 struct Plain {
@@ -519,8 +519,7 @@ impl Image for Plain {
         self.size
     }
     fn read_at(&self, dst: &mut [u8], off: u64) -> io::Result<()> {
-        // Others may read it at the same time, so that it cannot have a position.
-        qcow2::read_or_zeros(&self.file, dst, off)
+        files::read_or_zeros(&self.file, dst, off)
     }
 }
 
@@ -574,51 +573,110 @@ impl Template {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pocketbox_host::fake::{Fake, Ports};
 
-    /// What the CI met on Windows: the rename refused while another handle was on the file. Made
-    /// here on purpose, as the race itself comes and goes.
-    #[cfg(windows)]
-    #[test]
-    fn a_file_goes_into_place_once_the_other_handle_is_gone() {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_SHARE_READ and no FILE_SHARE_DELETE, so the file cannot be replaced meanwhile.
-        const READ_ONLY_SHARE: u32 = 1;
-
+    /// A box whose run was killed, so that it says where to ask, but nobody has its file.
+    fn killed() -> (tempfile::TempDir, PathBuf, control::Left) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("allowed-network.json");
-        std::fs::write(&path, b"{}").unwrap();
-        let hold = || {
-            std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(READ_ONLY_SHARE)
-                .open(&path)
-                .unwrap()
-        };
-        let written = |text: &[u8]| {
-            let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-            file.write_all(text).unwrap();
-            file
-        };
+        let path = dir.path().join("killed.qcow2");
+        Qcow2::create(&path, 1 << 30).unwrap().close().unwrap();
+        let left = control::Left::by(&path);
+        (dir, path, left)
+    }
 
-        // Held for good, nothing gets there, and this is the error that was reported.
-        let held = hold();
-        let refused = written(b"{}").persist(&path).unwrap_err();
+    #[test]
+    fn a_killed_box_does_not_run() {
+        let (_dir, path, _left) = killed();
+        let host = Fake::new(Ports::Closed);
+        assert!(matches!(state_on(&host, &path).unwrap(), State::Stopped));
+        let error = outside(|| stop_on(&host, &path, Duration::ZERO)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotRunning);
+    }
+
+    /// Nobody has its file, so there is nobody to ask, and how long that takes does not matter.
+    #[test]
+    fn a_killed_box_is_known_without_asking() {
+        let host = Fake::new(Ports::Silent);
+        let ways: [&dyn Fn(&Path); 4] = [
+            &|path| assert!(matches!(state_on(&host, path).unwrap(), State::Stopped)),
+            &|path| {
+                let error = outside(|| stop_on(&host, path, Duration::ZERO)).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::NotRunning);
+            },
+            &|path| assert!(!control::pause(&host, path).unwrap()),
+            &|path| assert!(control::session(&host, path).unwrap().is_none()),
+        ];
+        for way in ways {
+            let (_dir, path, left) = killed();
+            way(&path);
+            assert_eq!(host.waited(), Duration::ZERO, "it waited for nobody");
+            assert!(!left.is_there(), "the next one would ask there again");
+        }
+    }
+
+    /// The next one to have the file may be one that lets nobody in, and then nobody is to ask
+    /// where the last one was.
+    #[test]
+    fn who_gets_the_file_deletes_what_a_killed_one_left() {
+        let (_dir, path, left) = killed();
+        // It has nothing in it, but that is found out later.
+        assert!(Open::new(&path).is_err());
+        assert!(!left.is_there());
+    }
+
+    /// It may be a run of this user that only does not answer.
+    #[test]
+    fn a_box_that_does_not_answer_is_not_said_to_be_of_others() {
+        let (_dir, path, left) = killed();
+        let _runs = Qcow2::open(&path, true).unwrap();
+        let host = Fake::new(Ports::Silent);
+        let error = outside(|| stop_on(&host, &path, Duration::ZERO)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Busy);
+        let said = error.to_string();
+        assert!(said.contains("does not answer"), "{said}");
+        assert!(outside(|| control::session(&host, &path)).is_err());
+        assert!(matches!(state_on(&host, &path).unwrap(), State::Busy));
+        assert!(left.is_there(), "it is that of a run");
+    }
+
+    /// There is somebody, but not one that lets others in.
+    #[test]
+    fn a_file_in_use_by_others_is_said_to_be() {
+        let (_dir, path, _left) = killed();
+        let _has = Qcow2::open(&path, true).unwrap();
+        let host = Fake::new(Ports::Closed);
+        assert!(matches!(state_on(&host, &path).unwrap(), State::Busy));
+        let error = outside(|| stop_on(&host, &path, Duration::ZERO)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Busy);
         assert!(
-            matches!(refused.error.raw_os_error(), Some(5) | Some(32)),
-            "{:?}",
-            refused.error
+            error.to_string().contains("not by a run of yours"),
+            "{error}"
         );
-        drop(held);
+    }
 
-        // Held for a while, the asking again is what gets it there.
-        let held = hold();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(held);
+    /// Who looks has the lock for a moment, which neither keeps others from the file nor looks to
+    /// them as if it was in use.
+    #[test]
+    fn looking_is_in_nobodys_way() {
+        let (_dir, path, _left) = killed();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let order = std::sync::atomic::Ordering::Relaxed;
+        std::thread::scope(|scope| {
+            let look = || {
+                while !done.load(order) {
+                    drop(Free::take(&System, &path, Duration::ZERO).unwrap());
+                }
+            };
+            scope.spawn(look);
+            scope.spawn(look);
+            let opened = (0..200).try_for_each(|_| Qcow2::open(&path, true)?.close());
+            let states: Vec<_> = (0..50).map(|_| state_on(&System, &path)).collect();
+            done.store(true, order);
+            opened.unwrap();
+            for state in states {
+                assert!(matches!(state.unwrap(), State::Stopped));
+            }
         });
-        put_in_place(written(br#"{"one":["example.org"]}"#), &path)
-            .expect("it waits for the other handle to go");
-        assert_eq!(std::fs::read(&path).unwrap(), br#"{"one":["example.org"]}"#);
     }
 
     #[test]

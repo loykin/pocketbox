@@ -2,7 +2,7 @@
 
 use crate::args::CommonVmArgs;
 use crate::pack;
-use crate::terminal::{RawModeGuard, terminal_size};
+use crate::terminal::{RawMode, terminal_size};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use unkernel_rs::ExecOptions;
@@ -208,8 +208,7 @@ pub fn shell(
         cmd.splice(0..0, before.collect::<Vec<_>>());
     }
 
-    #[cfg(any(unix, windows))]
-    let _raw = RawModeGuard::enter();
+    let _raw = RawMode::enter();
 
     let code = vm.interactive_pty(
         cols,

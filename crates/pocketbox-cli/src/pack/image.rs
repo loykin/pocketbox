@@ -378,6 +378,6 @@ impl unkernel_rs::disk::Image for Disk {
     }
 
     fn read_at(&self, dst: &mut [u8], off: u64) -> std::io::Result<()> {
-        super::chunks::read_at(&self.file, dst, off)
+        pocketbox_host::files::read_exact_at(&self.file, dst, off)
     }
 }

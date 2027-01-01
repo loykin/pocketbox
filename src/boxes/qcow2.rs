@@ -11,12 +11,14 @@
 //! second-level table with it.
 
 use crate::error::{ErrorKind, known};
+use pocketbox_host::files::{only_mine, read_or_zeros, write_all_at};
+use pocketbox_host::{Driver, Lock, System};
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use unkernel_rs::embedded::Image;
 use wasmtime::{Result, bail, format_err};
 
@@ -108,78 +110,58 @@ fn be64(b: &[u8], at: usize) -> u64 {
     u64::from_be_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// Reads what the file has there, and zeros after its end.
-pub fn read_or_zeros(file: &File, mut dst: &mut [u8], mut at: u64) -> io::Result<()> {
-    while !dst.is_empty() {
-        #[cfg(unix)]
-        let read = std::os::unix::fs::FileExt::read_at(file, dst, at);
-        #[cfg(windows)]
-        let read = std::os::windows::fs::FileExt::seek_read(file, dst, at);
-        match read {
-            Ok(0) => {
-                dst.fill(0);
-                break;
-            }
-            Ok(n) => {
-                dst = &mut dst[n..];
-                at += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            // Windows says so where a read starts after the end.
-            #[cfg(windows)]
-            Err(e) if e.raw_os_error() == Some(38) => {
-                dst.fill(0);
-                break;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-pub fn write_all(file: &File, src: &[u8], at: u64) -> io::Result<()> {
-    #[cfg(unix)]
-    return std::os::unix::fs::FileExt::write_all_at(file, src, at);
-    #[cfg(windows)]
-    {
-        let (mut src, mut at) = (src, at);
-        while !src.is_empty() {
-            let n = std::os::windows::fs::FileExt::seek_write(file, src, at)?;
-            if n == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            src = &src[n..];
-            at += n as u64;
-        }
-        Ok(())
-    }
-}
-
 fn read_table(file: &File, at: u64, entries: usize) -> io::Result<Box<[u64]>> {
     let mut bytes = vec![0; entries * 8];
     read_or_zeros(file, &mut bytes, at)?;
     Ok((0..entries).map(|i| be64(&bytes, i * 8)).collect())
 }
 
-/// Whether another process has the file.
-pub fn is_busy(path: &Path) -> Result<bool> {
-    let file = File::options().read(true).write(true).open(path)?;
-    let busy = matches!(file.try_lock(), Err(TryLockError::WouldBlock));
-    if !busy {
-        let _ = file.unlock();
+/// Who only looks whether a file is free has it for a moment. That is nobody to give up for.
+pub const GLANCE: Duration = Duration::from_millis(200);
+
+/// Tries it for `patience`.
+fn lock(driver: &dyn Driver, file: &File, how: Lock, patience: Duration) -> io::Result<bool> {
+    let end = Instant::now() + patience;
+    while !driver.lock(file, how)? {
+        if Instant::now() >= end {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(busy)
+    Ok(true)
 }
 
-fn locked(lock: std::result::Result<(), TryLockError>, path: &Path) -> Result<()> {
+/// The file of a box that nobody has, and nobody gets until this is dropped.
+pub struct Free(File);
+
+impl Free {
+    /// None if somebody has the file at `path`, for all of `patience`. The system takes it from a
+    /// process that ends, however that does, so this is what says whether a box can be running.
+    pub fn take(driver: &dyn Driver, path: &Path, patience: Duration) -> Result<Option<Self>> {
+        let wrong = |e| format_err!("{}: {e}", path.display());
+        let mut options = File::options();
+        let file = options.read(true).write(true).open(path).map_err(wrong)?;
+        let free = lock(driver, &file, Lock::Alone, patience).map_err(wrong)?;
+        Ok(free.then_some(Self(file)))
+    }
+}
+
+impl Drop for Free {
+    fn drop(&mut self) {
+        // Windows may take its time if only the handle is closed.
+        let _ = self.0.unlock();
+    }
+}
+
+fn locked(lock: io::Result<bool>, path: &Path) -> Result<()> {
     match lock {
-        Ok(()) => Ok(()),
-        Err(TryLockError::WouldBlock) => {
+        Ok(true) => Ok(()),
+        Ok(false) => {
             let path = path.display();
             let why = format!("{path} is in use by another run; try again after it");
             Err(known(ErrorKind::Busy, why))
         }
-        Err(TryLockError::Error(e)) => bail!("{}: {e}", path.display()),
+        Err(e) => bail!("{}: {e}", path.display()),
     }
 }
 
@@ -191,12 +173,10 @@ impl Qcow2 {
         }
         let mut options = File::options();
         options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options
+        let file = only_mine(&mut options)
             .open(path)
             .map_err(|e| format_err!("{}: {e}", path.display()))?;
-        locked(file.try_lock(), path)?;
+        locked(lock(&System, &file, Lock::Alone, GLANCE), path)?;
         let tables = size.div_ceil(SPAN) + AFTER;
         let mut header = [0; HEADER];
         header[..4].copy_from_slice(MAGIC);
@@ -207,7 +187,7 @@ impl Qcow2 {
         for (at, value) in [(24, size), (40, CLUSTER), (72, DIRTY)] {
             header[at..at + 8].copy_from_slice(&u64::to_be_bytes(value));
         }
-        write_all(&file, &header, 0)?;
+        write_all_at(&file, &header, 0)?;
         let end = 1 + (tables * 8).div_ceil(CLUSTER);
         file.set_len(end * CLUSTER)?;
         Ok(Self {
@@ -232,20 +212,15 @@ impl Qcow2 {
 
     /// Opens one to read it, while nobody can write to it.
     pub fn open_shared(path: &Path) -> Result<Self> {
-        Self::open_with(path, false, File::try_lock_shared)
+        Self::open_with(path, false, Some(Lock::Shared))
     }
 
     /// Opens one, for this process only if it is to be written.
     pub fn open(path: &Path, writable: bool) -> Result<Self> {
-        let lock = |file: &File| if writable { file.try_lock() } else { Ok(()) };
-        Self::open_with(path, writable, lock)
+        Self::open_with(path, writable, writable.then_some(Lock::Alone))
     }
 
-    fn open_with(
-        path: &Path,
-        writable: bool,
-        lock: impl FnOnce(&File) -> std::result::Result<(), TryLockError>,
-    ) -> Result<Self> {
+    fn open_with(path: &Path, writable: bool, how: Option<Lock>) -> Result<Self> {
         let name = path.display();
         let file = File::options()
             .read(true)
@@ -254,7 +229,9 @@ impl Qcow2 {
             .map_err(|e| format_err!("{name}: {e}"))?;
         // Before it is read: others may write it until then, and Windows lets nobody read what
         // another has locked.
-        locked(lock(&file), path)?;
+        if let Some(how) = how {
+            locked(lock(&System, &file, how, GLANCE), path)?;
+        }
         let mut header = [0; HEADER];
         read_or_zeros(&file, &mut header, 0)?;
         if &header[..4] != MAGIC {
@@ -277,7 +254,7 @@ impl Qcow2 {
             state.header[72..80].copy_from_slice(&DIRTY.to_be_bytes());
             // Features that others keep up, and we would not.
             state.header[88..96].fill(0);
-            write_all(&disk.file, &state.header, 0)?;
+            write_all_at(&disk.file, &state.header, 0)?;
             disk.file.sync_data()?;
         }
         Ok(disk)
@@ -349,7 +326,7 @@ impl Qcow2 {
             state.end += count;
             (state.end - count) * CLUSTER
         };
-        write_all(&self.file, &bytes, at)?;
+        write_all_at(&self.file, &bytes, at)?;
         Ok(at)
     }
 
@@ -384,7 +361,7 @@ impl Qcow2 {
         header[40..48].copy_from_slice(&l1_at.to_be_bytes());
         header[60..64].copy_from_slice(&(list.len() as u32).to_be_bytes());
         header[64..72].copy_from_slice(&at.to_be_bytes());
-        write_all(&self.file, &header, 0)?;
+        write_all_at(&self.file, &header, 0)?;
         self.file.sync_data()?;
         *state = State::load(&self.file, header, true)?;
         self.file.sync_data()?;
@@ -428,7 +405,7 @@ impl Qcow2 {
             .into_iter()
             .chain(state.snapshots.iter().map(|s| s.l1_at))
         {
-            write_all(&self.file, &zeros, l1 + old * 8)?;
+            write_all_at(&self.file, &zeros, l1 + old * 8)?;
         }
         state.tables.resize_with(tables as usize, || None);
         self.switch(state, &state.snapshots.clone(), state.l1_at)
@@ -489,7 +466,7 @@ impl Qcow2 {
         let state = &mut *self.state.write().unwrap();
         // Another processor may have been faster.
         if let Some(place) = state.own_place(cluster) {
-            return write_all(&self.file, src, place + at);
+            return write_all_at(&self.file, src, place + at);
         }
         let (i, j) = ((cluster / ENTRIES) as usize, cluster % ENTRIES);
         self.own_table(state, i)?;
@@ -501,16 +478,16 @@ impl Qcow2 {
                 let mut all = vec![0; CLUSTER as usize];
                 read_or_zeros(&self.file, &mut all, old)?;
                 all[at as usize..][..src.len()].copy_from_slice(src);
-                write_all(&self.file, &all, place)?;
+                write_all_at(&self.file, &all, place)?;
             }
-            _ => write_all(&self.file, src, place + at)?,
+            _ => write_all_at(&self.file, src, place + at)?,
         }
         let table = state.tables[i].as_mut().unwrap();
         if old.is_some() {
             state.moved.insert(cluster);
         } else {
             let entry = (place | COPIED).to_be_bytes();
-            write_all(&self.file, &entry, table.at + j * 8)?;
+            write_all_at(&self.file, &entry, table.at + j * 8)?;
         }
         let entry = std::mem::replace(&mut table.entries[j as usize], place | COPIED);
         if entry & COPIED != 0 {
@@ -528,11 +505,11 @@ impl Qcow2 {
         };
         let at = self.new_cluster(state, false)?;
         let bytes: Vec<u8> = entries.iter().flat_map(|e| e.to_be_bytes()).collect();
-        write_all(&self.file, &bytes, at)?;
+        write_all_at(&self.file, &bytes, at)?;
         // It leads to much more than what is being written.
         self.file.sync_data()?;
         let entry = (at | COPIED).to_be_bytes();
-        write_all(&self.file, &entry, state.l1_at + i as u64 * 8)?;
+        write_all_at(&self.file, &entry, state.l1_at + i as u64 * 8)?;
         let own = true;
         state.tables[i] = Some(Table { at, own, entries });
         Ok(())
@@ -541,7 +518,7 @@ impl Qcow2 {
     fn new_cluster(&self, state: &mut State, zeros: bool) -> io::Result<u64> {
         if let Some(cluster) = state.free.pop() {
             if zeros {
-                write_all(&self.file, &[0; CLUSTER as usize], cluster * CLUSTER)?;
+                write_all_at(&self.file, &[0; CLUSTER as usize], cluster * CLUSTER)?;
             }
             return Ok(cluster * CLUSTER);
         }
@@ -572,7 +549,7 @@ impl Qcow2 {
                 // Held during the write, so that the place is not given to other data meanwhile.
                 let state = self.state.read().unwrap();
                 if let Some(place) = state.own_place(cluster) {
-                    return write_all(&self.file, &src[part], place + at);
+                    return write_all_at(&self.file, &src[part], place + at);
                 }
             }
             self.write_new(cluster, at, &src[part])
@@ -604,7 +581,7 @@ impl Qcow2 {
                 if old != 0 {
                     self.own_table(state, i as usize)?;
                     let table = state.tables[i as usize].as_mut().unwrap();
-                    write_all(&self.file, &[0; 8], table.at + j * 8)?;
+                    write_all_at(&self.file, &[0; 8], table.at + j * 8)?;
                     table.entries[j as usize] = 0;
                     if old & COPIED != 0 {
                         state.freed.push((old & OFFSET) / CLUSTER);
@@ -665,10 +642,10 @@ impl Qcow2 {
             let counts: Vec<u8> = (first..first + COUNTS)
                 .flat_map(|c| used.get(&c).copied().unwrap_or(0).to_be_bytes())
                 .collect();
-            write_all(&self.file, &counts, place * CLUSTER)?;
+            write_all_at(&self.file, &counts, place * CLUSTER)?;
             table[i * 8..i * 8 + 8].copy_from_slice(&(place * CLUSTER).to_be_bytes());
         }
-        write_all(&self.file, &table, places[0] * CLUSTER)?;
+        write_all_at(&self.file, &table, places[0] * CLUSTER)?;
         self.file
             .set_len((used.keys().max().unwrap() + 1) * CLUSTER)?;
         self.file.sync_all()?;
@@ -677,7 +654,7 @@ impl Qcow2 {
         header[56..60].copy_from_slice(&1u32.to_be_bytes());
         header[72..80].fill(0);
         header[96..100].copy_from_slice(&4u32.to_be_bytes());
-        write_all(&self.file, header, 0)?;
+        write_all_at(&self.file, header, 0)?;
         self.file.sync_all()?;
         Ok(())
     }
@@ -873,11 +850,11 @@ impl State {
             }
             if wrong && writable {
                 let bytes: Vec<u8> = table.entries.iter().flat_map(|e| e.to_be_bytes()).collect();
-                write_all(file, &bytes, table.at)?;
+                write_all_at(file, &bytes, table.at)?;
             }
             let right = table.at | flag(table.at);
             if right != l1s[0][i] && writable {
-                write_all(file, &right.to_be_bytes(), l1_at + i as u64 * 8)?;
+                write_all_at(file, &right.to_be_bytes(), l1_at + i as u64 * 8)?;
             }
         }
         used.extend(shared.keys());
@@ -967,7 +944,7 @@ impl Image for Qcow2 {
                     let (i, j) = (cluster / ENTRIES, cluster % ENTRIES);
                     let table = state.tables[i as usize].as_ref().unwrap();
                     let entry = table.entries[j as usize].to_be_bytes();
-                    write_all(&self.file, &entry, table.at + j * 8)?;
+                    write_all_at(&self.file, &entry, table.at + j * 8)?;
                     state.moved.remove(&cluster);
                 }
             }

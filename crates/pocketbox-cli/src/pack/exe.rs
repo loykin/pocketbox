@@ -4,11 +4,11 @@
 //! adds at the end. On macOS the pack becomes part of the last segment, as only then the file
 //! can be signed, and it has to be signed to run.
 
-use super::chunks::read_at;
+use pocketbox_host::files::{SIGNS_FOR_MACOS, read_exact_at};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use wasmtime::{Result, bail};
 
@@ -69,7 +69,7 @@ fn load(file: &File, at: [u8; 8], len: [u8; 8]) -> Result<Option<Pack>> {
         bail!("the executable is not complete");
     }
     let mut json = vec![0; len as usize];
-    read_at(file, &mut json, at)?;
+    read_exact_at(file, &mut json, at)?;
     Ok(Some(serde_json::from_slice(&json)?))
 }
 
@@ -243,7 +243,7 @@ impl Base {
 
 /// Signs a macOS executable: `-` is a signature without an identity.
 pub fn sign(path: &Path, identity: &str) -> Result<()> {
-    if !cfg!(target_os = "macos") {
+    if !SIGNS_FOR_MACOS {
         bail!("an executable for macOS can only be made on macOS, which signs it");
     }
     let mut entitlements = tempfile::NamedTempFile::new()?;
@@ -255,14 +255,5 @@ pub fn sign(path: &Path, identity: &str) -> Result<()> {
     if !out.status.success() {
         bail!("codesign: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(())
-}
-
-/// Makes `file` executable, where that is a property of a file.
-pub fn make_executable(file: &File) -> io::Result<()> {
-    #[cfg(unix)]
-    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-    #[cfg(not(unix))]
-    let _ = file;
     Ok(())
 }

@@ -1,0 +1,26 @@
+[package]
+name = "pocketbox-host"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "What pocketbox needs of the system it runs on, the same on all of them"
+publish = false
+
+[features]
+# What every driver has to do, as tests, and one without a system for the tests of others.
+testing = []
+
+[dependencies]
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+pocketbox-host = { path = ".", features = ["testing"] }
+
+[[test]]
+name = "stops"
+# It is the process that is told to end, before there are other threads.
+harness = false
