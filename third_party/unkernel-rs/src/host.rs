@@ -3553,10 +3553,7 @@ impl Vm {
                     Vcpu {
                         started: AtomicBool::new(id == 0),
                         resumers: Mutex::new(HashMap::new()),
-                        jit: SharedJitState::with_budget(
-                            cfg.jit && !pocketbox_cpu::enabled(),
-                            Arc::clone(&jit_budget),
-                        ),
+                        jit: SharedJitState::with_budget(cfg.jit, Arc::clone(&jit_budget)),
                         kick: direct.as_ref().map(|d| d.kick()),
                         direct: direct.map(Mutex::new),
                         wait_addr: AtomicU64::new(NO_WAIT),

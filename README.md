@@ -211,7 +211,7 @@ pocketbox pack --into pocketbox-linux-x64 -o devbox-linux
 | Windows on x64 | Works in the CI, not yet tried on other machines. Uses the JIT as on Linux |
 | Linux and Windows on arm64 | Not tested, and only the slower JIT of the library |
 
-The Linux inside is arm64 on every host, so that a box is the same everywhere: programs for it have to be built for arm64 Linux, or be packages of Alpine, which has them. On x64 hosts they are translated, which is slower than the hypervisor of a Mac. Programs for x86-64 Linux run too, more slowly, through QEMU inside: see [examples/](examples/README.md#programs-for-x86-64).
+The Linux inside is arm64 on every host, so that a box is the same everywhere: programs for it have to be built for arm64 Linux, or be packages of Alpine, which has them. On x64 hosts they are translated, which is slower than the hypervisor of a Mac. Programs for x86-64 Linux run too, more slowly: see [examples/](examples/README.md#programs-for-x86-64).
 
 The isolation has had a review by the project itself, and none by anyone else: [docs/isolation.md](docs/isolation.md) says what it covers and what it does not.
 
@@ -269,7 +269,7 @@ POCKETBOX_CACHE_DIR="$PWD/target/guest" UNKERNEL_RS_CACHE_DIR="$PWD/target/guest
 scripts/check.sh     # everything to check before a push
 ```
 
-The first build uses a Linux Docker engine to build [unkernel #411](https://github.com/pithings/unkernel/pull/411) and its matching kwbox from source. It downloads the rest of the guest files and image from the release and verifies the inputs and the finished bundle against pinned SHA-256 digests. Docker is only needed to make the kernel. You can also run `scripts/kernel.sh` on a build machine and copy `target/guest/v0.3.0-261222-a7fd3fa/unkernel.wasm` to the same location here. The executable runs on its own as before. On macOS, `SIGN` names the identity to sign with.
+The first build uses a Linux Docker engine to build [unkernel #411](https://github.com/pithings/unkernel/pull/411) and its matching kwbox from source. It downloads the rest of the guest files and image from the release and verifies the inputs and the finished bundle against pinned SHA-256 digests. Docker is only needed to make the kernel. You can also run `scripts/kernel.sh` on a build machine and copy `target/guest/v0.3.0-261229-688b42a/unkernel.wasm` to the same location here. The executable runs on its own as before. On macOS, `SIGN` names the identity to sign with.
 
 A release is a tag: pushing `v` and the version in `Cargo.toml` has `.github/workflows/release.yml` build and try the three executables and put them into a draft release, with their hashes, sources and notices. Started by hand, it makes the same files without a release. When the kernel or the image changes, so does `scripts/release/guest.txt`, which lists what is in them.
 

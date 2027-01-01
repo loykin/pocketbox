@@ -55,9 +55,10 @@ git -c gc.auto=0 commit -qm base
 base=$(git rev-parse HEAD)
 cd /work
 sed "s/^LINUX_BASE=.*/LINUX_BASE=$base/" kernel/build.sh >kernel/from-tar.sh
-export KBUILD_BUILD_VERSION=a7fd3fa KBUILD_BUILD_TIMESTAMP="Tue Dec 22 00:46:03 UTC 2026"
+export KBUILD_BUILD_VERSION=688b42a KBUILD_BUILD_TIMESTAMP="Tue Dec 29 00:00:00 UTC 2026"
 bash kernel/from-tar.sh smp
 bash /build/kwbox.sh
+bash /build/x86.sh
 python3 /build/bundle.py vendor/build/kernel-smp/vmlinux32.wasm /inputs/base.wasm \
-    vendor/build/initramfs/base/kw/layer/usr/bin/kwbox /work/bundle.wasm
+    vendor/build/initramfs/base/kw/layer /work/bundle.wasm
 cat /work/bundle.wasm >&3

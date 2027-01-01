@@ -51,21 +51,21 @@ pocketbox pack                       # downloads 157 MB the first time
 
 ## Programs for x86-64
 
-The Linux inside is arm64. Programs for x86-64 Linux run in it all the same, translated by QEMU, which is installed when the first one starts:
+The Linux inside is arm64. Programs for x86-64 Linux run in it all the same, translated by its kernel. A static one needs nothing else. For others the libraries of x86-64 are installed when the first one starts:
 
 ```sh
 pocketbox exec -m .:/work -w /work --allow-host dl-cdn.alpinelinux.org -- ./program
 ```
 
-This recipe has QEMU in the executable, for use without a network:
+This recipe has the libraries in the executable, for use without a network:
 
 ```sh
 cd examples/x86
-pocketbox pack                       # makes it 10 MB larger
+pocketbox pack                       # makes it 4 MB larger
 ./x86box exec -m ~/project:/work -w /work -- ./program
 ```
 
-It is slower than a program for arm64: a small one that only computes took 1.6 times as long on a Mac with the hypervisor, and 2.2 times on the JIT. On an x64 computer it is translated twice, which we have not measured. Take the program for arm64 where there is one. Static programs and those for musl fit best. Those for glibc, as most distributions have it, run on a layer over musl, gcompat, which does not have everything. Large programs we have not tried.
+It is slower than a program for arm64, mostly 2 to 40 times in what we measured, on x64 computers too: [numbers](../docs/x64-speed.md#x86-64-programs-without-qemu). Take the program for arm64 where there is one. Static programs and those for musl fit best. Those for glibc, as most distributions have it, run on a layer over musl, gcompat, which does not have everything. Large programs we have not tried.
 
 ## Chat page
 

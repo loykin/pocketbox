@@ -4,7 +4,7 @@ What keeps a guest in, and what does not. This comes from a review by the projec
 
 ## What the guest reaches
 
-The guest has its own Linux kernel, whose memory is a WebAssembly memory in the pocketbox process. Its programs run in an engine of ours (`crates/pocketbox-cpu`) or, elsewhere, in that of unkernel-rs. From there the host is reached through:
+The guest has its own Linux kernel, whose memory is a WebAssembly memory in the pocketbox process. Its programs run in an engine of ours (`crates/pocketbox-cpu`) or, elsewhere, in that of unkernel-rs. Programs for x86-64 and i386 run in the emulator in that kernel: it makes WebAssembly of them, which wasmtime compiles and holds as it does the kernel. From there the host is reached through:
 
 - **Folders** given with `--mount`, and nothing else of the host's files. The server follows no links and opens every path from the folder it shares. `:ro` is enforced on the host's side.
 - **Network** only with `--net` or `--allow-host`. Addresses of the host, its local network and other private ranges stay closed without `--allow-lan`. An allowed host needs a current DNS answer and the same name in TLS or HTTP.

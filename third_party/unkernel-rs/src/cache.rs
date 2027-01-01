@@ -19,12 +19,12 @@ pub(crate) fn oci_recipe_key(identity: &str) -> Option<ring::hmac::Key> {
 }
 
 /// Source build of the SMP kernel with the released guest files.
-pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261222-a7fd3fa";
+pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261229-688b42a";
 const DISTRO_VERSION: &str = "0.3.0-261130-3ef745b";
 
 /// Expected SHA-256 of `unkernel.wasm` for `DEFAULT_UNKERNEL_VERSION`.
 pub const DEFAULT_BUNDLE_SHA256: &str =
-    "addeec77894011e974afb2c31cfc42ae9f5199c53fde87a7ceb11c0b08598821";
+    "9e8171f9f2754424805ae17fe13daed2afe81dc73897c3671557c44002a974c8";
 
 /// Expected SHA-256 of the unpacked SMP kernel for `DEFAULT_UNKERNEL_VERSION`.
 pub const DEFAULT_SMP_SHA256: &str = DEFAULT_BUNDLE_SHA256;

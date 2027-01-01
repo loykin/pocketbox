@@ -74,6 +74,8 @@ check() {
 
 compare() {
 	linux=$(rows file | sed -n 's/^linux-\(.*\)\.tar\.xz .*/\1/p')
+	# The first of a series is 7.4 at kernel.org, and calls itself 7.4.0.
+	case $linux in *.*.*) ;; *) linux=$linux.0 ;; esac
 	release=$("$1" exec -- uname -r)
 	[ "$release" = "$linux+" ] || fail "the kernel is $release, guest.txt has $linux"
 	# Of each package: name, version, origin, commit, licence.

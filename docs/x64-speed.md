@@ -58,9 +58,9 @@ The readiness figures above were taken before that.
 
 - KVM only runs guests of the host's own kind, so there would be two kinds of boxes, and the x86-64 one would be slow on a Mac.
 - It needs access to `/dev/kvm`, and on Windows the same work again for the Windows Hypervisor Platform.
-- It needs a second kernel. unkernel's x86-64 support is [a draft](https://github.com/pithings/unkernel/pull/100).
+- It needs a second kernel. unkernel's x86-64 support, [merged since](#x86-64-programs-without-qemu), is for programs in its emulator, not for KVM.
 
-The experiment is on the branch `x86-jit`, in `experiments/x86/kvm`. It is worth another look when that draft is merged, and somebody has long computations on x64 servers and no need to move the box to a Mac.
+The experiment is on the branch `x86-jit`, in `experiments/x86/kvm`. It is worth another look when unkernel runs x86-64 on the processor itself, and somebody has long computations on x64 servers and no need to move the box to a Mac.
 
 **Mapping the guest's pages into our process, for arm64 boxes: not built.** The host's processor would then translate the addresses, as in [ESPT](https://experts.umn.edu/en/publications/efficient-memory-virtualization-for-cross-isa-system-mode-emulati/) (1.51 times as fast for arm on x64). The gain was estimated first, by doing the present check and the one that would remain once more for each access, and taking the time that adds as its cost:
 
@@ -80,4 +80,46 @@ A check has to remain, or the guest could reach our own memory. The mapping itse
 - One check for all accesses near the same address, on top of the mapping. It is the one idea left that could bring the mapping well above 1.3x.
 - Running x86-64 programs directly and catching only their system calls, as gVisor does with [Systrap](https://gvisor.dev/blog/2023/04/28/systrap-release/). That needs seccomp, so Linux, and an x86-64 box.
 
-x86-64 *programs* are another matter: they run in the arm64 box through QEMU, see [examples](../examples/README.md#programs-for-x86-64).
+x86-64 *programs* are another matter: they run in the arm64 box, see [examples](../examples/README.md#programs-for-x86-64).
+
+## x86-64 programs without QEMU
+
+unkernel merged [x86-64 and i386 programs beside arm64](https://github.com/pithings/unkernel/pull/100) on 28 December 2026: the kernel starts them itself, and its emulator translates them to WebAssembly, which Cranelift compiles. pocketbox had QEMU for them before, and does it this way since the kernel at `688b42a` (Linux 7.4), which has the first improvements of that translator too. Our engine runs the arm64 tasks as before and the library's JIT the x86-64 ones, in the same box. It took new places in `patch.rs` and one condition in `host.rs`.
+
+Seconds on an Apple silicon Mac that was in use, the best of 2 or 3, of one for QEMU on our JIT. The programs are those in `experiments/x86-programs` on the branch `x86-kernel`, with more rounds than the scripts there have now.
+
+| x86-64 program | New kernel | QEMU, hypervisor | QEMU, our JIT | arm64 program, hypervisor |
+|---|---:|---:|---:|---:|
+| calls, `fib(37)` | 0.52 | 0.24 | 0.96 | 0.03 |
+| random memory, 60 M | 2.81 | 2.62 | 12.19 | 0.32 |
+| floating point | 1.80 | 4.84 | 20.27 | 0.05 |
+| gzip and back, 60 MB | 1.73 | 1.42 | 4.61 | 0.59 |
+| 300 processes | 0.19 | 2.04 | 13.08 | 0.15 |
+| shell loop, 200,000 rounds | 11.16 | 2.46 | 14.15 | 0.21 |
+| Python that says hi | 0.86 | 0.21 | 3.99 | 0.02 |
+| Python, `fib(30)` | 3.54 | 1.08 | not measured | not measured |
+
+- Against QEMU on our JIT it was faster in all that was measured. Against QEMU on the hypervisor it is faster for processes and floating point, about the same for gzip and memory, and 2 to 5 times slower for calls, the shell loop and Python.
+- arm64 programs took the same time as with the old kernel.
+- The root of an x86-64 container image works with `chroot`: Python with OpenSSL, SQLite, threads and processes. With QEMU as we install it, it does not start there.
+- The released Alpine image would still hand x86-64 programs to QEMU. `scripts/kernel/x86.sh` puts newer files of unkernel over it.
+
+On x64 hosts, in the CI of the branch `x86-kernel` ([run](https://github.com/loykin/pocketbox/actions/runs/53085940580)): seconds, the better of 2, with 2 processors in the box. The two hosts are different machines of GitHub, so only compare within one. QEMU ran in the released v0.0.1-dev.2, on our JIT as all does there.
+
+| x86-64 program | Linux: new kernel | QEMU | arm64 program | Windows: new kernel | QEMU | arm64 program |
+|---|---:|---:|---:|---:|---:|---:|
+| calls, `fib(34)` | 0.49 | 0.56 | 0.05 | 0.34 | 0.27 | 0.03 |
+| random memory, 10 M | 0.94 | 3.38 | 0.38 | 0.57 | 1.80 | 0.24 |
+| floating point | 1.82 | 5.08 | 0.07 | 1.55 | 2.75 | 0.04 |
+| gzip and back, 16 MB | 1.29 | 4.98 | 0.62 | 0.79 | 2.28 | 0.44 |
+| 100 processes | 0.09 | 6.25 | 0.06 | 0.05 | 3.86 | 0.03 |
+| shell loop, 50,000 rounds | 8.98 | 7.97 | 0.44 | 6.07 | 4.34 | 0.27 |
+| Python that says hi | 3.44 | 9.29 | 0.19 | 2.22 | 5.98 | 0.12 |
+| Python, `fib(25)` | 2.77 | 7.68 | 0.23 | 1.80 | 4.80 | 0.12 |
+| Python that loads OpenSSL, SQLite and others | 16.13 | 21.77 | 1.05 | 10.73 | 14.16 | 0.61 |
+
+- It was faster than QEMU in 8 of 9 on Linux and 7 of 9 on Windows, mostly 2 to 4 times, and far more for processes. The shell loop was slower on both, calls on Windows.
+- It is still about 2 to 40 times slower than the same program for arm64, but for starting processes. Python needs seconds to start: most of that is probably translating code that runs once, which was not looked into.
+- arm64 programs took about the same time with both kernels here too.
+
+Not known: why the shell loop is slow, and large programs other than Python.

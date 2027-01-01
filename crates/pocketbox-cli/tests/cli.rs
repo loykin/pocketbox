@@ -17,6 +17,58 @@ fn exec_passes_output_and_status_on() {
     assert_eq!(out.stderr, b"no\n");
 }
 
+/// A program for x86-64 that says so and ends with 7, with the path of a loader if it wants one.
+fn x86_program(loader: Option<&str>) -> Vec<u8> {
+    let code = b"\xb8\x01\0\0\0\xbf\x01\0\0\0\x48\x8d\x35\x13\0\0\0\xba\x04\0\0\0\x0f\x05\
+        \xb8\x3c\0\0\0\xbf\x07\0\0\0\x0f\x05x86\n";
+    let loader = loader.map(|path| format!("{path}\0")).unwrap_or_default();
+    let headers = if loader.is_empty() { 1 } else { 2 };
+    let at = 64 + 56 * headers;
+    let (start, size) = (at + loader.len(), at + loader.len() + code.len());
+    let base = 0x40_0000;
+    let mut file = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0\x01\0\0\0".to_vec();
+    for number in [base + start, 64, 0] {
+        file.extend((number as u64).to_le_bytes());
+    }
+    file.extend([0, 0, 0, 0, 64, 0, 56, 0, headers as u8, 0, 0, 0, 0, 0, 0, 0]);
+    let mut header = |kind: u32, from: usize, size: usize, align: usize| {
+        file.extend(kind.to_le_bytes());
+        file.extend(5_u32.to_le_bytes());
+        for number in [from, base + from, base + from, size, size, align] {
+            file.extend((number as u64).to_le_bytes());
+        }
+    };
+    if headers == 2 {
+        header(3, at, loader.len(), 1);
+    }
+    header(1, 0, size, 0x1000);
+    file.extend(loader.as_bytes());
+    file.extend(code);
+    file
+}
+
+#[test]
+fn programs_for_x86_64_run() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("static"), x86_program(None)).unwrap();
+    for (name, loader) in [
+        ("musl", "/lib/ld-musl-x86_64.so.1"),
+        ("glibc", "/lib64/ld-linux-x86-64.so.2"),
+    ] {
+        std::fs::write(dir.path().join(name), x86_program(Some(loader))).unwrap();
+    }
+    let mount = format!("{}:/work", dir.path().display());
+    let script = "cp /work/* /tmp; chmod +x /tmp/*; /tmp/static; echo $?; sudo /tmp/static; echo $?
+        /tmp/musl; echo $?; /tmp/glibc; echo $?";
+    let out = pocketbox(&["exec", "-m", &mount, "--", "sh", "-c", script])
+        .output()
+        .unwrap();
+    // Without a network it says what is missing.
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.stdout, b"x86\n7\nx86\n7\n126\n126\n", "{said}");
+    assert!(said.contains("needs the x86_64 libraries"), "{said}");
+}
+
 #[test]
 fn exec_drains_large_pipes_on_smp() {
     // Keep the real unbounded poll in kwtty. Repeatedly fill and drain

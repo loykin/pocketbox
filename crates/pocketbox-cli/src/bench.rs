@@ -77,7 +77,7 @@ pub fn run(vm_args: CommonVmArgs, json: bool) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!(
-            "=== pocketbox Benchmark (Alpine / Linux 7.3.8+ aarch64, {} MiB) ===",
+            "=== pocketbox Benchmark (Alpine / Linux 7.4.0+ aarch64, {} MiB) ===",
             vm_args.mem
         );
         println!(
