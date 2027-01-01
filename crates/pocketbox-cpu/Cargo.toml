@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 wasm-encoder = { version = "0.254.2", default-features = false, features = ["std", "wasmparser"] }
 wasmparser = { version = "0.254.2", default-features = false, features = ["std"] }
-wasmtime = { version = "48.0.10", default-features = false, features = ["runtime", "std"] }
+wasmtime = { version = "48.0.12", default-features = false, features = ["runtime", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
