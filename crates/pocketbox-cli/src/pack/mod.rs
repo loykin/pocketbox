@@ -182,7 +182,11 @@ fn run(vm: &CommonVmArgs, image: Option<Image>, opts: Options) -> Result<i32> {
         // What the commands take from mounted directories may be other files next time, and the key
         // does not tell. So nothing is taken from the cache then, nor put there.
         let keeps = !opts.run.is_empty() && cfg.mounts.is_empty();
-        let kept = kept(&opts.cache, &key).filter(|_| keeps && !opts.refresh);
+        // To look there counts as a use.
+        let kept = match keeps && !opts.refresh {
+            true => kept(&opts.cache, &key),
+            false => None,
+        };
         from_archive(match kept {
             Some(archive) => {
                 eprintln!(

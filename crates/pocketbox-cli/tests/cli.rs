@@ -490,9 +490,10 @@ fn a_pack_has_nothing_of_the_folders_mounted_for_it() {
         "/opt/x:ro",
     ];
     let mounts = mounts.map(|to| format!("{lent}:{to}"));
-    // A command may show it elsewhere, too.
-    let command = "test -f /work/of-the-host && echo lent > /result || echo none > /result; \
-                   mkdir -p /srv/again; mount --bind /work /srv/again; true";
+    // A command may show it elsewhere, too. If it could not, this would be no test of that.
+    let command = "if test -f /work/of-the-host; then echo lent > /result && mkdir -p /srv/again && \
+                   mount --bind /work /srv/again && test -f /srv/again/of-the-host; \
+                   else echo none > /result; fi";
     let steps = format!(
         "output = 'app.exe'\nsteps = [{{ run = '{command}' }}]\n[start]\ncommand = ['sh']\n"
     );
@@ -500,6 +501,16 @@ fn a_pack_has_nothing_of_the_folders_mounted_for_it() {
     let run = format!("output = 'app.exe'\nrun = ['{command}']\n[start]\ncommand = ['sh']\n");
     std::fs::write(path("run.toml"), run).unwrap();
 
+    // Results, and when each was last used: the one for which that is longest ago is forgotten first.
+    let kept = || {
+        let all = std::fs::read_dir(cache.path().join("packs")).unwrap();
+        let all = all.map(|entry| entry.unwrap().path());
+        let all = all.filter(|path| path.extension().is_some_and(|e| e == "tar"));
+        let used = |path: std::path::PathBuf| (path.metadata().unwrap().modified().unwrap(), path);
+        let mut all: Vec<_> = all.map(used).collect();
+        all.sort();
+        all
+    };
     for recipe in ["steps.toml", "run.toml"] {
         let pack = |with: &[String]| {
             let mut command = pocketbox(&["pack", "-f", recipe, "--cache-dir"]);
@@ -523,7 +534,10 @@ fn a_pack_has_nothing_of_the_folders_mounted_for_it() {
         assert_eq!(seen, "none\n/etc/apk/world\n", "{recipe}: {said}");
         assert!(!said.contains("already"), "{recipe}: {said}");
         // That one is kept, whatever is made with a folder in between.
+        let before = kept();
+        assert!(!before.is_empty());
         assert_eq!(pack(&mounts).1, "lent\n/etc/apk/world\n", "{recipe}");
+        assert_eq!(kept(), before, "{recipe}: it was not used");
         let (said, seen) = pack(&[]);
         assert_eq!(seen, "none\n/etc/apk/world\n", "{recipe}: {said}");
         assert!(said.contains("already"), "{recipe}: {said}");
