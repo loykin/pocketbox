@@ -54,6 +54,8 @@ jobs:
       - name: Systems are asked for in one place
         if: runner.os == 'Linux'
         run: sh scripts/check-host.sh
+      - name: Core manifests and release consistency
+        run: python scripts/test_core.py
       - name: Clippy
         run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
 
@@ -171,12 +173,12 @@ jobs:
         with:
           name: kernel
           path: target/guest/v0.3.0-261229-688b42a
-      - name: Build the self-contained executable
-        run: scripts/pack.sh
-      - name: Build the library for C
-        run: scripts/lib.sh
+      - name: Build the CLI and native libraries from the same core
+        run: scripts/core.sh
       - name: Try it from C and Go
         run: scripts/test-c.sh
+      - name: Test Go and Python SDKs in separate projects
+        run: python scripts/sdk.py --cli "target/dist/pocketbox$(test "$RUNNER_OS" != Windows || echo .exe)"
       - name: Run it alone, without a cache
         env:
           # Not below target/, which rust-cache brings back in the next run.
@@ -219,4 +221,5 @@ jobs:
             echo "::endgroup::"
           done
           if [ "$failed" ]; then echo "::error::not packed:$failed"; exit 1; fi
+          test "$(printf 'INFO start\nINFO done\n' | examples/guide/logbox)" = "lines=2 errors=0"
           test "$(examples/python/pybox you | cut -d, -f1)" = "Hello you"

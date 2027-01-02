@@ -23,6 +23,12 @@ pub use machine::{Machine, Output, Process};
 /// The version of this library.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// SHA-256 of the managed core build inputs, or "unmanaged" for a direct Cargo build.
+pub const CORE_ID: &str = match option_env!("POCKETBOX_CORE_ID") {
+    Some(id) => id,
+    None => "unmanaged",
+};
+
 /// Has faults on macOS found with signals, before the first VM. Programs signed by Apple, such as
 /// its Python, are ended otherwise. Where a program uses wasmtime of this version too, its own
 /// `Config` needs `macos_use_mach_ports(false)` then: wasmtime allows only one way in a process.

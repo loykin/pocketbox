@@ -1,0 +1,6 @@
+#:schema ../../crates/pocketbox-cli/src/pack/schema.json
+from = "logbox.tar"
+output = "imagebox"
+
+[start]
+options = ["--stdin"]

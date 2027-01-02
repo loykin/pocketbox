@@ -151,6 +151,17 @@ pub extern "C" fn pocketbox_version() -> *const c_char {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pocketbox_abi_version() -> u32 {
+    env!("POCKETBOX_ABI_VERSION").parse().unwrap()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pocketbox_core_id() -> *const c_char {
+    static ID: LazyLock<CString> = LazyLock::new(|| CString::new(pocketbox::CORE_ID).unwrap());
+    ID.as_ptr()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pocketbox_string_free(text: *mut c_char) {
     unsafe { free_text(text) }
 }

@@ -415,6 +415,9 @@ pub enum Commands {
         vm: CommonVmArgs,
     },
 
+    /// Print the identifier of the core build shared with the SDKs
+    CoreId,
+
     /// Print the licences of everything in this executable, and where its source is
     Licenses,
 

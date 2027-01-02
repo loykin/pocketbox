@@ -1,16 +1,18 @@
 // Package pocketbox runs a Linux inside a Go program: commands in it, and servers to connect to.
 //
-// It is a thin layer over the C library of pocketbox. Copy it into your project and change it as
-// you like.
+// The host must link the matching pocketbox C library. See docs/api/README.md.
 package pocketbox
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/lib
-#cgo darwin LDFLAGS: ${SRCDIR}/lib/libpocketbox_c.a -framework Hypervisor -liconv
-#cgo linux LDFLAGS: ${SRCDIR}/lib/libpocketbox_c.a -lgcc_s -lutil -lrt -lpthread -lm -ldl
-#cgo windows LDFLAGS: ${SRCDIR}/lib/pocketbox_c.dll
+#cgo CFLAGS: -I${SRCDIR}/target/dist/go -I${SRCDIR}/crates/pocketbox-c/include
+#cgo LDFLAGS: -L${SRCDIR}/target/dist/go -lpocketbox_c
+#cgo darwin LDFLAGS: -framework Hypervisor -liconv
+#cgo linux LDFLAGS: -lgcc_s -lutil -lrt -lpthread -lm -ldl
 #include <stdlib.h>
 #include "pocketbox.h"
+#if POCKETBOX_ABI_VERSION != 1
+#error "This Go binding requires pocketbox ABI 1"
+#endif
 */
 import "C"
 
@@ -26,6 +28,22 @@ import (
 	"time"
 	"unsafe"
 )
+
+// CoreID identifies the native core build linked into this program.
+func CoreID() string { return C.GoString(C.pocketbox_core_id()) }
+
+// Version returns the version of the linked Rust library.
+func Version() string { return C.GoString(C.pocketbox_version()) }
+
+// ABIVersion returns the C interface revision of the linked library.
+func ABIVersion() uint32 { return uint32(C.pocketbox_abi_version()) }
+
+func checkCore() error {
+	if ABIVersion() != C.POCKETBOX_ABI_VERSION || Version() != C.POCKETBOX_VERSION {
+		return fmt.Errorf("pocketbox: incompatible core %s (ABI %d)", Version(), ABIVersion())
+	}
+	return nil
+}
 
 // Options say how a machine is to start.
 type Options struct {
@@ -67,6 +85,9 @@ type Machine struct {
 // Create makes the box o.File, which can get as large as size bytes; 0 is 32 GiB. Its file has only
 // what is used of them. Memory, CPUs, AllowHosts and PublishAt are kept in it.
 func Create(o Options, size uint64) error {
+	if err := checkCore(); err != nil {
+		return err
+	}
 	if o.File == "" {
 		return errors.New("a box needs a file")
 	}
@@ -123,6 +144,9 @@ func (o Options) c() *C.pocketbox_options {
 
 // Start starts a machine, and returns when it can run commands.
 func Start(o Options) (*Machine, error) {
+	if err := checkCore(); err != nil {
+		return nil, err
+	}
 	options := o.c()
 	defer C.pocketbox_options_free(options)
 	var why *C.char

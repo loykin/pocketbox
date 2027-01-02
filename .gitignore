@@ -1,4 +1,5 @@
 /target
+/scripts/__pycache__/
 /.hegel/
 # The kernel (GPL-2.0-only) and images are fetched, never kept here.
 *.wasm

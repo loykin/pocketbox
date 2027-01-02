@@ -33,6 +33,7 @@ extern "C" {
 #endif
 
 #define POCKETBOX_VERSION "0.0.1"
+#define POCKETBOX_ABI_VERSION 1
 
 /* How a machine is to start. */
 typedef struct pocketbox_options pocketbox_options;
@@ -56,6 +57,11 @@ typedef struct pocketbox_output {
 
 /* The version of the library. Not to be freed. */
 const char *pocketbox_version(void);
+/* The ABI changes when existing bindings can no longer use this interface. */
+uint32_t pocketbox_abi_version(void);
+/* SHA-256 of the core build inputs, or "unmanaged" for a direct cargo build.
+ * This string belongs to the library. */
+const char *pocketbox_core_id(void);
 void pocketbox_string_free(char *text);
 /* Whether the Linux is inside the library. If not, the first machine looks for it in the cache of
  * this user, or downloads it. */

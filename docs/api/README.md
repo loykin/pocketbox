@@ -1,0 +1,129 @@
+# Run Linux from your program
+
+These examples run `tr a-z A-Z` in a disposable machine. Each sends `hello` on stdin and prints `HELLO`. Reuse the machine for related commands. Start a fresh one for independent jobs.
+
+The Go and Python libraries embed the [C API](../../crates/pocketbox-c/include/pocketbox.h) and its Linux guest. Select an SDK built for the **host** OS and CPU. Running an application needs neither the pocketbox command nor a Rust toolchain. For a browser tab, see [TypeScript](browser.md).
+
+## Build the SDKs
+
+If you already have the ZIP or wheel, skip to [Go](#go) or [Python](#python). Otherwise start at the repository root with the [build prerequisites](../../README.md#building), Go 1.21 or newer with cgo, a C compiler and Python 3.9 or newer with pip and venv.
+
+```sh
+scripts/core.sh
+python3 scripts/sdk.py --cli target/dist/pocketbox
+```
+
+On Windows use `python` and `target/dist/pocketbox.exe` from Git Bash. The second command builds the host packages, runs a separate Go application and tests an installed wheel in a new virtual environment. The output goes to `target/dist/sdk`. Building the wheel may download Python build tools. Keep the [licence and source requirements](../../README.md#licence) in mind when distributing either SDK or a linked program.
+
+To rebuild the bindings without Rust, unpack a trusted, matching Core ZIP for the build host and pass the directory containing `core.json`. The following example uses macOS arm64.
+
+```sh
+unzip target/dist/sdk/pocketbox-core-darwin-arm64.zip -d target/prebuilt
+python3 scripts/sdk.py --core target/prebuilt --out target/repacked
+```
+
+Check `pocketbox core-id`, `pocketbox.CoreID()` in Go and `pocketbox.core_id` in Python against the manifest. These values agree for the [same host build](../sdk-distribution.md#one-tested-core-per-release). Verify release checksums before unpacking a Core ZIP.
+
+## Rust
+
+```sh
+scripts/pack.sh
+POCKETBOX_EMBED="$PWD/target/embed" cargo run --locked --release -p pocketbox --example uppercase
+```
+
+[Full example](../../examples/uppercase.rs) · [Machine API](../../src/machine.rs) · [Cargo dependency and embedding](../../README.md#in-a-rust-program)
+
+```rust
+let vm = pocketbox::Machine::plain().start()?;
+let output = vm.command(["tr", "a-z", "A-Z"])
+    .input("hello\n")
+    .timeout(std::time::Duration::from_secs(5))
+    .output()?.success()?;
+print!("{}", output.text());
+vm.stop()?;
+```
+
+`output()?` reports execution errors. Call `success()?` to require a successful guest exit. Keep the output before that call if you want to inspect a failing command. For a disposable copy of an existing disk, use `Machine::open("tools.qcow2").temporary().start()?`. To run a service, publish its guest port before starting, spawn the process and call `wait_for_port` before connecting.
+
+## Go
+
+The [Go module](../../pocketbox.go) is `github.com/loykin/pocketbox`. It requires cgo and a C compiler. The ZIP contains the module, header and matching native library. A Git checkout alone lacks the binary.
+
+In a new application directory, put the ZIP for your host alongside `main.go`. For example, on an Apple Silicon Mac use the following commands. Omit `go mod init` in an existing module.
+
+```sh
+unzip pocketbox-go-darwin-arm64.zip
+go mod init example.org/myapp
+go mod edit -replace=github.com/loykin/pocketbox=./pocketbox
+```
+
+Save this as `main.go`.
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+
+    "github.com/loykin/pocketbox"
+)
+
+func main() {
+    vm, err := pocketbox.Start(pocketbox.Options{Memory: 256})
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer vm.Stop()
+    out, err := vm.Run(context.Background(), "uname", "-sm")
+    if err != nil {
+        panic(err)
+    }
+    fmt.Print(out)
+}
+```
+
+Run `go mod tidy` followed by `go run .`. Expect `Linux aarch64`. Keep the unpacked module available at build time. The Go linker includes the library on macOS and Linux. On Windows, put `pocketbox/target/dist/go/pocketbox_c.dll` beside the built application or on PATH.
+
+For timeouts, stdin and separate output streams see [uppercase](../../examples/go/cmd/uppercase/main.go). To test from this checkout after `scripts/lib.sh`, use `go run ./examples/go/cmd/uppercase` and `go test .`. The [Go tests](../../pocketbox_test.go) cover server ports, snapshots, backups and pause/resume.
+
+## Python
+
+Use the matching wheel with Python 3.9 or newer. In your application's virtual environment, install the local file. For example, on an Apple Silicon Mac use the following command.
+
+```sh
+python3 -m pip install ./pocketbox-0.0.1-py3-none-macosx_11_0_arm64.whl
+```
+
+The [Python library](../../sdk/python/pocketbox/__init__.py) loads the bundled library via `ctypes`. The [standalone example](../../examples/python-api/uppercase.py) uses the same API.
+
+```python
+from pocketbox import Machine
+
+with Machine(memory=256, cpus=2) as vm:
+    result = vm.run(["tr", "a-z", "A-Z"], input=b"hello\n", timeout_ms=5000, check=True)
+    assert result.stdout == b"HELLO\n"
+```
+
+The context manager stops and frees the VM. Calls on a machine run serially and buffer both streams as bytes. With `check=False` (the default), inspect `returncode`, `stdout` and `stderr` on the returned `subprocess.CompletedProcess`. A nonzero exit with `check=True` raises `subprocess.CalledProcessError`. Native errors raise `RuntimeError`. Use `cwd`, `env` and `user` for command settings.
+
+To reuse a disk, create it once. This example assumes a new filename.
+
+```python
+from pocketbox import Machine, create
+
+create("demo.qcow2")
+with Machine("demo.qcow2") as vm:
+    vm.run(["sh", "-c", "echo saved > ~/note"], check=True)
+with Machine("demo.qcow2", temporary=True) as vm:
+    print(vm.run(["sh", "-c", "cat ~/note"], check=True).stdout.decode())
+```
+
+`temporary=True` discards changes made in that session. Pass `share=[Folder("./project", "/work")]` after importing `Folder` for read-only access to a host folder. Set `read_only=False` on the folder to allow writes. Use `allow_hosts=["example.org"]` to allow outbound access and `publish=[8080]` with `vm.port(8080)` to find the assigned host port. See [integration tests](../../sdk/python/tests/test_machine.py).
+
+To run a Python script **inside** Linux, use the [Python pack recipe](../../examples/python/pocketbox.toml).
+
+## C
+
+`scripts/lib.sh` builds the header and libraries together. Follow the [header's ownership rules](../../crates/pocketbox-c/include/pocketbox.h). A returned error string belongs to the caller. Release it with `pocketbox_string_free`. Copy output bytes by their lengths before calling `pocketbox_output_free`. Run `scripts/test-c.sh` after building to exercise the bindings.

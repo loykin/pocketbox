@@ -2,6 +2,8 @@
 
 pocketbox runs Linux in a single process on the host. The aim is to run it anywhere and to take it along with the work in progress.
 
+[First run](docs/guide/README.md) · [All guides](docs/README.md) · [Rust, Go and Python](docs/api/README.md) · [TypeScript in a browser](docs/api/browser.md) · [Dockerfile](docs/guide/docker.md) · [Upgrade](docs/migration/v0.0.1.md)
+
 The executable has a Linux kernel and Alpine Linux inside. It needs no Docker, no installation, no administrator rights and no network. A hypervisor is optional. The Linux build runs directly on a server or in a container without access to `/dev/kvm`.
 
 ```sh
@@ -11,7 +13,7 @@ pocketbox exec --allow-host api.example.com -- wget -qO- https://api.example.com
 pocketbox shell
 ```
 
-The guest reaches only the folders mounted for it and the hosts allowed to it; by default that is none.
+By default, `exec` shares no host folders and allows no outbound hosts. Opening a box can share the current directory read-write at `/work`. Use `--no-work` to keep it private.
 
 ![Pocketbox Runtime runs a Linux program in one process. The CPU engine runs instructions on the host CPU. The Linux kernel and virtual devices handle file and network I/O through the host system on macOS, Windows or Linux.](docs/assets/architecture.svg)
 
@@ -98,6 +100,8 @@ cp tools.qcow2 backup.qcow2                  # when it is not running
 
 ## Making an executable
 
+Try the [offline log checker](docs/guide/pack.md) or [build from a Dockerfile](docs/guide/docker.md).
+
 pocketbox itself has a plain Linux and no tools. What goes on top is up to you: `pocketbox pack` makes an executable like itself with that inside, from a recipe. Neither making nor running it needs anything else.
 
 For a project that needs Git, Make and Python, you can put all three in one file:
@@ -137,7 +141,7 @@ pocketbox pack                  # or: pocketbox pack -f other.toml
 
 [examples/](examples/README.md) has recipes for a Python program, two coding agents that log in with a subscription, a chat page on top of one, and x86-64 programs.
 
-- What the commands of `run` led to is kept in the cache and used again until they or the base change, so another agent or setting takes seconds and no downloads. `--refresh` runs them again, for newer packages.
+- Without build mounts, the result of `run` is kept in the cache and used again until they or the base change, so another agent or setting takes seconds and no downloads. `--refresh` runs them again, for newer packages.
 - `from = "tools"` starts from another packed executable: make one with the tools, and several on top of it.
 - Kept is what the commands change outside `/data`, `/dev`, `/mnt`, `/proc`, `/run`, `/sys` and `/tmp`. Added files belong to the owner of the directory they go to.
 - The state file has all changes to the guest's files. Moving it with the executable moves the work along. One run at a time can use it; another one ends with an error, held apart by the `.lock` file beside it.
@@ -169,7 +173,7 @@ allow-hosts = ["alpinelinux.org"]
 command = ["python3", "src/main.py"]
 ```
 
-- A change of `src` here copies that again and installs nothing. A command runs again if it, a step before it or what it starts from changes; `--refresh` does all again.
+- With build mounts, commands run every time. Without them, a change of `src` here copies that again and installs nothing. A command runs again if it, a step before it or what it starts from changes; `--refresh` does all again.
 - Steps are run by root with `/bin/sh -c`, with 1024 MiB if `build.mem` says nothing else.
 - What is copied belongs to root. The contents of a folder go into `to`; a file goes into it if it ends with `/` or is a folder already. `exclude` has exact paths in the folder, no patterns; what `pack` makes itself is never copied.
 - `run` and `add` stay for what is simple: `run` is one step for all, and cannot be together with `steps`. `add` comes last, and its files belong to the owner of the folder they go to.
@@ -197,7 +201,7 @@ pocketbox pack --into pocketbox-windows-x64.exe -o devbox.exe
 pocketbox pack --into pocketbox-linux-x64 -o devbox-linux
 ```
 
-- The commands of the recipe run only the first time; after that their result comes from the cache.
+- Without build mounts, these builds can reuse cached command results across host targets.
 - One for macOS has to be made on macOS, which signs it. From there all three can be made.
 - One for Linux that was made on Windows needs `chmod +x` where it is used.
 - Whoever passes the results on passes on the kernel and Alpine inside too: see [Licence](#licence).
@@ -217,7 +221,7 @@ The isolation has had a review by the project itself, and none by anyone else: [
 
 ## In a Rust program
 
-The library runs the same Linux inside your program, for tests that need a server or for code that is to stay apart. It is not on crates.io yet. In `Cargo.toml`, with a tag of this repository to stay at one version:
+The library runs the same Linux inside your program, for tests that need a server or for code that is to stay apart. It is not on crates.io yet. In `Cargo.toml`, add the Git dependency below. To pin a build, add `rev` with the commit you tested.
 
 ```toml
 [dependencies]
@@ -255,24 +259,27 @@ let there = valkey.run(["valkey-cli", "DBSIZE"])?.success()?.text();
 
 ## In Go, Python, C and others
 
-The same as a library for C, which most languages can call:
+The [Go module](pocketbox.go) and [Python package](sdk/python/pocketbox/__init__.py) embed Linux in the calling process through the C library. See [SDK installation and examples](docs/api/README.md) to use a prebuilt package. To build and test both packages from source, run these commands from the repository root.
 
 ```sh
-scripts/lib.sh       # target/dist/lib: pocketbox.h, a shared library, and one to link into a program
+scripts/core.sh
+python3 scripts/sdk.py --cli target/dist/pocketbox
 ```
 
-The Linux is inside it, so that nothing else is needed. [pocketbox.h](crates/pocketbox-c/include/pocketbox.h) says what there is. [examples/go](examples/README.md#from-go) is a package for Go over it:
+The [Core build](docs/sdk-distribution.md#one-tested-core-per-release) produces the CLI, native libraries and a manifest. The second command checks the installed packages against that build and writes the Core ZIP, Go ZIP and Python wheel to `target/dist/sdk`. All three contain the guest. See [pocketbox.h](crates/pocketbox-c/include/pocketbox.h) for the C API. The [Go example](examples/go/cmd/uppercase/main.go) imports `github.com/loykin/pocketbox`. For an existing box, the same API supports running a temporary copy.
 
 ```go
 machine, err := pocketbox.Start(pocketbox.Options{File: "valkey.qcow2", Temporary: true, Publish: []uint16{6379}})
 out, err := machine.Run(ctx, "valkey-server", "--version")
 ```
 
-Both can do with boxes what the Rust library can: make them, snapshots, backups, pause and resume.
+Go also supports snapshots, backups, pause and resume. Python supports synchronous commands, persistent and temporary boxes, shared folders and published ports.
 
 What the Rust section says of the entitlement on macOS and of the GPL holds here too.
 
 ## Building
+
+The build scripts use Rust, a C linker and Python 3.9 or newer. The [SDK checks](docs/api/README.md#build-the-sdks) also need Go, cgo, pip and venv.
 
 ```sh
 scripts/pack.sh      # target/dist/pocketbox
@@ -282,7 +289,9 @@ scripts/check.sh     # everything to check before a push
 
 The first build downloads the kernel, which is built from a commit of [unkernel](https://github.com/pithings/unkernel) that has no release, from a [release](https://github.com/loykin/pocketbox/releases) of ours whose tag begins with `kernel-`, and the Linux image from a release of unkernel. Both are checked against pinned SHA-256 digests. `scripts/kernel.sh --build` makes the same kernel from source with a Linux Docker engine instead, which also happens where there is no release of it yet. The executable runs on its own as before. On macOS, `SIGN` names the identity to sign with.
 
-A release is a tag: pushing `v` and the version in `Cargo.toml` has `.github/workflows/release.yml` build and try the three executables and put them into a draft release, with their hashes, sources and notices. Started by hand, it makes the same files without a release. The kernel has releases of its own: pushing the tag named in `scripts/kernel.sh` has `.github/workflows/kernel-release.yml` build it and publish it with its source. That is needed only when the kernel changes, and such a release stays, as older commits are built with it. When the kernel or the image changes, so does `scripts/release/guest.txt`, which lists what is in them.
+Pushing a tag matching `v` and the workspace version in `Cargo.toml` runs the [release workflow](.github/workflows/release.yml). It tests each host's CLI, Core and SDK packages and checks the three sets before drafting a GitHub release with checksums, sources and notices. Manual runs produce artifacts only. Publication to package registries is separate.
+
+The kernel has [its own release workflow](.github/workflows/kernel-release.yml) triggered by the tag named in `scripts/kernel.sh`. Keep older releases available for previous builds. When the kernel or image changes, update [the guest sources](scripts/release/guest.txt).
 
 ## Layout
 

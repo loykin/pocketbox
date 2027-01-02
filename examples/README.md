@@ -1,5 +1,7 @@
 # Examples
 
+Start with the [offline log checker](../docs/guide/pack.md) or [build it from a Dockerfile](../docs/guide/docker.md). To embed Linux, try [Rust, Go or Python](../docs/api/README.md). To run the same guest in a tab, see [the TypeScript experiment](../docs/api/browser.md).
+
 Recipes for [a program of your own](#a-program-of-your-own), for agents in a VM of their own, [one for x86-64 programs](#programs-for-x86-64), [tests with a database](#a-database-for-every-test), and [a package for Go](#from-go). The agents log in with your subscription as they do outside, no API key needed, and see only the folder they were started in and the hosts in the recipe.
 
 These are examples of how to use pocketbox, not a part of it. The programs are downloaded from their makers when you run `pocketbox pack`, in the versions named in the recipe, and have their own licences and terms: check those before you pass on an executable with one inside, or let it work for others.
@@ -94,12 +96,12 @@ The tests run at the same time, each with its own port and data, and leave the b
 
 ## From Go
 
-[go](go) is a package that starts machines in a Go program, runs commands in them and talks with them while they run, connects to their ports, and makes, keeps and pauses their boxes. It needs cgo and the library in its folder `lib`:
+The [example](go/cmd/uppercase/main.go) imports the [Go module](../pocketbox.go). For a separate project, see [installing the Go SDK](../docs/api/README.md#go). From the repository root, use cgo and a C compiler.
 
 ```sh
 scripts/lib.sh
-cp -R target/dist/lib examples/go/
-cd examples/go && go test -v
+go run ./examples/go/cmd/uppercase
+go test -v .
 ```
 
 On macOS and Linux the library becomes a part of the program, which stays one file. On Windows Go can only use the DLL, which has to be next to the program. To use the hypervisor of a Mac, sign the program: `codesign --force --sign - --entitlements scripts/pocketbox.entitlements PROGRAM`.

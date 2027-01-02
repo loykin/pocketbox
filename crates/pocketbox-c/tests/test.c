@@ -118,6 +118,8 @@ static void compiles(const char *why, void *data) {
 int main(int count, char **arguments) {
     CHECK(count == 2);
     CHECK(!strcmp(pocketbox_version(), POCKETBOX_VERSION));
+    CHECK(pocketbox_abi_version() == POCKETBOX_ABI_VERSION);
+    CHECK(strlen(pocketbox_core_id()) == 64);
 
     int compiled = 0;
     pocketbox_on_kernel_compile(compiles, &compiled);

@@ -206,6 +206,10 @@ fn run() -> Result<i32> {
             pack::command(vm, file, options)
         }
         Commands::EmbedFiles { vm, dir } => guest::embed_files(vm, dir),
+        Commands::CoreId => {
+            println!("{}", pocketbox::CORE_ID);
+            Ok(0)
+        }
         Commands::Licenses => {
             licenses::print(pack::is_packed()?)?;
             Ok(0)

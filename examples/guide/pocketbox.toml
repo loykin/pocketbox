@@ -1,0 +1,10 @@
+#:schema ../../crates/pocketbox-cli/src/pack/schema.json
+output = "logbox"
+workdir = "/app"
+steps = [
+  { copy = "report.awk", to = "report.awk" },
+]
+
+[start]
+command = ["awk", "-f", "/app/report.awk"]
+options = ["--stdin"]

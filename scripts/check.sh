@@ -42,6 +42,7 @@ machines() {
 step Lints
 cargo fmt --all -- --check
 sh scripts/check-host.sh
+python3 scripts/test_core.py
 cargo clippy --release --locked --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --release --locked --no-deps -p pocketbox --lib
 
@@ -73,11 +74,12 @@ step "The library's own JIT"
 	tests --test integration -- _jit
 )
 
-step Single file
-scripts/pack.sh
+step "Core, CLI and SDKs"
+scripts/core.sh
 box=$PWD/target/dist/pocketbox
-scripts/lib.sh
 scripts/test-c.sh
+python3 scripts/sdk.py --cli "$box"
+step Single file
 alone=$(mktemp -d)
 trap 'rm -rf "$alone"' EXIT
 cd "$alone"

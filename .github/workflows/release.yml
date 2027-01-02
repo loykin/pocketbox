@@ -1,6 +1,6 @@
 name: Release
 
-# A version tag builds the executables and puts them into a draft release, which is published by
+# A version tag builds the CLI, native cores and SDKs for a draft release, which is published by
 # hand. Started by hand it builds the same files and leaves them as artifacts of the run.
 on:
   push:
@@ -65,13 +65,19 @@ jobs:
         with:
           name: kernel
           path: target/guest/v0.3.0-261229-688b42a
-      - name: Build the self-contained executable
+      - name: Build the CLI and libraries together
         env:
           POCKETBOX_NOTICES: ${{ github.workspace }}/target/notices/pocketbox-notices.txt
         run: |
-          scripts/pack.sh
+          scripts/core.sh
           mkdir release
           cp "target/dist/pocketbox$(test "$RUNNER_OS" != Windows || echo .exe)" "release/$FILE"
+      - name: Check C and Go and test the release packages together
+        run: |
+          scripts/test-c.sh
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" scripts/sdk.py --cli "release/$FILE" --out release
       - name: Run it alone, without a cache
         env:
           POCKETBOX_CACHE_DIR: ${{ runner.temp }}/alone/cache
@@ -128,11 +134,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: release
           pattern: "{linux-x64,windows-x64,macos-arm64,notices,sources}"
           merge-multiple: true
+      - name: Check the three sets of packages before drafting
+        run: python3 scripts/verify_release.py release "$GITHUB_REF_NAME"
       - name: Draft it
         env:
           GH_TOKEN: ${{ github.token }}
@@ -140,7 +151,6 @@ jobs:
         run: |
           cd release
           files=(*)
-          test ${#files[@]} = 5
           sha256sum "${files[@]}" | tee ../SHA256SUMS
           mv ../SHA256SUMS .
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
@@ -148,9 +158,9 @@ jobs:
             exit 1
           fi
           cat > ../notes.md <<'EOF'
-          One executable for each system; the README says how to check and start it.
+          Each host has a CLI, a native Core ZIP with its C header and manifest, a Go SDK ZIP and a Python wheel. See docs/api/README.md for installation.
 
-          The executables have a Linux kernel (GPL-2.0-only) and Alpine Linux inside. `pocketbox-sources.tar` has their source, `pocketbox-notices.txt` the licences of everything in the executables. Pass both on with them.
+          The executables and libraries include a Linux kernel (GPL-2.0-only) and Alpine Linux. Pass along `pocketbox-sources.tar` and `pocketbox-notices.txt` with them.
           EOF
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
             --title "pocketbox ${GITHUB_REF_NAME#v}" --notes-file ../notes.md -- *
