@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "release": "guest-7.4-1",
+  "version": "0.3.0-261229-688b42a",
+  "linux": "7.4",
+  "alpine": "3.24.4",
+  "files": {
+    "unkernel.wasm": {
+      "sha256": "9e8171f9f2754424805ae17fe13daed2afe81dc73897c3671557c44002a974c8",
+      "size": 14912011,
+      "commit": "688b42a077518df47f421e04b916966f31f05f9d",
+      "also": ["https://github.com/loykin/pocketbox/releases/download/kernel-7.4-261229-688b42a/unkernel.wasm"]
+    },
+    "alpine.erofs": {
+      "sha256": "b7f5c84d35dbcb999a8b59e57928fc3411e5f153d7cbf8422dd8efee60da15af",
+      "size": 4046848,
+      "commit": "3ef745b6d1bbe3c0af1f96cb0ed5591bf7ea2d56",
+      "also": ["https://github.com/pithings/unkernel/releases/download/v0.3.0-261130-3ef745b/alpine.erofs"]
+    }
+  },
+  "base": {
+    "unkernel-base.wasm": {
+      "sha256": "a0a4efd7c0d321fab7fb1d287659550586fc7aad0cd41c645fe0e3f090ba12ab",
+      "size": 12692003,
+      "commit": "3ef745b6d1bbe3c0af1f96cb0ed5591bf7ea2d56",
+      "also": ["https://github.com/pithings/unkernel/releases/download/v0.3.0-261130-3ef745b/unkernel.wasm"]
+    }
+  }
+}

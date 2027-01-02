@@ -145,6 +145,7 @@ impl Running {
         let pause = {
             let info = paused::PauseInfo {
                 version: paused::PauseInfo::version(),
+                kernel: paused::PauseInfo::kernel(),
                 engine: pocketbox_cpu::enabled(),
                 since,
                 command: command.program.clone(),

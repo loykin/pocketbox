@@ -14,7 +14,7 @@ use wasmtime::{Config, Engine, Result, bail};
 pub struct Files {
     /// The upstream release: kernel, initramfs, command line, data disk.
     pub bundle: &'static [u8],
-    /// Its kernel, patched and compiled for this processor.
+    /// Its kernel, patched and compiled for this processor. Empty if the first start is to do that.
     pub kernel: &'static [u8],
     pub alpine: &'static [u8],
 }
@@ -110,18 +110,23 @@ pub(crate) fn write(
         KernelCacheMode::MemoryOnly,
         1,
     )?;
-    let bundle = resolve_bundle_path(None, cache_root, DEFAULT_UNKERNEL_VERSION, offline)?;
-    let Some(alpine) = art.distro_path else {
-        bail!("no Alpine image");
+    let (bundle, alpine) = match get() {
+        Some(files) => (files.bundle.to_vec(), files.alpine.to_vec()),
+        None => {
+            let path = resolve_bundle_path(None, cache_root, DEFAULT_UNKERNEL_VERSION, offline)?;
+            let Some(alpine) = art.distro_path else {
+                bail!("no Alpine image");
+            };
+            (std::fs::read(path)?, std::fs::read(alpine)?)
+        }
     };
     std::fs::create_dir_all(dir)?;
-    for (from, name, pin) in [
-        (&bundle, "unkernel.wasm", DEFAULT_BUNDLE_SHA256),
-        (&alpine, "alpine.erofs", DEFAULT_ALPINE_SHA256),
+    for (bytes, name, pin) in [
+        (bundle, "unkernel.wasm", DEFAULT_BUNDLE_SHA256),
+        (alpine, "alpine.erofs", DEFAULT_ALPINE_SHA256),
     ] {
-        let bytes = std::fs::read(from)?;
         if sha256_hex(&bytes) != pin {
-            bail!("{} is not the pinned one", from.display());
+            bail!("{name} is not the pinned one");
         }
         std::fs::write(dir.join(name), bytes)?;
     }

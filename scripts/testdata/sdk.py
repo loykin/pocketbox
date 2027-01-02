@@ -2,7 +2,7 @@
 
 import pocketbox
 
-print(pocketbox.__version__, pocketbox.abi_version, pocketbox.core_id)
+print(pocketbox.__version__, pocketbox.abi_version, pocketbox.core_id, pocketbox.guest)
 with pocketbox.Machine("shared.qcow2", memory=256) as vm:
     result = vm.run(["sh", "-c", "cat ~/note"], check=True)
     if result.stdout != b"go\n":

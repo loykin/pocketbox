@@ -64,7 +64,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: kernel
-          path: target/guest/v0.3.0-261229-688b42a
+          path: target/guest
       - name: Build the CLI and libraries together
         env:
           POCKETBOX_NOTICES: ${{ github.workspace }}/target/notices/pocketbox-notices.txt
@@ -144,6 +144,16 @@ jobs:
           merge-multiple: true
       - name: Check the three sets of packages before drafting
         run: python3 scripts/verify_release.py release "$GITHUB_REF_NAME"
+      # All packages name it as the place of the source and the licences.
+      - name: The guest has its release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          eval "$(python3 scripts/guest.py shell)"
+          test "$(gh release view "$release" --json isDraft --jq .isDraft)" = false || {
+            echo "::error::push the tag $release first, see AGENTS.md"
+            exit 1
+          }
       - name: Draft it
         env:
           GH_TOKEN: ${{ github.token }}

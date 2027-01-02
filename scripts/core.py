@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import guest as guest_file
+
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "target/dist"
 HEADER = ROOT / "crates/pocketbox-c/include/pocketbox.h"
@@ -39,31 +41,25 @@ def value(pattern, text):
 
 
 def inputs():
-    # The canonical versions stay with their owners. Reject drift in mirrored pins.
+    # The versions stay with their owners. That the VM library means the same guest is tested in
+    # src/embedded.rs.
     workspace = read("Cargo.toml").split("[workspace.package]", 1)[1]
     version = value(r'^version = "([^"]+)"', workspace)
     header = read(HEADER)
     if version != value(r'^#define POCKETBOX_VERSION "([^"]+)"', header):
         raise ValueError("C header version differs from Cargo.toml")
-    pins = read("third_party/unkernel-rs/src/cache.rs")
+    pinned = guest_file.read()
     sources = read("scripts/release/guest.txt")
-    guest = {}
-    for name, component, pin, revision in [
-        ("unkernel.wasm", "unkernel", "DEFAULT_BUNDLE_SHA256", "DEFAULT_UNKERNEL_VERSION"),
-        ("alpine.erofs", "userspace", "DEFAULT_ALPINE_SHA256", "DISTRO_VERSION"),
-    ]:
-        sha = value(rf'const {pin}: &str =\s*"([0-9a-f]{{64}})"', pins)
+    for name, component in [("unkernel.wasm", "unkernel"), ("alpine.erofs", "userspace")]:
+        file = pinned["files"][name]
         commit = value(rf"^git {component} ([a-f0-9]{{40}}) ", sources)
-        tag = value(rf'const {revision}: &str = "([^"]+)"', pins)
-        if not commit.startswith(tag.split("-")[-1]) or digest(EMBED / name) != sha:
-            raise ValueError(f"{name} does not match the pinned guest or source revision")
-        guest[name] = dict(version=tag, commit=commit, sha256=sha)
-    script = read("scripts/kernel.sh")
-    if (value(r"^pin=(\w+)", script) != guest["unkernel.wasm"]["sha256"]
-            or value(r"^release=(\S+)", script) != value(r'const KERNEL_RELEASE: &str = "([^"]+)"', pins)):
-        raise ValueError("scripts/kernel.sh disagrees with the VM kernel pin")
+        if commit != file["commit"] or digest(EMBED / name) != file["sha256"]:
+            raise ValueError(f"{name} does not match guest.json or scripts/release/guest.txt")
+    guest = {name: pinned[name] for name in ("release", "linux", "alpine")}
+    guest["files"] = {name: {"sha256": file["sha256"], "commit": file["commit"]}
+                      for name, file in pinned["files"].items()}
 
-    paths = ["Cargo.toml", "Cargo.lock", "build.rs", ".cargo/config.toml",
+    paths = ["Cargo.toml", "Cargo.lock", "build.rs", "guest.json", ".cargo/config.toml",
              "crates/pocketbox-c/include/pocketbox.h"]
     for base in [".", "crates/pocketbox-c", "crates/pocketbox-cpu", "crates/pocketbox-host",
                  "third_party/unkernel-rs"]:
@@ -125,7 +121,8 @@ def verify(lib):
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["id"]:
-        print(identity(inputs()))
+        # Not the line ends of Windows, which a shell would take for a part of it.
+        sys.stdout.buffer.write(identity(inputs()).encode() + b"\n")
     elif len(sys.argv) == 3 and sys.argv[1] == "stage":
         stage(sys.argv[2])
     else:

@@ -97,7 +97,7 @@ def test(work, archive, wheel, manifest):
     consumer = app / ("consumer.exe" if sys.platform == "win32" else "consumer")
     run("go", "build", "-o", consumer, ".", cwd=app, env=env)
     data = manifest["inputs"]
-    expected = f"{data['version']} {data['abi']} {manifest['core_id']}"
+    expected = f"{data['version']} {data['abi']} {manifest['core_id']} {data['guest']['release']}"
     for cmd in ([consumer, "create"], [python, "-I", fixtures / "sdk.py"], [consumer, "read"]):
         actual = subprocess.check_output(cmd, cwd=app, env=env, text=True, timeout=120).strip()
         if actual != expected:

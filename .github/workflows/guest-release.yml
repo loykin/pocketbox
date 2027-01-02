@@ -1,0 +1,137 @@
+name: Guest release
+
+# A tag with the name in guest.json publishes the Linux that goes into pocketbox: the kernel, built
+# here, and the Alpine image, with their source. Builds get them from there. One is needed when the
+# guest changes, not for each version of pocketbox. A release stays as it is: older commits are built
+# with it.
+#
+# Start this by hand before the tag. It makes and checks the same files, and publishes nothing.
+on:
+  push:
+    tags: ["guest-*"]
+  workflow_dispatch:
+
+concurrency:
+  group: guest-release-${{ github.ref }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    name: Compare the tag with guest.json
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          eval "$(python3 scripts/guest.py shell)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$release" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, guest.json has $release"
+            exit 1
+          fi
+          if gh release view "$release" > /dev/null 2>&1; then
+            echo "::error::there is a release $release already, which must not change"
+            exit 1
+          fi
+
+  # Built here, not taken from a cache, and only the digests in guest.json pass.
+  kernel:
+    needs: check
+    uses: ./.github/workflows/kernel.yml
+
+  sources:
+    needs: check
+    uses: ./.github/workflows/sources.yml
+
+  compare:
+    name: Compare the packages with the list of their sources
+    needs: kernel
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      POCKETBOX_CACHE_DIR: ${{ github.workspace }}/target/guest
+      UNKERNEL_RS_CACHE_DIR: ${{ github.workspace }}/target/guest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: kernel
+          path: target/guest
+      - run: scripts/pack.sh
+      - run: scripts/release/sources.sh compare target/dist/pocketbox
+
+  files:
+    name: Put the files together
+    needs: [kernel, sources, compare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: parts
+          pattern: "{kernel,base,notices,sources}"
+          merge-multiple: true
+      - name: Check each once more, as they are to be published
+        run: |
+          mkdir release
+          mv parts/v*/unkernel.wasm parts/v*/alpine.erofs parts/pocketbox-sources.tar parts/pocketbox-notices.txt release/
+          mv parts/base.wasm release/unkernel-base.wasm
+          cp guest.json release/
+          cd release
+          eval "$(python3 ../scripts/guest.py shell)"
+          sha256sum -c - <<EOF
+          $unkernel_sha  unkernel.wasm
+          $alpine_sha  alpine.erofs
+          $base_sha  unkernel-base.wasm
+          EOF
+          sha256sum * | tee ../SHA256SUMS
+          mv ../SHA256SUMS .
+          ls -l
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: guest-release
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish it
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: files
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: guest-release
+          path: release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat > notes.md <<'EOF'
+          The Linux that goes into pocketbox when it is built: `unkernel.wasm` is the kernel with the first files it starts from, `alpine.erofs` a small Alpine Linux. Builds get both from here and check them against `guest.json`. To use pocketbox, take the executable of another release: it has all of this inside.
+
+          The kernel is Linux (GPL-2.0-only) with the changes and the emulator of unkernel (GPL-2.0-or-later). BusyBox, apk-tools and others are under the GPL, too. `pocketbox-sources.tar` has the source of everything and how to build it, `pocketbox-notices.txt` the licences. Pass both on with it. `unkernel-base.wasm` is the release of unkernel from which the kernel's file takes its other parts; it is needed only to build that again.
+          EOF
+          # It is public only once all files are there, and gh takes it back if one fails. A
+          # prerelease is never the latest release, which is for those who use pocketbox.
+          gh release create "$GITHUB_REF_NAME" --prerelease --verify-tag \
+            --title "Guest ${GITHUB_REF_NAME#guest-}" --notes-file notes.md -- release/*

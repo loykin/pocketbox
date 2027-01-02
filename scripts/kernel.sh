@@ -1,14 +1,15 @@
 #!/bin/sh
-# Get the kernel once, before the Rust build: from our release of it, or built with Docker where
-# there is none yet, or with --build. unkernel.wasm is the same on all the Rust build hosts.
+# Get the guest of guest.json once, before the Rust build: from our release of it, or from where its
+# files were before. The kernel is built with Docker where there is none yet, or with --build. The
+# files are the same on all the Rust build hosts.
 set -eu
 cd "$(dirname "$0")/.."
 cache=${POCKETBOX_CACHE_DIR:-$PWD/target/guest}
-out=$cache/v0.3.0-261229-688b42a/unkernel.wasm
-# The tag whose release has it, see .github/workflows/kernel-release.yml. Other files in the bundle
-# of the same kernel need another name, with -2 at the end.
-release=kernel-7.4-261229-688b42a
-pin=9e8171f9f2754424805ae17fe13daed2afe81dc73897c3671557c44002a974c8
+case $(uname) in MINGW* | MSYS*) python=python ;; *) python=python3 ;; esac
+values=$("$python" scripts/guest.py shell)
+eval "$values"
+out=$cache/v$version/unkernel.wasm
+alpine=$cache/v$version/alpine.erofs
 verify() {
     [ -f "$1" ] || return 1
     if command -v sha256sum >/dev/null; then
@@ -18,30 +19,47 @@ verify() {
     fi
     [ "${actual%% *}" = "$2" ]
 }
-verify "$out" "$pin" && exit 0
-if [ -n "${OFFLINE:-}" ]; then
-    echo "Missing or mismatched $out in offline mode" >&2
-    exit 1
-fi
-trap 'rm -f "$out.tmp"' EXIT
-if [ "${1-}" != --build ]; then
-    url=https://github.com/loykin/pocketbox/releases/download/$release/unkernel.wasm
-    mkdir -p "$(dirname "$out")"
-    if curl -fsSL --proto '=https' --retry 3 "$url" -o "$out.tmp"; then
-        verify "$out.tmp" "$pin" || { echo "Checksum mismatch for $url" >&2; exit 1; }
-        mv "$out.tmp" "$out"
-        exit 0
+# get FILE SHA256 URL...: from the first place that has the right one.
+get() {
+    file=$1 sha=$2
+    shift 2
+    verify "$file" "$sha" && return
+    if [ -n "${OFFLINE:-}" ]; then
+        echo "Missing or mismatched $file in offline mode" >&2
+        return 1
     fi
-    echo "No kernel from $url, so it is built with Docker" >&2
+    mkdir -p "$(dirname "$file")"
+    for url; do
+        # With --retry, the curl of macOS says that all is well after an answer like 404.
+        if curl -fsSL --proto '=https' --retry 3 "$url" -o "$file.tmp" && [ -f "$file.tmp" ]; then
+            if verify "$file.tmp" "$sha"; then
+                mv "$file.tmp" "$file"
+                return
+            fi
+            echo "Checksum mismatch for $url" >&2
+        else
+            echo "Not at $url, so somewhere else is tried" >&2
+        fi
+        rm -f "$file.tmp"
+    done
+    return 1
+}
+trap 'rm -f "$out.tmp"' EXIT
+# The addresses are words.
+# shellcheck disable=SC2086
+get "$alpine" "$alpine_sha" $alpine_urls || { echo "No Alpine image" >&2; exit 1; }
+verify "$out" "$unkernel_sha" && exit 0
+if [ "${1-}" != --build ]; then
+    # shellcheck disable=SC2086
+    get "$out" "$unkernel_sha" $unkernel_urls && exit 0
+    [ -z "${OFFLINE:-}" ] || exit 1
+    echo "No release has the kernel, so it is built with Docker" >&2
 fi
 inputs=$PWD/target/kernel-inputs
-mkdir -p "$inputs" "$(dirname "$out")"
 fetch() {
-    file=$inputs/$1
-    verify "$file" "$2" && return
-    curl -fsSL --proto '=https' --retry 3 "$3" -o "$file.tmp"
-    verify "$file.tmp" "$2" || { echo "Checksum mismatch for $1" >&2; exit 1; }
-    mv "$file.tmp" "$file"
+    name=$1
+    shift
+    get "$inputs/$name" "$@" || { echo "Cannot get $name" >&2; exit 1; }
 }
 fetch unkernel.tar.gz 0468259bf301662053878b521cde8899b001ed0895ce2906ac8a63f99b3f7b5d \
     https://codeload.github.com/pithings/unkernel/tar.gz/688b42a077518df47f421e04b916966f31f05f9d
@@ -49,8 +67,9 @@ fetch linux.tar.xz 59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5
     https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz
 fetch llvm.tar.gz 9dd0aba32a0c2b9e8e808e9b67502cc977f22220f67268bbfd937fa07e5ee6ce \
     https://codeload.github.com/llvm/llvm-project/tar.gz/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
-fetch base.wasm a0a4efd7c0d321fab7fb1d287659550586fc7aad0cd41c645fe0e3f090ba12ab \
-    https://github.com/pithings/unkernel/releases/download/v0.3.0-261130-3ef745b/unkernel.wasm
+# Its initramfs and disk template are used, see scripts/kernel/bundle.py.
+# shellcheck disable=SC2086
+fetch base.wasm "$base_sha" $base_urls
 case $(docker info --format '{{.Architecture}}') in
     aarch64|arm64)
         arch=aarch64
@@ -67,5 +86,5 @@ fetch binaryen.tar.gz "$binaryen" "https://github.com/WebAssembly/binaryen/relea
 docker run --rm -v "$inputs:/inputs:ro" -v "$PWD/scripts/kernel:/scripts:ro" \
     debian:sid-slim@sha256:519babd7eb8bea95d110bfcd2c322c1a4ddb453dcba0aec454073917eec5d28a \
     bash -c 'cp -r /scripts /build && exec bash /build/build.sh' >"$out.tmp"
-verify "$out.tmp" "$pin" || { echo "Unexpected kernel digest" >&2; exit 1; }
+verify "$out.tmp" "$unkernel_sha" || { echo "Unexpected kernel digest" >&2; exit 1; }
 mv "$out.tmp" "$out"

@@ -32,6 +32,10 @@ import (
 // CoreID identifies the native core build linked into this program.
 func CoreID() string { return C.GoString(C.pocketbox_core_id()) }
 
+// Guest is the release of the Linux inside, at https://github.com/loykin/pocketbox/releases/tag/ and
+// this. That has its source and licences.
+func Guest() string { return C.GoString(C.pocketbox_guest()) }
+
 // Version returns the version of the linked Rust library.
 func Version() string { return C.GoString(C.pocketbox_version()) }
 

@@ -62,9 +62,12 @@ uint32_t pocketbox_abi_version(void);
 /* SHA-256 of the core build inputs, or "unmanaged" for a direct cargo build.
  * This string belongs to the library. */
 const char *pocketbox_core_id(void);
+/* The release of the Linux inside, at https://github.com/loykin/pocketbox/releases/tag/ and this.
+ * That has its source and licences. This string belongs to the library. */
+const char *pocketbox_guest(void);
 void pocketbox_string_free(char *text);
-/* Whether the Linux is inside the library. If not, the first machine looks for it in the cache of
- * this user, or downloads it. */
+/* Whether the Linux is inside the library. It is, unless the build was told to
+ * leave it out. Then machines start only where the cache of this user has it. */
 bool pocketbox_carries_linux(void);
 /* Has `tell` called with the reason before the kernel is compiled for this computer, by the thread
  * that starts a machine then. That can take a minute, and is done once. A library with the Linux

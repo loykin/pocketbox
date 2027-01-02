@@ -11,9 +11,11 @@ from weakref import finalize
 
 from ._native import call, lib
 
-__all__ = ["Machine", "Folder", "create", "core_id", "abi_version"]
+__all__ = ["Machine", "Folder", "create", "core_id", "guest", "abi_version"]
 __version__ = lib.pocketbox_version().decode()
 core_id = lib.pocketbox_core_id().decode()
+# The release of the Linux inside, which has its source and licences.
+guest = lib.pocketbox_guest().decode()
 abi_version = lib.pocketbox_abi_version()
 
 

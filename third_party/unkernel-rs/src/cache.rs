@@ -1057,12 +1057,17 @@ pub fn prepare_artifacts_for_cpus(
             && std::env::var_os("UNKERNEL_BUNDLE_PATH").is_none_or(|v| v.is_empty())
     });
     let embedded_kernel = embedded_bundle
+        .filter(|files| !files.kernel.is_empty())
         .filter(|_| pocketbox_cpu::enabled() && epoch_enabled)
         .filter(|_| cache_mode == KernelCacheMode::Reuse);
     let embedded_distro =
         embedded.filter(|_| distro_file_override.is_none() && distro_name == Some("alpine"));
-    if embedded_kernel.is_none() {
-        fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
+    // The cache only saves time where the program has the files itself.
+    if embedded_kernel.is_none()
+        && let Err(e) = fs::create_dir_all(&ver_dir)
+        && (embedded_bundle.is_none() || embedded_distro.is_none())
+    {
+        return Err(e).with_context(|| format!("mkdir {}", ver_dir.display()));
     }
 
     let distro_path = match embedded_distro {
@@ -1138,7 +1143,7 @@ pub fn prepare_artifacts_for_cpus(
     let (module, from_cwasm_cache) = match ready {
         Some(Ok(module)) => (module, true),
         refused => {
-            fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
+            let _ = fs::create_dir_all(&ver_dir);
             compile(refused.and_then(Result::err))?
         }
     };

@@ -7,7 +7,7 @@
 Changed there, in what is listed here only (compare with that commit), and without its `Cargo.lock`, `skills`, `llms.txt` and `pkgjail.yaml`, and what is for phones or its web site: `bindings/uniffi`, `examples/android-app`, `examples/android-kotlin`, `docs`, `book.toml`, `assets/demo.gif` and the workflows `pages.yml` and `uniffi-ci.yml`:
 
 - `host.rs`, `monitor.rs`, `cache.rs`: calls to `pocketbox-cpu`
-- `embedded.rs`, `cache.rs`, `host.rs`: a guest the program carries itself, with a kernel for any processor the engine runs on
+- `embedded.rs`, `cache.rs`, `host.rs`: a guest the program carries itself, with a kernel for any processor the engine runs on, or one that the first start compiles, also where nothing can be kept
 - `disk.rs`, `embedded.rs`, `host.rs`: a root disk that is not a file
 - `net.rs`: connections to published ports are taken at once instead of every 15 ms, asked for again soon when the guest had no room, and wait instead of being dropped when there are too many, and end an older connection the guest still has with the same port
 - `net.rs`: a name that is not allowed does not exist, where it is refused there and musl goes on waiting
@@ -38,7 +38,7 @@ Changed there, in what is listed here only (compare with that commit), and witho
 
 ## In the executable, not in this repository
 
-A release has the licences of all of this in `pocketbox-notices.txt` and prints them with `pocketbox licenses`, and the source of the guest in `pocketbox-sources.tar`. `scripts/release/` makes both; its `guest.txt` lists the guest's parts with version, licence and place of the source, and [SOURCES.md](scripts/release/SOURCES.md) says how they belong together.
+A release has the licences of all of this in `pocketbox-notices.txt` and prints them with `pocketbox licenses`, and the source of the guest in `pocketbox-sources.tar`. A release of the guest, which `guest.json` names, has both too, for programs that are built with the library. `scripts/release/` makes them; its `guest.txt` lists the guest's parts with version, licence and place of the source, and [SOURCES.md](scripts/release/SOURCES.md) says how they belong together.
 
 - The SMP kernel of [unkernel at 688b42a](https://github.com/pithings/unkernel/commit/688b42a077518df47f421e04b916966f31f05f9d) is Linux 7.4 with unkernel's patches, GPL-2.0-only, with its processor emulator, GPL-2.0-or-later. `crates/pocketbox-cpu/src/patch.rs` changes this kernel when the executable is built.
 - The base initramfs, disk template and Alpine Linux 3.24.4 image come from unkernel 0.3.0-261130-3ef745b, commit `3ef745b6d1bbe3c0af1f96cb0ed5591bf7ea2d56`. We replace `kw/layer/usr/bin/kwbox` with the tools compiled from the same commit as the kernel (`scripts/kernel/kwbox.sh`), and add its files for x86-64 and i386 programs (`scripts/kernel/x86.sh`). The initramfs has BusyBox (GPL-2.0-only) and unkernel's init, tools and drivers (GPL-2.0-or-later). The image has 18 packages, among them BusyBox, apk-tools and scanelf under GPL-2.0-only, and files of unkernel, GPL-2.0-or-later.

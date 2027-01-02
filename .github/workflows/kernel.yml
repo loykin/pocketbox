@@ -1,4 +1,4 @@
-name: SMP kernel
+name: Guest
 
 on:
   workflow_call:
@@ -18,14 +18,15 @@ jobs:
         if: github.workflow == 'CI'
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: target/guest/v0.3.0-261229-688b42a/unkernel.wasm
-          key: smp-${{ hashFiles('scripts/kernel.sh', 'scripts/kernel/*') }}
+          path: target/guest/v*/unkernel.wasm
+          key: smp-${{ hashFiles('guest.json', 'scripts/kernel.sh', 'scripts/kernel/*') }}
       # Not from our release, so that this also says whether the source still makes the same file.
       - run: scripts/kernel.sh --build
       - name: Say where its source is
         run: |
-          cat > target/guest/v0.3.0-261229-688b42a/SOURCE.txt <<EOF
-          unkernel.wasm has Linux (GPL-2.0-only), BusyBox (GPL-2.0-only) and unkernel (GPL-2.0-or-later).
+          cat > target/guest/SOURCE.txt <<EOF
+          unkernel.wasm has Linux (GPL-2.0-only), BusyBox (GPL-2.0-only) and unkernel (GPL-2.0-or-later),
+          alpine.erofs the packages of Alpine Linux in scripts/release/guest.txt.
           scripts/release/sources.sh fetches their source, and scripts/kernel.sh builds it, both at
           https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA
           EOF
@@ -33,7 +34,16 @@ jobs:
         with:
           name: kernel
           path: |
-            target/guest/v0.3.0-261229-688b42a/unkernel.wasm
-            target/guest/v0.3.0-261229-688b42a/SOURCE.txt
+            target/guest/SOURCE.txt
+            target/guest/v*/unkernel.wasm
+            target/guest/v*/alpine.erofs
+          if-no-files-found: error
+          retention-days: 1
+      # Only a build has it, not a run that found the kernel in the cache.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.workflow != 'CI'
+        with:
+          name: base
+          path: target/kernel-inputs/base.wasm
           if-no-files-found: error
           retention-days: 1

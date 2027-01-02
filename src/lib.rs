@@ -29,6 +29,26 @@ pub const CORE_ID: &str = match option_env!("POCKETBOX_CORE_ID") {
     None => "unmanaged",
 };
 
+/// The Linux that this library is built with.
+pub const GUEST: Guest = Guest {
+    release: env!("POCKETBOX_GUEST_RELEASE"),
+    linux: env!("POCKETBOX_GUEST_LINUX"),
+    alpine: env!("POCKETBOX_GUEST_ALPINE"),
+};
+
+/// A Linux for programs with this library: a kernel and the files it starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Guest {
+    /// Its release, `https://github.com/loykin/pocketbox/releases/tag/` and this. That has the source
+    /// and the licences of what is inside, which go with each program that is passed on.
+    pub release: &'static str,
+    /// The version of the kernel.
+    pub linux: &'static str,
+    /// The version of Alpine Linux.
+    pub alpine: &'static str,
+}
+
 /// Has faults on macOS found with signals, before the first VM. Programs signed by Apple, such as
 /// its Python, are ended otherwise. Where a program uses wasmtime of this version too, its own
 /// `Config` needs `macos_use_mach_ports(false)` then: wasmtime allows only one way in a process.
@@ -39,7 +59,7 @@ pub fn use_signals() {
 /// Has `tell` called with the reason before the kernel is compiled for this computer, by whichever
 /// thread starts a machine then. That can take a minute, and is done once: what came out is kept in
 /// [`places::cache_dir`]. A program that [carries](guest_files) a compiled one does it only if that
-/// does not fit, as after it was built with another version of wasmtime. The last `tell` counts.
+/// does not fit, as after it was built with another version of wasmtime. No network is used. The last `tell` counts.
 pub fn on_kernel_compile(tell: impl Fn(&str) + Send + Sync + 'static) {
     unkernel_rs::embedded::tell_of_compiling(std::sync::Arc::new(tell));
 }

@@ -162,6 +162,13 @@ pub extern "C" fn pocketbox_core_id() -> *const c_char {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pocketbox_guest() -> *const c_char {
+    static GUEST: LazyLock<CString> =
+        LazyLock::new(|| CString::new(pocketbox::GUEST.release).unwrap());
+    GUEST.as_ptr()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn pocketbox_string_free(text: *mut c_char) {
     unsafe { free_text(text) }
 }

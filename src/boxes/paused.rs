@@ -13,14 +13,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use unkernel_rs::embedded::Image;
-use unkernel_rs::{RamSnapshot, VmConfig};
+use unkernel_rs::{DEFAULT_BUNDLE_SHA256, RamSnapshot, VmConfig};
 use wasmtime::{Result, bail, format_err};
 
 const MAGIC: &[u8; 16] = b"pocketbox paused";
-/// To be raised when a memory from before cannot go on: with another kernel, or changes to it.
+/// To be raised when a memory from before cannot go on for another reason than its kernel, such as
+/// what we change in that.
 const VERSION: u32 = 3;
 const HEAD: usize = 1 << 16;
 const BLOCK: usize = 1 << 20;
+
+/// Memory of version 3 from before its kernel was kept with it has this one.
+fn first_kernel() -> String {
+    "9e8171f9f2754424805ae17fe13daed2afe81dc73897c3671557c44002a974c8".into()
+}
 
 /// What there is to know about a paused box before it goes on.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -28,6 +34,9 @@ const BLOCK: usize = 1 << 20;
 #[non_exhaustive]
 pub struct PauseInfo {
     pub(super) version: u32,
+    /// The digest of its kernel.
+    #[serde(default = "first_kernel")]
+    pub(super) kernel: String,
     /// Whether our engine ran it: the other one keeps what programs do elsewhere.
     pub(super) engine: bool,
     /// In seconds since 1970.
@@ -57,10 +66,15 @@ impl PauseInfo {
         VERSION
     }
 
+    pub(super) fn kernel() -> String {
+        DEFAULT_BUNDLE_SHA256.into()
+    }
+
     /// For one that a machine with these settings had.
     pub(crate) fn of_machine(settings: &super::Settings, work: bool) -> Self {
         Self {
             version: VERSION,
+            kernel: Self::kernel(),
             engine: pocketbox_cpu::enabled(),
             since: 0,
             command: Vec::new(),
@@ -85,7 +99,7 @@ impl PauseInfo {
     }
 
     fn can_go_on(&self) -> Result<()> {
-        if self.version != VERSION {
+        if self.version != VERSION || self.kernel != DEFAULT_BUNDLE_SHA256 {
             bail!("it was paused by a pocketbox with another kernel, which it needs to go on");
         }
         if self.engine != pocketbox_cpu::enabled() {
@@ -352,5 +366,24 @@ impl Read for Blocks<'_> {
         dst[..count].copy_from_slice(&there[..count]);
         self.read += count;
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PauseInfo;
+
+    #[test]
+    fn a_memory_goes_on_with_its_own_kernel_only() {
+        let mut info = PauseInfo::of_machine(&super::super::Settings::default(), false);
+        info.check().unwrap();
+        // From before its kernel was kept with it.
+        let mut old = serde_json::to_value(&info).unwrap();
+        old.as_object_mut().unwrap().remove("kernel").unwrap();
+        let old: PauseInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(old.kernel, super::first_kernel());
+        info.kernel = "another".into();
+        let error = info.check().unwrap_err().to_string();
+        assert!(error.contains("another kernel"), "{error}");
     }
 }

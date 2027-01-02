@@ -17,6 +17,8 @@ env:
   CARGO_TERM_COLOR: always
   POCKETBOX_CACHE_DIR: ${{ github.workspace }}/target/guest
   UNKERNEL_RS_CACHE_DIR: ${{ github.workspace }}/target/guest
+  # The tests use the guest in the cache, and builds do not fetch one to put it in.
+  POCKETBOX_EMBED: ""
 
 defaults:
   run:
@@ -93,7 +95,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: kernel
-          path: target/guest/v0.3.0-261229-688b42a
+          path: target/guest
       # Always the whole workspace: one package alone has other features, and is built anew.
       - name: Build
         run: cargo test --release --locked --workspace --no-run
@@ -172,13 +174,15 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: kernel
-          path: target/guest/v0.3.0-261229-688b42a
+          path: target/guest
       - name: Build the CLI and native libraries from the same core
         run: scripts/core.sh
       - name: Try it from C and Go
         run: scripts/test-c.sh
       - name: Test Go and Python SDKs in separate projects
         run: python scripts/sdk.py --cli "target/dist/pocketbox$(test "$RUNNER_OS" != Windows || echo .exe)"
+      - name: Build a Rust program with the library and run it alone
+        run: scripts/test-rust.sh
       - name: Run it alone, without a cache
         env:
           # Not below target/, which rust-cache brings back in the next run.

@@ -16,7 +16,7 @@ func check(err error) {
 }
 
 func main() {
-	fmt.Println(pocketbox.Version(), pocketbox.ABIVersion(), pocketbox.CoreID())
+	fmt.Println(pocketbox.Version(), pocketbox.ABIVersion(), pocketbox.CoreID(), pocketbox.Guest())
 	box := pocketbox.Options{File: "shared.qcow2", Memory: 256}
 	if os.Args[1] == "create" {
 		check(pocketbox.Create(box, 0))

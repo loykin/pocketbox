@@ -3,6 +3,7 @@
 use clap::{Args, Parser, Subcommand};
 use pocketbox::boxes;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use unkernel_rs::MountSpec;
 use unkernel_rs::cache::DEFAULT_UNKERNEL_VERSION;
 
@@ -10,6 +11,7 @@ use unkernel_rs::cache::DEFAULT_UNKERNEL_VERSION;
 #[command(
     name = "pocketbox",
     version,
+    long_version = &**LONG_VERSION,
     about = "A small Linux VM that needs nothing installed, and boxes to keep one in a file",
     after_help = "A box:\n  \
         pocketbox new tools.qcow2 --allow-host alpinelinux.org\n  \
@@ -23,6 +25,19 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
 }
+
+/// With what it is made of, to say where something that is wrong came in.
+static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {
+    let guest = pocketbox::GUEST;
+    format!(
+        "{}\ncore {}\nguest {} (Linux {}, Alpine {})",
+        pocketbox::VERSION,
+        pocketbox::CORE_ID,
+        guest.release,
+        guest.linux,
+        guest.alpine
+    )
+});
 
 const BACKUP_HELP: &str = "S3: keys and region are those of the AWS tools: AWS_ACCESS_KEY_ID, \
     AWS_SECRET_ACCESS_KEY, AWS_REGION, AWS_PROFILE, ~/.aws, or the role of the machine. \

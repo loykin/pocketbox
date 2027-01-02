@@ -21,7 +21,7 @@ The Core ID hashes the recorded inputs, including the normalized Rust source dig
 | Compatibility | C ABI revision and saved-memory version | Check bindings against the ABI. Check saved memory separately before resuming a box. |
 | Packages | SDK version, exact core build ID and artifact digests | A binding-only fix can reuse the tested native files when the ABI and behavior still match. |
 
-The [CPU hooks](../crates/pocketbox-cpu/src/patch.rs) depend on one kernel build. A new kernel requires validating those hooks, rebuilding the compiled kernel and updating the [saved-memory version](../src/boxes/paused.rs). The combined build prepares the guest from the pinned inputs each time. A binding-only rebuild can [reuse a Core ZIP](api/README.md#build-the-sdks).
+The [CPU hooks](../crates/pocketbox-cpu/src/patch.rs) depend on one kernel build. A new kernel requires validating those hooks, rebuilding the compiled kernel and changing [guest.json](../guest.json). [Saved memory](../src/boxes/paused.rs) names its kernel and resumes with no other. The combined build prepares the guest from the pinned inputs each time. A binding-only rebuild can [reuse a Core ZIP](api/README.md#build-the-sdks).
 
 The [SDK tests](../scripts/sdk.py) check the packaged native files against the manifest, start a VM with an empty guest cache and open the same disk from Go, Python and Go again. The [release check](../scripts/verify_release.py) requires the same manifest within each host and matching guest pins, source digest, Wasmtime, ABI, saved-memory format and version across hosts. It allows different host build IDs. Run `python3 scripts/test_core.py` to exercise rejection of inconsistent release sets.
 

@@ -251,7 +251,9 @@ let there = valkey.run(["valkey-cli", "DBSIZE"])?.success()?.text();
 - `Machine::open(file).create(size)` makes the box. While a machine runs, `snapshot` and `backup` keep what is on its disk.
 - `pause` keeps the box with its memory and the commands that run in it. `Machine::open(file).resume().start()` goes on from there, also on another computer. With `temporary` too, many machines start from the same moment, with their servers already up.
 - `pocketbox::boxes` has the rest of what the command does with the files of boxes, such as `restore` and `fetch`. The `kind` of an error says whether a box is in use, for one.
-- The Linux is not in this repository. The first machine downloads it, about 20 MB, checks it against digests in the library, compiles the kernel, and keeps both in the cache of the user (`POCKETBOX_CACHE_DIR`). To have it inside your program instead, so that it needs no network: `pocketbox embed-files guest` writes that of a release to a folder, and with `POCKETBOX_EMBED` naming it your build includes it. Take the library of the same version. `guest_files` says whether a program has it. Where the compiled kernel in it does not fit, as with another version of wasmtime, the first start compiles one, which can take a minute; `on_kernel_compile` tells your program before. Whoever passes such a program on has to provide the source of the parts under the GPL, see [Licence](#licence).
+- The build puts the Linux into your program, which then needs no network and no files where it runs. It is not in this repository: the first build downloads it, about 20 MB, checks it against digests in the library and keeps it in the cache of the user (`POCKETBOX_CACHE_DIR`).
+- The first start on a computer compiles the kernel, which takes seconds on a fast one and up to a minute on a slow one, and keeps it in that cache. `on_kernel_compile` tells your program before. To put the compiled kernel in too, or to build without a network, have `pocketbox embed-files guest` of the same version write a folder, and name it in `POCKETBOX_EMBED` for your build, with its full path.
+- Whoever passes such a program on has to provide the source of the parts under the GPL, see [Licence](#licence). `pocketbox::GUEST` names the release that has it.
 - On macOS the program needs the entitlement in `scripts/pocketbox.entitlements` to use the hypervisor; without it the JIT runs the guest.
 - The interface may still change.
 
@@ -287,11 +289,11 @@ POCKETBOX_CACHE_DIR="$PWD/target/guest" UNKERNEL_RS_CACHE_DIR="$PWD/target/guest
 scripts/check.sh     # everything to check before a push
 ```
 
-The first build downloads the kernel, which is built from a commit of [unkernel](https://github.com/pithings/unkernel) that has no release, from a [release](https://github.com/loykin/pocketbox/releases) of ours whose tag begins with `kernel-`, and the Linux image from a release of unkernel. Both are checked against pinned SHA-256 digests. `scripts/kernel.sh --build` makes the same kernel from source with a Linux Docker engine instead, which also happens where there is no release of it yet. The executable runs on its own as before. On macOS, `SIGN` names the identity to sign with.
+The first build downloads the Linux that goes into it: the kernel, and an Alpine image. [guest.json](guest.json) names their release and has their SHA-256 digests, which every build checks. `scripts/kernel.sh --build` makes the same kernel from source with a Linux Docker engine instead, which also happens where no release has it yet. The executable runs on its own as before. On macOS, `SIGN` names the identity to sign with.
 
 Pushing a tag matching `v` and the workspace version in `Cargo.toml` runs the [release workflow](.github/workflows/release.yml). It tests each host's CLI, Core and SDK packages and checks the three sets before drafting a GitHub release with checksums, sources and notices. Manual runs produce artifacts only. Publication to package registries is separate.
 
-The kernel has [its own release workflow](.github/workflows/kernel-release.yml) triggered by the tag named in `scripts/kernel.sh`. Keep older releases available for previous builds. When the kernel or image changes, update [the guest sources](scripts/release/guest.txt).
+The Linux has [releases of its own](.github/workflows/guest-release.yml), made by the tag that [guest.json](guest.json) names, and only when it changes. They stay as they are, for the builds of older versions. `pocketbox --version` tells which one an executable has, and which build of the library.
 
 ## Layout
 

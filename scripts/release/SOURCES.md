@@ -1,6 +1,6 @@
 # Source of what is in the pocketbox executables
 
-It goes with the executables, or the kernel (`unkernel.wasm`), of the same release. `guest.txt` lists every part with its digest or commit, its place on the web, and for the packages the licence.
+It goes with the executables, or the kernel (`unkernel.wasm`) and the Alpine image (`alpine.erofs`), of the same release. `guest.txt` lists every part with its digest or commit, its place on the web, and for the packages the licence.
 
 - `files/linux-7.4.tar.xz`: Linux as kernel.org has it.
 - `unkernel-*.tar.gz`: the checkout for the kernel, kwbox and the files for x86 programs. It has the changes to Linux (`kernel/patches/linux`, applied in the order of `series`), among them the kernel's configuration (`arch/wasm/configs/kw_defconfig` and `kw_smp.config`, in `wasm-add-kw_defconfig.patch`); the processor emulator that is linked into the kernel (`src`); and the scripts that build all of it.
@@ -15,6 +15,6 @@ Not here are the programs that build it: Zig 0.16.0, clang 22, Binaryen 134.a, a
 
 Run `scripts/kernel.sh --build` in the pocketbox source tree to reproduce the SMP bundle. The script uses a temporary Linux container, builds the patched WebAssembly driver of lld against LLVM 22.1.8, and runs unkernel's SMP build on the Linux tarball. The build sets the kernel version stamp to the short unkernel commit and the timestamp to its commit date. The kernel command line includes `kw.smp=boot` so that the first command sees all CPUs. With `kw_fork_local=0`, Linux uses its standard fork placement.
 
-`scripts/kernel/bundle.py` takes the initramfs and the disk template from the verified release named in `scripts/kernel.sh`. It replaces only `kw/layer/usr/bin/kwbox` in the initramfs with the executable built by `scripts/kernel/kwbox.sh` using the kernel checkout, and adds the files of `scripts/kernel/x86.sh` from there to `kw/layer`. To build the original release files from source, use the checkout in `userspace.tar.gz` on Linux and run `./setup.sh` (see its `kernel/README.md`). The Alpine image comes from the same release.
+`scripts/kernel/bundle.py` takes the initramfs and the disk template from the verified release of unkernel that `guest.json` names as `unkernel-base.wasm`. It replaces only `kw/layer/usr/bin/kwbox` in the initramfs with the executable built by `scripts/kernel/kwbox.sh` using the kernel checkout, and adds the files of `scripts/kernel/x86.sh` from there to `kw/layer`. To build the original release files from source, use the checkout in `userspace.tar.gz` on Linux and run `./setup.sh` (see its `kernel/README.md`). The Alpine image comes from the same release.
 
-`scripts/pack.sh` checks the bundle and the Alpine image against the pins in `third_party/unkernel-rs/src/cache.rs`. A different kernel requires checking the hook locations in `crates/pocketbox-cpu/src/patch.rs` and changing the pins.
+`scripts/pack.sh` checks the bundle and the Alpine image against `guest.json`. A different kernel requires checking the hook locations in `crates/pocketbox-cpu/src/patch.rs` and changing the pins.

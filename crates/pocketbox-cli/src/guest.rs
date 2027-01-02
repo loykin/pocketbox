@@ -88,14 +88,16 @@ pub fn images(cache_dir: Option<PathBuf>) -> Result<i32> {
 
 /// `pocketbox embed-files`: the Linux of this executable, or that in the cache.
 pub fn embed_files(vm: CommonVmArgs, dir: PathBuf) -> Result<i32> {
-    if let Some(files) = pocketbox::guest_files() {
+    let files = pocketbox::guest_files();
+    // Without the compiled kernel, as a plain build is, it is compiled below.
+    if let Some(files) = files.filter(|files| files.iter().any(|f| f.name == "kernel.cwasm")) {
         std::fs::create_dir_all(&dir)?;
         for file in files {
             std::fs::write(dir.join(file.name), file.bytes)?;
         }
         return Ok(0);
     }
-    // scripts/pack.sh comes here.
+    // scripts/core.sh comes here.
     Vm::write_embedded_files(&vm.to_vm_config()?, &dir)?;
     Ok(0)
 }

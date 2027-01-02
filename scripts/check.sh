@@ -18,7 +18,9 @@ fi
 
 export POCKETBOX_CACHE_DIR="${POCKETBOX_CACHE_DIR:-$PWD/target/guest}"
 export UNKERNEL_RS_CACHE_DIR="${UNKERNEL_RS_CACHE_DIR:-$POCKETBOX_CACHE_DIR}"
-unset POCKETBOX_EMBED POCKETBOX_HV POCKETBOX_JIT POCKETBOX_STATS
+# The tests use the guest in the cache.
+export POCKETBOX_EMBED=
+unset POCKETBOX_HV POCKETBOX_JIT POCKETBOX_STATS
 
 # Variables for one of these functions are set in a subshell: before the name of a function, some
 # shells keep them.
@@ -73,6 +75,9 @@ step "The library's own JIT"
 	export POCKETBOX_JIT=0
 	tests --test integration -- _jit
 )
+
+step "A Rust program with the library"
+scripts/test-rust.sh
 
 step "Core, CLI and SDKs"
 scripts/core.sh

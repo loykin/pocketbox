@@ -94,7 +94,10 @@ impl Default for Settings {
 impl Settings {
     /// A VM with these, that has no disks of a box yet.
     pub(crate) fn vm_config(&self) -> Result<VmConfig> {
+        crate::embedded::check()?;
         let mut cfg = VmConfig {
+            // A program must not need the network for its Linux where it runs.
+            offline: true,
             memory_mib: self.mem.unwrap_or(1024),
             // The same number on every host, so that what one pauses can go on on another.
             cpus: self.cpus.unwrap_or(4),

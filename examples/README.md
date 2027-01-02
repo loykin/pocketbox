@@ -86,7 +86,6 @@ It shows how another program uses such an executable: `codexbox --pocketbox exec
 
 ```sh
 cd examples/testing
-pocketbox embed-files guest                                # the Linux for the build
 pocketbox new valkey.qcow2 --allow-host alpinelinux.org
 pocketbox valkey.qcow2 --no-work sudo apk add valkey valkey-cli
 cargo test

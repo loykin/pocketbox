@@ -1,6 +1,8 @@
 //! The guest inside the executable, if it was built with one (see build.rs).
 
+use unkernel_rs::DEFAULT_UNKERNEL_VERSION;
 use unkernel_rs::embedded::{Files, provide};
+use wasmtime::{Result, bail};
 
 static FILES: Option<Files> = include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 
@@ -20,9 +22,10 @@ impl std::fmt::Debug for GuestFile {
     }
 }
 
-/// The files of the Linux that this program carries. None if it was built without one
-/// (`POCKETBOX_EMBED`): then the first machine takes one from [`cache_dir`](crate::places::cache_dir),
-/// or downloads what is not there: about 20 MB, checked against the digests in this library, and kept.
+/// The files of the Linux that this program carries, which a build puts in. Without `kernel.cwasm`
+/// the first machine on a computer compiles the kernel, and keeps it in
+/// [`cache_dir`](crate::places::cache_dir). None if `POCKETBOX_EMBED` was set but empty for the
+/// build: then machines start only where the files are in that folder. None is ever downloaded.
 pub fn guest_files() -> Option<Vec<GuestFile>> {
     let files = FILES.as_ref()?;
     let named = [
@@ -30,8 +33,29 @@ pub fn guest_files() -> Option<Vec<GuestFile>> {
         ("kernel.cwasm", files.kernel),
         ("alpine.erofs", files.alpine),
     ];
-    let all = named.map(|(name, bytes)| GuestFile { name, bytes });
-    Some(all.into())
+    let there = named.into_iter().filter(|(_, bytes)| !bytes.is_empty());
+    Some(
+        there
+            .map(|(name, bytes)| GuestFile { name, bytes })
+            .collect(),
+    )
+}
+
+/// Says what to do where there is no Linux to start.
+pub fn check() -> Result<()> {
+    let kept = || {
+        let version = format!("v{DEFAULT_UNKERNEL_VERSION}");
+        crate::places::cache_dir()
+            .join(version)
+            .join("unkernel.wasm")
+    };
+    if FILES.is_none() && !kept().is_file() {
+        bail!(
+            "this program was built without its Linux: POCKETBOX_EMBED was set but empty. Build it \
+             again without that variable"
+        );
+    }
+    Ok(())
 }
 
 /// Makes VMs use it.
@@ -42,7 +66,7 @@ pub fn install() {
         alpine,
     }) = FILES
     {
-        // SAFETY: scripts/pack.sh had this program write them.
+        // SAFETY: scripts/core.sh had this program write it, or it is empty.
         unsafe {
             provide(Files {
                 bundle,
@@ -55,16 +79,22 @@ pub fn install() {
 
 #[cfg(test)]
 mod tests {
-    use unkernel_rs::{DEFAULT_BUNDLE_SHA256, DEFAULT_UNKERNEL_VERSION, KERNEL_RELEASE};
+    use unkernel_rs::{
+        DEFAULT_ALPINE_SHA256, DEFAULT_BUNDLE_SHA256, DEFAULT_UNKERNEL_VERSION, KERNEL_RELEASE,
+    };
 
     #[test]
-    fn a_build_and_a_program_get_the_same_kernel() {
-        let script = include_str!("../scripts/kernel.sh");
-        let (release, pin) = (KERNEL_RELEASE, DEFAULT_BUNDLE_SHA256);
-        for line in [format!("release={release}"), format!("pin={pin}")] {
-            // Git may give it the line ends of Windows.
-            assert!(script.lines().any(|other| other == line), "{line}");
-        }
-        assert!(script.contains(&format!("/v{DEFAULT_UNKERNEL_VERSION}/unkernel.wasm")));
+    fn a_build_and_the_vm_library_mean_the_same_guest() {
+        let guest = include_str!("../guest.json");
+        let guest: serde_json::Value = serde_json::from_str(guest).unwrap();
+        assert_eq!(guest["version"], DEFAULT_UNKERNEL_VERSION);
+        let files = &guest["files"];
+        assert_eq!(files["unkernel.wasm"]["sha256"], DEFAULT_BUNDLE_SHA256);
+        assert_eq!(files["alpine.erofs"]["sha256"], DEFAULT_ALPINE_SHA256);
+        // Where the command gets it that was built without one.
+        let also = files["unkernel.wasm"]["also"].to_string();
+        let there = guest["release"] == KERNEL_RELEASE
+            || also.contains(&format!("/{KERNEL_RELEASE}/unkernel.wasm"));
+        assert!(there, "{KERNEL_RELEASE}");
     }
 }

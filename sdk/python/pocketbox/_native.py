@@ -26,6 +26,7 @@ def _load():
     for name, result, *args in [
         ("version", text),
         ("core_id", text),
+        ("guest", text),
         ("abi_version", c.c_uint32),
         ("carries_linux", c.c_bool),
         ("plain", ptr),

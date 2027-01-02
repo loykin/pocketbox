@@ -27,8 +27,7 @@ Check `pocketbox core-id`, `pocketbox.CoreID()` in Go and `pocketbox.core_id` in
 ## Rust
 
 ```sh
-scripts/pack.sh
-POCKETBOX_EMBED="$PWD/target/embed" cargo run --locked --release -p pocketbox --example uppercase
+cargo run --locked --release -p pocketbox --example uppercase
 ```
 
 [Full example](../../examples/uppercase.rs) · [Machine API](../../src/machine.rs) · [Cargo dependency and embedding](../../README.md#in-a-rust-program)

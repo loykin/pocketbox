@@ -1,3 +1,0 @@
-[env]
-# What `pocketbox embed-files guest` wrote.
-POCKETBOX_EMBED = { value = "guest", relative = true }
