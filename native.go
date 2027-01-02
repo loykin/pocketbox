@@ -199,13 +199,15 @@ func keep(folder string) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(part)
-	if err := unpack(filepath.Join(part, "library")); err != nil {
+	whole := filepath.Join(part, "library")
+	if err := unpack(whole); err != nil {
 		return "", err
 	}
-	if err := os.Rename(filepath.Join(part, "library"), path); err != nil && !right(path) {
-		return "", err
+	if place(whole, path) == nil || right(path) {
+		return path, nil
 	}
-	return path, nil
+	// There is one that is not right.
+	return path, os.Rename(whole, path)
 }
 
 // right says whether the file is the library, and not one that was cut off or changed.
