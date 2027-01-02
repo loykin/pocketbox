@@ -177,10 +177,23 @@ jobs:
           path: target/guest
       - name: Build the CLI and native libraries from the same core
         run: scripts/core.sh
-      - name: Try it from C and Go
+      - name: Check CLI and DLL imports and run the MSVC consumer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-msvc.ps1
+      - name: Test C (MinGW on Windows) and concurrent Go consumers
         run: scripts/test-c.sh
       - name: Test Go and Python SDKs in separate projects
         run: python scripts/sdk.py --cli "target/dist/pocketbox$(test "$RUNNER_OS" != Windows || echo .exe)"
+      - name: Get the last successful main build's sizes
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: target/distribution-sizes.json
+          key: sizes-v1-${{ runner.os }}-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            sizes-v1-${{ runner.os }}-refs/heads/main-
+      - name: Compare distribution sizes
+        run: python scripts/sizes.py "target/dist/pocketbox$(test "$RUNNER_OS" != Windows || echo .exe)" target/dist/sdk --baseline target/distribution-sizes.json
       - name: Build a Rust program with the library and run it alone
         env:
           # On one of them as a new project gets it, without our Cargo.lock.
@@ -201,9 +214,12 @@ jobs:
           time "$box" exec -- uname -a
           test ! -e cache
           echo hello > note
-          "$box" pack -o packed.exe --add note:/opt/note \
+          mkdir '한글 경로'
+          packed='./한글 경로/packed 앱.exe'
+          "$box" pack -o "$packed" --add note:/opt/note \
             --run 'echo made > /etc/made' -- exec -- cat /etc/made /opt/note
-          test "$(./packed.exe | tr '\n' ' ')" = "made hello "
+          "$packed" > output
+          test "$(tr '\n' ' ' < output)" = "made hello "
       # Only to look at: how long one waits says nothing about whether it works.
       - name: Measure the waiting for short commands
         if: ${{ !cancelled() }}

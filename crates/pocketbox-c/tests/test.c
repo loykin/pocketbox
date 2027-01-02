@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 static char *error;
 
 #define CHECK(what)                                                                                \
@@ -115,8 +119,18 @@ static void compiles(const char *why, void *data) {
 }
 
 /* The argument is an empty folder for boxes. */
+#ifdef _WIN32
+int wmain(int count, wchar_t **arguments) {
+    CHECK(count == 2);
+    /* The narrow arguments would be in the local code page. Leave room for /copy.qcow2. */
+    char folder[1000 - sizeof "/copy.qcow2" + 1];
+    CHECK(WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, arguments[1], -1, folder,
+                              sizeof folder, NULL, NULL));
+#else
 int main(int count, char **arguments) {
     CHECK(count == 2);
+    const char *folder = arguments[1];
+#endif
     CHECK(!strcmp(pocketbox_version(), POCKETBOX_VERSION));
     CHECK(pocketbox_abi_version() == POCKETBOX_ABI_VERSION);
     CHECK(strlen(pocketbox_core_id()) == 64);
@@ -251,7 +265,7 @@ int main(int count, char **arguments) {
     pocketbox_command_free(sleeps);
     pocketbox_machine_free(machine);
     pocketbox_process_free(left);
-    boxes(arguments[1]);
+    boxes(folder);
     puts("the C interface works");
     return 0;
 }

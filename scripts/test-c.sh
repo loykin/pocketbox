@@ -20,8 +20,10 @@ c() {
 }
 # With a folder for its boxes.
 try() {
-	mkdir "$1-boxes"
-	"$1" "$1-boxes"
+	folder="$1-boxes 한글"
+	mkdir "$folder"
+	"$1" "$folder"
+	test -f "$folder/copy.qcow2"
 }
 signed() {
 	codesign --force --sign - --entitlements scripts/pocketbox.entitlements "$1" 2>/dev/null
@@ -56,7 +58,7 @@ Linux)
 	;;
 *)
 	export CC="${CC:-gcc}" CGO_ENABLED=0
-	c "$work/shared.exe" "$lib/pocketbox_c.dll"
+	c "$work/shared.exe" -municode "$lib/pocketbox_c.dll"
 	go vet ./...
 	go test -c -o "$go.exe" .
 	(export PATH="$lib:$PATH" && try "$work/shared.exe")

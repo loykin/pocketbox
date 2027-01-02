@@ -1,5 +1,6 @@
 """Release checks using tiny stand-ins. No guest, native compiler or network required."""
 
+import io
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import zipfile
 from pathlib import Path
 
 from core import ROOT, digest, identity, library_names, verify
+from sizes import report
 from verify_release import EXECUTABLES, TARGETS, verify_go_mod, verify_release
 
 
@@ -48,6 +50,20 @@ class ReleaseTest(unittest.TestCase):
         self.write_host(next(iter(TARGETS)), abi=2)
         with self.assertRaisesRegex(ValueError, "compatibility mismatch"):
             verify_release(self.folder, "v0.0.1")
+
+    def test_distribution_sizes(self):
+        baseline = self.folder / "sizes.json"
+        cli = self.folder / "cli"
+        cli.write_bytes(b"12")
+        first = io.StringIO()
+        report({"CLI": cli}, baseline, first, "abc")
+        self.assertIn("| CLI | 2 | 0.00 | — |", first.getvalue())
+        cli.write_bytes(b"12345")
+        next_run = io.StringIO()
+        report({"CLI": cli}, baseline, next_run, "def")
+        self.assertIn("main at `abc`", next_run.getvalue())
+        self.assertIn("| CLI | 5 | 0.00 | +3 |", next_run.getvalue())
+        self.assertEqual(json.loads(baseline.read_text())["commit"], "def")
 
     def test_go_mod(self):
         text = (ROOT / "go.mod").read_text(encoding="utf-8")

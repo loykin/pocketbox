@@ -72,12 +72,17 @@ jobs:
           scripts/core.sh
           mkdir release
           cp "target/dist/pocketbox$(test "$RUNNER_OS" != Windows || echo .exe)" "release/$FILE"
-      - name: Check C and Go and test the release packages together
+      - name: Check CLI and DLL imports and run the MSVC consumer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-msvc.ps1
+      - name: Check C (MinGW on Windows), concurrent Go consumers and release packages
         run: |
           scripts/test-c.sh
           py=python3
           if [ "$RUNNER_OS" = Windows ]; then py=python; fi
           "$py" scripts/sdk.py --cli "release/$FILE" --out release
+          "$py" scripts/sizes.py "release/$FILE" release
       - name: Run it alone, without a cache
         env:
           POCKETBOX_CACHE_DIR: ${{ runner.temp }}/alone/cache
@@ -95,16 +100,12 @@ jobs:
           grep -q 'GNU GENERAL PUBLIC LICENSE' notices
           test ! -e cache
           echo hello > note
-          "$box" pack -o packed.exe --add note:/opt/note \
+          mkdir '한글 경로'
+          packed='./한글 경로/packed 앱.exe'
+          "$box" pack -o "$packed" --add note:/opt/note \
             --run 'echo made > /etc/made' -- exec -- cat /etc/made /opt/note
-          test "$(./packed.exe | tr '\n' ' ')" = "made hello "
-      - name: Needs no C runtime to be installed
-        if: runner.os == 'Windows'
-        run: |
-          if grep -aqi 'vcruntime140' "release/$FILE"; then
-            echo "::error::it needs the Visual C++ runtime"
-            exit 1
-          fi
+          "$packed" > output
+          test "$(tr '\n' ' ' < output)" = "made hello "
       - name: Needs no glibc newer than 2.35, and has the guest its sources are listed for
         if: runner.os == 'Linux'
         run: |

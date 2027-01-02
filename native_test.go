@@ -2,6 +2,7 @@ package pocketbox
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -111,6 +112,29 @@ func TestTheLibraryIsKeptOnceAndWhole(t *testing.T) {
 	}
 	if again, err := keep(folder); err != nil || again != path || !right(path) {
 		t.Fatal(again, err)
+	}
+}
+
+// Separate applications can start with the same empty cache. Each loads the library
+// while the others may still be writing their copies.
+func TestConcurrentFirstStarts(t *testing.T) {
+	folder := t.TempDir()
+	t.Setenv("POCKETBOX_CACHE_DIR", folder)
+	var all sync.WaitGroup
+	for range 4 {
+		all.Go(func() {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSaysWhatItIsMadeOf$")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("starting a consumer: %v\n%s", err, out)
+			}
+		})
+	}
+	all.Wait()
+	dir := filepath.Join(folder, "lib")
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 1 || files[0].Name() != native.SHA256+suffix ||
+		!right(filepath.Join(dir, files[0].Name())) {
+		t.Fatal(files, err)
 	}
 }
 

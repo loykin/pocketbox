@@ -126,4 +126,6 @@ To run a Python script **inside** Linux, use the [Python pack recipe](../../exam
 
 ## C
 
+Pass paths and other text as UTF-8 strings ending in a zero byte. On Windows, `main` can receive arguments in the local code page. Use `wmain` and convert each path with `WideCharToMultiByte(CP_UTF8, ...)` before passing it to Pocketbox. The [C test](../../crates/pocketbox-c/tests/test.c) shows the conversion. With MinGW, link it with `-municode`.
+
 `scripts/lib.sh` builds the header and libraries together. Follow the [header's ownership rules](../../crates/pocketbox-c/include/pocketbox.h). A returned error string belongs to the caller. Release it with `pocketbox_string_free`. Copy output bytes by their lengths before calling `pocketbox_output_free`. Run `scripts/test-c.sh` after building to exercise the bindings.
