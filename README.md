@@ -261,14 +261,14 @@ let there = valkey.run(["valkey-cli", "DBSIZE"])?.success()?.text();
 
 ## In Go, Python, C and others
 
-The [Go module](pocketbox.go) and [Python package](sdk/python/pocketbox/__init__.py) embed Linux in the calling process through the C library. See [SDK installation and examples](docs/api/README.md) to use a prebuilt package. To build and test both packages from source, run these commands from the repository root.
+The [Go module](pocketbox.go) and [Python package](sdk/python/pocketbox/__init__.py) embed Linux in the calling process through the C library. Go needs no C compiler for it: `go get` also gets the library, and `go build` makes one file with all of it. See [SDK installation and examples](docs/api/README.md). To build and test both packages from source, run these commands from the repository root.
 
 ```sh
 scripts/core.sh
 python3 scripts/sdk.py --cli target/dist/pocketbox
 ```
 
-The [Core build](docs/sdk-distribution.md#one-tested-core-per-release) produces the CLI, native libraries and a manifest. The second command checks the installed packages against that build and writes the Core ZIP, Go ZIP and Python wheel to `target/dist/sdk`. All three contain the guest. See [pocketbox.h](crates/pocketbox-c/include/pocketbox.h) for the C API. The [Go example](examples/go/cmd/uppercase/main.go) imports `github.com/loykin/pocketbox`. For an existing box, the same API supports running a temporary copy.
+The [Core build](docs/sdk-distribution.md#one-tested-core-per-release) produces the CLI, native libraries and a manifest. The second command checks the installed packages against that build and writes the Core ZIP and the Python wheel to `target/dist/sdk`. Both contain the guest, as does the [Go module with the libraries](docs/sdk-distribution.md#the-go-modules). See [pocketbox.h](crates/pocketbox-c/include/pocketbox.h) for the C API. The [Go example](examples/go/cmd/uppercase/main.go) imports `github.com/loykin/pocketbox`. For an existing box, the same API supports running a temporary copy.
 
 ```go
 machine, err := pocketbox.Start(pocketbox.Options{File: "valkey.qcow2", Temporary: true, Publish: []uint16{6379}})
@@ -281,7 +281,7 @@ What the Rust section says of the entitlement on macOS and of the GPL holds here
 
 ## Building
 
-The build scripts use Rust, a C linker and Python 3.9 or newer. The [SDK checks](docs/api/README.md#build-the-sdks) also need Go, cgo, pip and venv.
+The build scripts use Rust, a C linker and Python 3.9 or newer. The [SDK checks](docs/api/README.md#build-the-sdks) also need Go, pip and venv, and a C compiler.
 
 ```sh
 scripts/pack.sh      # target/dist/pocketbox
@@ -291,7 +291,7 @@ scripts/check.sh     # everything to check before a push
 
 The first build downloads the Linux that goes into it: the kernel, and an Alpine image. [guest.json](guest.json) names their release and has their SHA-256 digests, which every build checks. `scripts/kernel.sh --build` makes the same kernel from source with a Linux Docker engine instead, which also happens where no release has it yet. The executable runs on its own as before. On macOS, `SIGN` names the identity to sign with.
 
-Pushing a tag matching `v` and the workspace version in `Cargo.toml` runs the [release workflow](.github/workflows/release.yml). It tests each host's CLI, Core and SDK packages and checks the three sets before drafting a GitHub release with checksums, sources and notices. Manual runs produce artifacts only. Publication to package registries is separate.
+Pushing a tag matching `v` and the workspace version in `Cargo.toml` runs the [release workflow](.github/workflows/release.yml). It tests each host's CLI, Core and SDK packages and checks the three sets before drafting a GitHub release with checksums, sources and notices. Manual runs produce artifacts only. Once the draft is published, [another workflow](.github/workflows/go-module.yml) makes the libraries available to `go get`. Publication to package registries is separate.
 
 The Linux has [releases of its own](.github/workflows/guest-release.yml), made by the tag that [guest.json](guest.json) names, and only when it changes. They stay as they are, for the builds of older versions. `pocketbox --version` tells which one an executable has, and which build of the library.
 

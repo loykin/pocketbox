@@ -144,6 +144,9 @@ jobs:
           merge-multiple: true
       - name: Check the three sets of packages before drafting
         run: python3 scripts/verify_release.py release "$GITHUB_REF_NAME"
+      # The workflow "Go module" makes it again once the release is published.
+      - name: Programs in Go for each host build with these libraries
+        run: python3 scripts/gomod.py "$GITHUB_REF_NAME" "$RUNNER_TEMP/module" release/pocketbox-core-*.zip
       # All packages name it as the place of the source and the licences.
       - name: The guest has its release
         env:
@@ -168,7 +171,7 @@ jobs:
             exit 1
           fi
           cat > ../notes.md <<'EOF'
-          Each host has a CLI, a native Core ZIP with its C header and manifest, a Go SDK ZIP and a Python wheel. See docs/api/README.md for installation.
+          Each host has a CLI, a native Core ZIP with its C header and manifest, and a Python wheel. Go gets its libraries with `go get github.com/loykin/pocketbox`. See docs/api/README.md for installation.
 
           The executables and libraries include a Linux kernel (GPL-2.0-only) and Alpine Linux. Pass along `pocketbox-sources.tar` and `pocketbox-notices.txt` with them.
           EOF

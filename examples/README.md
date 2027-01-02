@@ -95,7 +95,7 @@ The tests run at the same time, each with its own port and data, and leave the b
 
 ## From Go
 
-The [example](go/cmd/uppercase/main.go) imports the [Go module](../pocketbox.go). For a separate project, see [installing the Go SDK](../docs/api/README.md#go). From the repository root, use cgo and a C compiler.
+The [example](go/cmd/uppercase/main.go) imports the [Go module](../pocketbox.go). For a separate project, see [installing the Go SDK](../docs/api/README.md#go). From the repository root:
 
 ```sh
 scripts/lib.sh
@@ -103,4 +103,4 @@ go run ./examples/go/cmd/uppercase
 go test -v .
 ```
 
-On macOS and Linux the library becomes a part of the program, which stays one file. On Windows Go can only use the DLL, which has to be next to the program. To use the hypervisor of a Mac, sign the program: `codesign --force --sign - --entitlements scripts/pocketbox.entitlements PROGRAM`.
+The library is inside the program, which stays one file, and no C compiler is needed. To use the hypervisor of a Mac, sign the program: `codesign --force --sign - --entitlements scripts/pocketbox.entitlements PROGRAM`.

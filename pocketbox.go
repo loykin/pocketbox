@@ -1,20 +1,9 @@
 // Package pocketbox runs a Linux inside a Go program: commands in it, and servers to connect to.
 //
-// The host must link the matching pocketbox C library. See docs/api/README.md.
+// The Linux and all it needs is in the program that is built. It needs no C compiler for that, and
+// nothing to be installed or downloaded where the program runs. At its first start the library is
+// unpacked into the cache of the user, or for this start only if it cannot be kept there.
 package pocketbox
-
-/*
-#cgo CFLAGS: -I${SRCDIR}/target/dist/go -I${SRCDIR}/crates/pocketbox-c/include
-#cgo LDFLAGS: -L${SRCDIR}/target/dist/go -lpocketbox_c
-#cgo darwin LDFLAGS: -framework Hypervisor -liconv
-#cgo linux LDFLAGS: -lgcc_s -lutil -lrt -lpthread -lm -ldl
-#include <stdlib.h>
-#include "pocketbox.h"
-#if POCKETBOX_ABI_VERSION != 1
-#error "This Go binding requires pocketbox ABI 1"
-#endif
-*/
-import "C"
 
 import (
 	"bytes"
@@ -29,24 +18,30 @@ import (
 	"unsafe"
 )
 
-// CoreID identifies the native core build linked into this program.
-func CoreID() string { return C.GoString(C.pocketbox_core_id()) }
+// CoreID identifies the build of the library inside this program. Like the three below it is empty
+// where the library cannot be loaded; Start says why.
+func CoreID() string { return about(func() *byte { return lib.CoreId() }) }
 
 // Guest is the release of the Linux inside, at https://github.com/loykin/pocketbox/releases/tag/ and
 // this. That has its source and licences.
-func Guest() string { return C.GoString(C.pocketbox_guest()) }
+func Guest() string { return about(func() *byte { return lib.Guest() }) }
 
-// Version returns the version of the linked Rust library.
-func Version() string { return C.GoString(C.pocketbox_version()) }
+// Version returns the version of the Rust library.
+func Version() string { return about(func() *byte { return lib.Version() }) }
 
-// ABIVersion returns the C interface revision of the linked library.
-func ABIVersion() uint32 { return uint32(C.pocketbox_abi_version()) }
-
-func checkCore() error {
-	if ABIVersion() != C.POCKETBOX_ABI_VERSION || Version() != C.POCKETBOX_VERSION {
-		return fmt.Errorf("pocketbox: incompatible core %s (ABI %d)", Version(), ABIVersion())
+// ABIVersion returns the revision of the C interface of the library.
+func ABIVersion() uint32 {
+	if load() != nil {
+		return 0
 	}
-	return nil
+	return lib.AbiVersion()
+}
+
+func about(tell func() *byte) string {
+	if load() != nil {
+		return ""
+	}
+	return text(tell())
 }
 
 // Options say how a machine is to start.
@@ -83,91 +78,87 @@ type Folder struct {
 
 // Machine is a Linux that runs in this process. Any goroutine can use it.
 type Machine struct {
-	machine *C.pocketbox_machine
+	machine uintptr
 }
 
 // Create makes the box o.File, which can get as large as size bytes; 0 is 32 GiB. Its file has only
 // what is used of them. Memory, CPUs, AllowHosts and PublishAt are kept in it.
 func Create(o Options, size uint64) error {
-	if err := checkCore(); err != nil {
+	if err := load(); err != nil {
 		return err
 	}
 	if o.File == "" {
 		return errors.New("a box needs a file")
 	}
 	options := o.c()
-	defer C.pocketbox_options_free(options)
-	var why *C.char
-	return done(C.pocketbox_create(options, C.uint64_t(size), &why), &why)
+	defer lib.OptionsFree(options)
+	var why *byte
+	return done(lib.Create(options, size, &why), &why)
 }
 
 // c is the same for C.
-func (o Options) c() *C.pocketbox_options {
-	var options *C.pocketbox_options
+func (o Options) c() uintptr {
+	var options uintptr
 	if o.File != "" {
-		withText(o.File, func(file *C.char) { options = C.pocketbox_open(file) })
+		options = lib.Open(o.File)
 	} else {
-		options = C.pocketbox_plain()
+		options = lib.Plain()
 	}
 	if o.Resume {
-		C.pocketbox_set_resume(options)
+		lib.SetResume(options)
 	}
 	if o.Anew {
-		C.pocketbox_set_anew(options)
+		lib.SetAnew(options)
 	}
 	if o.Temporary {
-		C.pocketbox_set_temporary(options)
+		lib.SetTemporary(options)
 	}
 	if o.Trust {
-		C.pocketbox_set_trust(options)
+		lib.SetTrust(options)
 	}
 	if o.Memory != 0 {
-		C.pocketbox_set_memory(options, C.uint32_t(o.Memory))
+		lib.SetMemory(options, o.Memory)
 	}
 	if o.CPUs != 0 {
-		C.pocketbox_set_cpus(options, C.uint32_t(o.CPUs))
+		lib.SetCpus(options, o.CPUs)
 	}
 	for _, host := range o.AllowHosts {
-		withText(host, func(host *C.char) { C.pocketbox_allow_host(options, host) })
+		lib.AllowHost(options, host)
 	}
 	for _, port := range o.Publish {
-		C.pocketbox_publish(options, C.uint16_t(port))
+		lib.Publish(options, port)
 	}
 	for from, port := range o.PublishAt {
-		C.pocketbox_publish_at(options, C.uint16_t(from), C.uint16_t(port))
+		lib.PublishAt(options, from, port)
 	}
 	for _, folder := range o.Share {
-		withText(folder.From, func(from *C.char) {
-			withText(folder.At, func(at *C.char) {
-				C.pocketbox_share(options, from, at, C.bool(folder.ReadOnly))
-			})
-		})
+		lib.Share(options, folder.From, folder.At, folder.ReadOnly)
 	}
 	return options
 }
 
 // Start starts a machine, and returns when it can run commands.
 func Start(o Options) (*Machine, error) {
-	if err := checkCore(); err != nil {
+	if err := load(); err != nil {
 		return nil, err
 	}
 	options := o.c()
-	defer C.pocketbox_options_free(options)
-	var why *C.char
-	machine := C.pocketbox_start(options, &why)
-	if machine == nil {
+	defer lib.OptionsFree(options)
+	var why *byte
+	machine := lib.Start(options, &why)
+	if machine == 0 {
 		return nil, reason(why)
 	}
 	m := &Machine{machine}
-	runtime.SetFinalizer(m, func(m *Machine) { C.pocketbox_machine_free(m.machine) })
+	runtime.SetFinalizer(m, func(m *Machine) { lib.MachineFree(m.machine) })
 	return m, nil
 }
 
 // Port is the one of this computer that leads to port in the machine.
 func (m *Machine) Port(port uint16) (int, error) {
 	defer runtime.KeepAlive(m)
-	var why *C.char
-	found := C.pocketbox_port(m.machine, C.uint16_t(port), &why)
+	var why *byte
+	found := lib.Port(m.machine, port, &why)
 	if found < 0 {
 		return 0, reason(why)
 	}
@@ -177,30 +168,24 @@ func (m *Machine) Port(port uint16) (int, error) {
 // WaitForPort waits until a program in the machine listens on port, where others can reach it.
 func (m *Machine) WaitForPort(port uint16, timeout time.Duration) error {
 	defer runtime.KeepAlive(m)
-	var why *C.char
-	ms := C.uint64_t(timeout.Milliseconds())
-	return done(C.pocketbox_wait_for_port(m.machine, C.uint16_t(port), ms, &why), &why)
+	var why *byte
+	ms := uint64(timeout.Milliseconds())
+	return done(lib.WaitForPort(m.machine, port, ms, &why), &why)
 }
 
 // Snapshot keeps what is on the disk of the box now under a name, while the machine goes on.
 // Box.Restore makes it that again.
-func (m *Machine) Snapshot(name string) (err error) {
+func (m *Machine) Snapshot(name string) error {
 	defer runtime.KeepAlive(m)
-	withText(name, func(name *C.char) {
-		var why *C.char
-		err = done(C.pocketbox_snapshot(m.machine, name, &why), &why)
-	})
-	return err
+	var why *byte
+	return done(lib.Snapshot(m.machine, name, &why), &why)
 }
 
 // Backup is Box.Backup of the box as it is now, while the machine goes on.
 func (m *Machine) Backup(place string, keep uint32) (where string, err error) {
 	defer runtime.KeepAlive(m)
-	withText(place, func(place *C.char) {
-		var why *C.char
-		where, err = said(C.pocketbox_backup(m.machine, place, C.uint32_t(keep), &why), &why)
-	})
-	return where, err
+	var why *byte
+	return said(lib.Backup(m.machine, place, keep, &why), &why)
 }
 
 // Pause keeps the box as it is now, with the memory and all that runs in it, in its file, and ends
@@ -208,8 +193,8 @@ func (m *Machine) Backup(place string, keep uint32) (where string, err error) {
 // goes on.
 func (m *Machine) Pause() error {
 	defer runtime.KeepAlive(m)
-	var why *C.char
-	return done(C.pocketbox_pause(m.machine, &why), &why)
+	var why *byte
+	return done(lib.Pause(m.machine, &why), &why)
 }
 
 // Resumed are the commands that ran in the box when it was paused, in the order they were started.
@@ -219,15 +204,15 @@ func (m *Machine) Resumed(ctx context.Context) []*Cmd {
 	defer runtime.KeepAlive(m)
 	var all []*Cmd
 	for {
-		process := C.pocketbox_resumed(m.machine)
-		if process == nil {
+		process := lib.Resumed(m.machine)
+		if process == 0 {
 			return all
 		}
 		cmd := m.Command(ctx)
 		cmd.process = process
-		text, _ := said(C.pocketbox_process_command(process), new(*C.char))
-		_ = json.Unmarshal([]byte(text), &cmd.Args)
-		runtime.SetFinalizer(cmd, func(c *Cmd) { C.pocketbox_process_free(c.process) })
+		args, _ := said(lib.ProcessCommand(process), new(*byte))
+		_ = json.Unmarshal([]byte(args), &cmd.Args)
+		runtime.SetFinalizer(cmd, func(c *Cmd) { lib.ProcessFree(c.process) })
 		all = append(all, cmd)
 	}
 }
@@ -235,8 +220,8 @@ func (m *Machine) Resumed(ctx context.Context) []*Cmd {
 // Stop stops the machine and all that runs in it, and leaves the file of its box complete.
 func (m *Machine) Stop() error {
 	defer runtime.KeepAlive(m)
-	var why *C.char
-	return done(C.pocketbox_stop(m.machine, &why), &why)
+	var why *byte
+	return done(lib.Stop(m.machine, &why), &why)
 }
 
 // Box is the file of one that does not run.
@@ -267,85 +252,83 @@ type Backup struct {
 
 // State says what the box is doing.
 func (b Box) State() (state State, err error) {
-	withText(string(b), func(file *C.char) {
-		var why *C.char
-		text, failed := said(C.pocketbox_box_state(file, &why), &why)
-		err = parse(text, failed, &state)
-	})
+	if err := load(); err != nil {
+		return state, err
+	}
+	var why *byte
+	found, err := said(lib.BoxState(string(b), &why), &why)
+	err = parse(found, err, &state)
 	return state, err
 }
 
 // Snapshots are those of the box, the oldest first.
 func (b Box) Snapshots() (list []Snapshot, err error) {
-	withText(string(b), func(file *C.char) {
-		var why *C.char
-		text, failed := said(C.pocketbox_box_snapshots(file, &why), &why)
-		err = parse(text, failed, &list)
-	})
+	if err := load(); err != nil {
+		return list, err
+	}
+	var why *byte
+	found, err := said(lib.BoxSnapshots(string(b), &why), &why)
+	err = parse(found, err, &list)
 	return list, err
 }
 
 // Snapshot keeps what the box is now under a name.
-func (b Box) Snapshot(name string) (err error) {
-	b.with(name, func(file, name *C.char) {
-		var why *C.char
-		err = done(C.pocketbox_box_snapshot(file, name, &why), &why)
-	})
-	return err
+func (b Box) Snapshot(name string) error {
+	if err := load(); err != nil {
+		return err
+	}
+	var why *byte
+	return done(lib.BoxSnapshot(string(b), name, &why), &why)
 }
 
 // DeleteSnapshot forgets the snapshot.
-func (b Box) DeleteSnapshot(name string) (err error) {
-	b.with(name, func(file, name *C.char) {
-		var why *C.char
-		err = done(C.pocketbox_box_delete_snapshot(file, name, &why), &why)
-	})
-	return err
+func (b Box) DeleteSnapshot(name string) error {
+	if err := load(); err != nil {
+		return err
+	}
+	var why *byte
+	return done(lib.BoxDeleteSnapshot(string(b), name, &why), &why)
 }
 
 // Restore makes the box what it was, but for its settings. What it is now becomes the snapshot
 // "before-restore".
-func (b Box) Restore(name string) (err error) {
-	b.with(name, func(file, name *C.char) {
-		var why *C.char
-		err = done(C.pocketbox_box_restore(file, name, &why), &why)
-	})
-	return err
+func (b Box) Restore(name string) error {
+	if err := load(); err != nil {
+		return err
+	}
+	var why *byte
+	return done(lib.BoxRestore(string(b), name, &why), &why)
 }
 
 // Backup puts a copy under place, a folder or s3://BUCKET/PATH, into a folder with the name of the
 // box, and deletes all but the last keep copies there, or none with 0. It returns where the copy is.
 func (b Box) Backup(place string, keep uint32) (where string, err error) {
-	b.with(place, func(file, place *C.char) {
-		var why *C.char
-		where, err = said(C.pocketbox_box_backup(file, place, C.uint32_t(keep), &why), &why)
-	})
-	return where, err
-}
-
-func (b Box) with(text string, use func(file, text *C.char)) {
-	withText(string(b), func(file *C.char) {
-		withText(text, func(text *C.char) { use(file, text) })
-	})
+	if err := load(); err != nil {
+		return "", err
+	}
+	var why *byte
+	return said(lib.BoxBackup(string(b), place, keep, &why), &why)
 }
 
 // Backups are those at a place, the oldest first.
 func Backups(place string) (list []Backup, err error) {
-	withText(place, func(place *C.char) {
-		var why *C.char
-		text, failed := said(C.pocketbox_backups(place, &why), &why)
-		err = parse(text, failed, &list)
-	})
+	if err := load(); err != nil {
+		return nil, err
+	}
+	var why *byte
+	found, err := said(lib.Backups(place, &why), &why)
+	err = parse(found, err, &list)
 	return list, err
 }
 
 // Fetch gets a backup, or the newest one if from is where those of a box are, to the file to, which
 // must not be there yet.
-func Fetch(from string, to Box) (err error) {
-	to.with(from, func(to, from *C.char) {
-		var why *C.char
-		_, err = said(C.pocketbox_fetch(from, to, &why), &why)
-	})
+func Fetch(from string, to Box) error {
+	if err := load(); err != nil {
+		return err
+	}
+	var why *byte
+	_, err := said(lib.Fetch(from, string(to), &why), &why)
 	return err
 }
 
@@ -369,7 +352,7 @@ type Cmd struct {
 	lock sync.Mutex
 	// Whether its input was closed, maybe before it started.
 	closed  bool
-	process *C.pocketbox_process
+	process uintptr
 	copies  sync.WaitGroup
 	// Those that use the process without the lock.
 	writes sync.WaitGroup
@@ -420,7 +403,7 @@ func (c *Cmd) Start() error {
 	if err := c.context.Err(); err != nil {
 		return err
 	}
-	if c.process == nil {
+	if c.process == 0 {
 		if err := c.spawn(); err != nil {
 			return err
 		}
@@ -432,48 +415,40 @@ func (c *Cmd) Start() error {
 }
 
 func (c *Cmd) spawn() error {
-	// An array of C, as Go memory must not lead C to more of it.
-	size := C.size_t(unsafe.Sizeof((*C.char)(nil)))
-	array := (**C.char)(C.calloc(C.size_t(len(c.Args)+1), size))
-	defer C.free(unsafe.Pointer(array))
-	parts := unsafe.Slice(array, len(c.Args)+1)
+	// What a call gets stays where it is until it returns. The last is NULL.
+	parts := make([]*byte, len(c.Args)+1)
 	for i, arg := range c.Args {
-		parts[i] = C.CString(arg)
-		defer C.free(unsafe.Pointer(parts[i]))
+		parts[i] = &append([]byte(arg), 0)[0]
 	}
-	command := C.pocketbox_command_new(array)
-	defer C.pocketbox_command_free(command)
+	command := lib.CommandNew(&parts[0])
+	defer lib.CommandFree(command)
 	if c.User != "" {
-		withText(c.User, func(name *C.char) { C.pocketbox_command_user(command, name) })
+		lib.CommandUser(command, c.User)
 	}
 	if c.Dir != "" {
-		withText(c.Dir, func(path *C.char) { C.pocketbox_command_folder(command, path) })
+		lib.CommandFolder(command, c.Dir)
 	}
 	for _, variable := range c.Env {
 		name, value, _ := bytes.Cut([]byte(variable), []byte("="))
-		withText(string(name), func(name *C.char) {
-			withText(string(value), func(value *C.char) {
-				C.pocketbox_command_env(command, name, value)
-			})
-		})
+		lib.CommandEnv(command, string(name), string(value))
 	}
 	if len(c.Stdin) > 0 {
-		C.pocketbox_command_input(command, unsafe.Pointer(&c.Stdin[0]), C.size_t(len(c.Stdin)))
+		lib.CommandInput(command, unsafe.Pointer(&c.Stdin[0]), uintptr(len(c.Stdin)))
 	}
 	if c.open {
-		C.pocketbox_command_open_input(command)
+		lib.CommandOpenInput(command)
 	}
-	var why *C.char
-	process := C.pocketbox_spawn(c.machine.machine, command, &why)
+	var why *byte
+	process := lib.Spawn(c.machine.machine, command, &why)
 	runtime.KeepAlive(c.machine)
-	if process == nil {
+	if process == 0 {
 		return reason(why)
 	}
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	c.process = process
 	if c.closed {
-		C.pocketbox_process_close_input(process)
+		lib.ProcessCloseInput(process)
 	}
 	return nil
 }
@@ -486,7 +461,7 @@ func (c *Cmd) follow() {
 	go func() {
 		select {
 		case <-c.context.Done():
-			c.signal(func() { C.pocketbox_process_kill(c.process) })
+			c.signal(func() { lib.ProcessKill(c.process) })
 		case <-c.ended:
 		}
 	}()
@@ -497,12 +472,12 @@ func (c *Cmd) follow() {
 		one := &oneAtATime{to: out}
 		out, errs = one, one
 	}
-	c.copy(out, func(to unsafe.Pointer, size C.size_t) C.size_t {
-		return C.pocketbox_process_read(process, to, size)
+	c.copy(out, func(to unsafe.Pointer, size uintptr) uintptr {
+		return lib.ProcessRead(process, to, size)
 	})
 	if errs != nil {
-		c.copy(errs, func(to unsafe.Pointer, size C.size_t) C.size_t {
-			return C.pocketbox_process_read_errors(process, to, size)
+		c.copy(errs, func(to unsafe.Pointer, size uintptr) uintptr {
+			return lib.ProcessReadErrors(process, to, size)
 		})
 	}
 }
@@ -529,13 +504,13 @@ func (o *oneAtATime) Write(piece []byte) (int, error) {
 	return o.to.Write(piece)
 }
 
-func (c *Cmd) copy(to io.Writer, read func(unsafe.Pointer, C.size_t) C.size_t) {
+func (c *Cmd) copy(to io.Writer, read func(unsafe.Pointer, uintptr) uintptr) {
 	c.copies.Add(1)
 	go func() {
 		defer c.copies.Done()
 		piece := make([]byte, 32<<10)
 		for {
-			count := read(unsafe.Pointer(&piece[0]), C.size_t(len(piece)))
+			count := read(unsafe.Pointer(&piece[0]), uintptr(len(piece)))
 			if count == 0 {
 				return
 			}
@@ -590,7 +565,7 @@ func (p *pipe) Write(bytes []byte) (int, error) {
 
 func (c *Cmd) write(piece []byte) error {
 	c.lock.Lock()
-	if c.process == nil {
+	if c.process == 0 {
 		c.lock.Unlock()
 		return io.ErrClosedPipe
 	}
@@ -598,29 +573,29 @@ func (c *Cmd) write(piece []byte) error {
 	c.writes.Add(1)
 	c.lock.Unlock()
 	defer c.writes.Done()
-	var why *C.char
-	return done(C.pocketbox_process_write(process, unsafe.Pointer(&piece[0]), C.size_t(len(piece)), &why), &why)
+	var why *byte
+	return done(lib.ProcessWrite(process, unsafe.Pointer(&piece[0]), uintptr(len(piece)), &why), &why)
 }
 
 func (p *pipe) Close() error {
 	p.c.lock.Lock()
 	defer p.c.lock.Unlock()
 	p.c.closed = true
-	if p.c.process != nil {
-		C.pocketbox_process_close_input(p.c.process)
+	if p.c.process != 0 {
+		lib.ProcessCloseInput(p.c.process)
 	}
 	return nil
 }
 
 // Stop asks the command to end, and kills it if it does not within grace. Wait is still to be called.
 func (c *Cmd) Stop(grace time.Duration) {
-	c.signal(func() { C.pocketbox_process_stop(c.process, C.uint64_t(grace.Milliseconds())) })
+	c.signal(func() { lib.ProcessStop(c.process, uint64(grace.Milliseconds())) })
 }
 
 func (c *Cmd) signal(send func()) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	if c.process != nil {
+	if c.process != 0 {
 		send()
 	}
 }
@@ -628,43 +603,37 @@ func (c *Cmd) signal(send func()) {
 // Wait waits until the command ends, and all it wrote is where it belongs. If that failed, it
 // returns the error of the writer, unless the command failed, too.
 func (c *Cmd) Wait() error {
-	if !c.started || c.process == nil {
+	if !c.started || c.process == 0 {
 		return errors.New("the command does not run")
 	}
 	// First, as the library returns below what nobody read.
 	c.copies.Wait()
-	var why *C.char
-	output := C.pocketbox_process_wait(c.process, &why)
+	var why *byte
+	output := lib.ProcessWait(c.process, &why)
 	close(c.ended)
 	c.lock.Lock()
 	process := c.process
-	c.process = nil
+	c.process = 0
 	c.lock.Unlock()
 	// They fail now, as it is over.
 	c.writes.Wait()
-	C.pocketbox_process_free(process)
-	defer C.pocketbox_output_free(output)
+	lib.ProcessFree(process)
+	defer lib.OutputFree(output)
 	if output != nil && output.code == 0 {
 		return c.lost
 	}
 	if err := c.context.Err(); err != nil {
-		C.pocketbox_string_free(why)
+		lib.StringFree(why)
 		return err
 	}
 	if output == nil {
 		return reason(why)
 	}
-	return &ExitError{int(output.code), C.GoStringN(output.err, C.int(output.err_size))}
-}
-
-func withText(text string, use func(*C.char)) {
-	c := C.CString(text)
-	defer C.free(unsafe.Pointer(c))
-	use(c)
+	return &ExitError{int(output.code), string(unsafe.Slice(output.err, output.errSize))}
 }
 
 // done is nil, or why the last call failed.
-func done(worked C.bool, why **C.char) error {
+func done(worked bool, why **byte) error {
 	if worked {
 		return nil
 	}
@@ -672,12 +641,12 @@ func done(worked C.bool, why **C.char) error {
 }
 
 // said is the text that a call returned, or why it failed.
-func said(text *C.char, why **C.char) (string, error) {
-	if text == nil {
+func said(what *byte, why **byte) (string, error) {
+	if what == nil {
 		return "", reason(*why)
 	}
-	defer C.pocketbox_string_free(text)
-	return C.GoString(text), nil
+	defer lib.StringFree(what)
+	return text(what), nil
 }
 
 func parse(text string, err error, to any) error {
@@ -687,7 +656,7 @@ func parse(text string, err error, to any) error {
 	return json.Unmarshal([]byte(text), to)
 }
 
-func reason(why *C.char) error {
-	defer C.pocketbox_string_free(why)
-	return errors.New(C.GoString(why))
+func reason(why *byte) error {
+	defer lib.StringFree(why)
+	return errors.New(text(why))
 }

@@ -2,7 +2,7 @@
 # Tries the library that scripts/lib.sh made: a program in C, linked both ways, Python on a Mac, and
 # the Go module.
 #
-# On Windows it needs the gcc of MinGW, which Go uses too, and that has only the shared library.
+# On Windows it needs the gcc of MinGW, which has only the shared library.
 set -eu
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -32,7 +32,8 @@ case $(uname) in
 Darwin)
 	c "$work/shared" "$lib/libpocketbox_c.dylib" -Wl,-rpath,"$lib"
 	c "$work/linked" "$lib/libpocketbox_c.a" -framework Hypervisor -liconv
-	(go vet ./... && go test -c -o "$go" .)
+	go vet ./...
+	CGO_ENABLED=0 go test -c -o "$go" .
 	try "$work/shared" # The JIT, without the entitlement.
 	# Apple's own, which macOS lets do less than others.
 	/usr/bin/python3 crates/pocketbox-c/tests/test.py "$lib/libpocketbox_c.dylib"
@@ -46,18 +47,21 @@ Darwin)
 Linux)
 	c "$work/shared" "$lib/libpocketbox_c.so" -Wl,-rpath,"$lib"
 	c "$work/linked" "$lib/libpocketbox_c.a" -lgcc_s -lutil -lrt -lpthread -lm -ldl
-	(go vet ./... && go test -race -c -o "$go" .)
+	go vet ./...
+	# The detector of races needs cgo. scripts/sdk.py builds without it.
+	go test -race -c -o "$go" .
 	try "$work/shared"
 	try "$work/linked"
 	"$go" -test.v
 	;;
 *)
-	export CC="${CC:-gcc}" CGO_ENABLED=1
+	export CC="${CC:-gcc}" CGO_ENABLED=0
 	c "$work/shared.exe" "$lib/pocketbox_c.dll"
-	(go vet ./... && go test -c -o "$go.exe" .)
-	export PATH="$lib:$PATH"
-	try "$work/shared.exe"
+	go vet ./...
+	go test -c -o "$go.exe" .
+	(export PATH="$lib:$PATH" && try "$work/shared.exe")
 	"$go.exe" -test.v
 	;;
 esac
-test ! -e "$work/cache"
+# Go keeps the library there, and nobody anything else.
+test "$(ls "$work/cache")" = lib

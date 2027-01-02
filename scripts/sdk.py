@@ -11,9 +11,9 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+import gomod
 from core import DIST, ROOT, library_names, verify
 
-MODULE = "github.com/loykin/pocketbox"
 TARGETS = {
     "aarch64-apple-darwin": "darwin-arm64",
     "x86_64-unknown-linux-gnu": "linux-amd64",
@@ -31,7 +31,6 @@ def package(out, native, manifest):
     if TARGETS.get(data["target"]) != host:
         raise ValueError(f"Cannot package {data['target']} for {host}")
     shared = library_names()[0]
-    link = shared if sys.platform == "win32" else "libpocketbox_c.a"
     core = out / f"pocketbox-core-{host}.zip"
     with zipfile.ZipFile(core, "w", zipfile.ZIP_DEFLATED) as sdk:
         for name in ["core.json", "pocketbox.h", *library_names()]:
@@ -39,20 +38,12 @@ def package(out, native, manifest):
         for name in ["LICENSE", "THIRD-PARTY.md"]:
             sdk.write(ROOT / name, name)
 
-    archive = out / f"pocketbox-go-{host}.zip"
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as sdk:
-        for name in ["go.mod", "pocketbox.go", "LICENSE", "THIRD-PARTY.md"]:
-            sdk.write(ROOT / name, "pocketbox/" + name)
-        for name in ["core.json", "pocketbox.h", link]:
-            sdk.write(native / name, "pocketbox/target/dist/go/" + name)
-
     env = dict(os.environ, POCKETBOX_LIB_DIR=str(native))
     run(sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", out,
         ROOT / "sdk/python", env=env)
     wheel, = out.glob("*.whl")
     for file, prefix, names in [
         (core, "", list(manifest["artifacts"])),
-        (archive, "pocketbox/target/dist/go/", ["pocketbox.h", link]),
         (wheel, "pocketbox/", [shared]),
     ]:
         with zipfile.ZipFile(file) as sdk:
@@ -65,23 +56,16 @@ def package(out, native, manifest):
             for name in names:
                 if hashlib.sha256(sdk.read(prefix + name)).hexdigest() != manifest["artifacts"][name]:
                     raise ValueError(f"Wrong {name} in {file}")
-    return core, archive, wheel
+    return core, wheel
 
 
-def test(work, archive, wheel, manifest):
-    with zipfile.ZipFile(archive) as sdk:
-        sdk.extractall(work)
-    env = dict(os.environ, GOWORK="off", GOPROXY="off", CGO_ENABLED="1",
-               POCKETBOX_CACHE_DIR=str(work / "cache"), UNKERNEL_RS_CACHE_DIR=str(work / "cache"),
+def test(work, native, wheel, manifest):
+    version = "v" + manifest["inputs"]["version"]
+    gomod.write(work / "module", [native])
+    gomod.native(work / "released", version, work / "module")
+    app, env = gomod.consumer(work, work / "released", version)
+    env.update(POCKETBOX_CACHE_DIR=str(work / "cache"), UNKERNEL_RS_CACHE_DIR=str(work / "cache"),
                POCKETBOX_DATA_DIR=str(work / "data"))
-    if sys.platform == "win32":
-        env["PATH"] = str(work / "pocketbox/target/dist/go") + os.pathsep + env["PATH"]
-    app = work / "app"
-    app.mkdir()
-    shutil.copyfile(ROOT / "examples/go/cmd/uppercase/main.go", app / "main.go")
-    run("go", "mod", "init", "example.org/consumer", cwd=app, env=env)
-    run("go", "mod", "edit", "-replace=" + MODULE + "=../pocketbox", cwd=app, env=env)
-    run("go", "mod", "tidy", cwd=app, env=env)
     result = subprocess.check_output(["go", "run", "."], cwd=app, env=env)
     if result != b"HELLO\n":
         raise RuntimeError(f"Unexpected Go output: {result!r}")
@@ -103,7 +87,8 @@ def test(work, archive, wheel, manifest):
         if actual != expected:
             raise RuntimeError(f"{cmd[0]} reported {actual!r}, expected {expected!r}")
     print(f"Go -> Python -> Go passed with core {expected}")
-    if (work / "cache").exists():
+    # The library itself is there, for Go, and no Linux.
+    if [p.name for p in (work / "cache").iterdir()] != ["lib"]:
         raise RuntimeError("SDK used the guest cache")
 
 
@@ -120,8 +105,8 @@ if __name__ == "__main__":
             raise ValueError("The CLI and SDKs use different core builds")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        core, archive, wheel = package(work, native, manifest)
-        test(work, archive, wheel, manifest)
+        core, wheel = package(work, native, manifest)
+        test(work, native, wheel, manifest)
         args.out.mkdir(parents=True, exist_ok=True)
-        for artifact in (core, archive, wheel):
+        for artifact in (core, wheel):
             print(shutil.copy2(artifact, args.out))

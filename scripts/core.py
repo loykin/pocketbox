@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import gomod
 import guest as guest_file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,18 +95,16 @@ def stage(build_id):
     if identity(data) != build_id:
         raise ValueError("Core inputs changed during compilation")
     lib = DIST / "lib"
-    go = DIST / "go"
-    for folder in (lib, go):
-        folder.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(HEADER, folder)
+    lib.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HEADER, lib)
     names = library_names()
     for name in names:
         shutil.copy2(ROOT / "target/release" / name, lib)
-    link = names[0] if sys.platform == "win32" else names[1]
-    shutil.copy2(lib / link, go)
     artifacts = {name: digest(lib / name) for name in names + ["pocketbox.h"]}
     manifest = dict(schema=1, core_id=build_id, inputs=data, artifacts=artifacts)
     (lib / "core.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    # For go.mod at the root.
+    gomod.write(DIST / "go", [lib])
     print(f"Core {data['version']} ({data['target']}) {build_id}")
 
 

@@ -6,16 +6,16 @@ The Go and Python libraries embed the [C API](../../crates/pocketbox-c/include/p
 
 ## Build the SDKs
 
-If you already have the ZIP or wheel, skip to [Go](#go) or [Python](#python). Otherwise start at the repository root with the [build prerequisites](../../README.md#building), Go 1.21 or newer with cgo, a C compiler and Python 3.9 or newer with pip and venv.
+For a released version, skip to [Go](#go) or [Python](#python). Otherwise start at the repository root with the [build prerequisites](../../README.md#building), Go 1.25 or newer and Python 3.9 or newer with pip and venv.
 
 ```sh
 scripts/core.sh
 python3 scripts/sdk.py --cli target/dist/pocketbox
 ```
 
-On Windows use `python` and `target/dist/pocketbox.exe` from Git Bash. The second command builds the host packages, runs a separate Go application and tests an installed wheel in a new virtual environment. The output goes to `target/dist/sdk`. Building the wheel may download Python build tools. Keep the [licence and source requirements](../../README.md#licence) in mind when distributing either SDK or a linked program.
+On Windows use `python` and `target/dist/pocketbox.exe` from Git Bash. The second command builds the host packages, gets the Go modules for a separate application as if they were released and tests an installed wheel in a new virtual environment. The output goes to `target/dist/sdk`. Building the wheel may download Python build tools. Keep the [licence and source requirements](../../README.md#licence) in mind when distributing either SDK or a linked program.
 
-To rebuild the bindings without Rust, unpack a trusted, matching Core ZIP for the build host and pass the directory containing `core.json`. The following example uses macOS arm64.
+To rebuild the packages without Rust, unpack a trusted, matching Core ZIP for the build host and pass the directory containing `core.json`. The following example uses macOS arm64.
 
 ```sh
 unzip target/dist/sdk/pocketbox-core-darwin-arm64.zip -d target/prebuilt
@@ -46,15 +46,14 @@ vm.stop()?;
 
 ## Go
 
-The [Go module](../../pocketbox.go) is `github.com/loykin/pocketbox`. It requires cgo and a C compiler. The ZIP contains the module, header and matching native library. A Git checkout alone lacks the binary.
-
-In a new application directory, put the ZIP for your host alongside `main.go`. For example, on an Apple Silicon Mac use the following commands. Omit `go mod init` in an existing module.
+The [Go module](../../pocketbox.go) is `github.com/loykin/pocketbox`. It needs Go 1.25 or newer, and no C compiler. In a new application directory use the following commands. Omit `go mod init` in an existing module.
 
 ```sh
-unzip pocketbox-go-darwin-arm64.zip
 go mod init example.org/myapp
-go mod edit -replace=github.com/loykin/pocketbox=./pocketbox
+go get github.com/loykin/pocketbox
 ```
+
+This works from the release v0.0.1 on. It also gets the module `loykin.github.io/pocketbox/native` with the libraries for all hosts, about 80 MB. Only the one for the host you build for goes into your program.
 
 Save this as `main.go`.
 
@@ -83,9 +82,11 @@ func main() {
 }
 ```
 
-Run `go mod tidy` followed by `go run .`. Expect `Linux aarch64`. Keep the unpacked module available at build time. The Go linker includes the library on macOS and Linux. On Windows, put `pocketbox/target/dist/go/pocketbox_c.dll` beside the built application or on PATH.
+Run `go mod tidy` followed by `go run .`. Expect `Linux aarch64`. `go build` makes one file, which needs no network and nothing else to be installed. `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build` builds it for another of the [supported hosts](../../README.md).
 
-For timeouts, stdin and separate output streams see [uppercase](../../examples/go/cmd/uppercase/main.go). To test from this checkout after `scripts/lib.sh`, use `go run ./examples/go/cmd/uppercase` and `go test .`. The [Go tests](../../pocketbox_test.go) cover server ports, snapshots, backups and pause/resume.
+At its first start a program unpacks the library to `lib` in the cache folder of the user, `~/.cache/pocketbox` or `%LOCALAPPDATA%\pocketbox\cache`, and uses it from there later. `POCKETBOX_CACHE_DIR` names another folder. If nothing can be kept there, each start unpacks it to a temporary folder. On macOS, a program signed with the hardened runtime also needs the entitlement `com.apple.security.cs.disable-library-validation`, unless the library is signed by the same team.
+
+For timeouts, stdin and separate output streams see [uppercase](../../examples/go/cmd/uppercase/main.go). In this checkout the module uses the library that `scripts/lib.sh` built. After that, use `go run ./examples/go/cmd/uppercase` and `go test .`. The [Go tests](../../pocketbox_test.go) cover server ports, snapshots, backups and pause/resume.
 
 ## Python
 

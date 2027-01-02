@@ -1,6 +1,6 @@
 # Core builds and SDK distribution
 
-The [installation guide](api/README.md) covers the Core archive, Go SDK ZIP and Python wheel. The registry and Go proxy options below are proposals. Neither public package installation path has been released.
+The [installation guide](api/README.md) covers the Core archive, the Go module and the Python wheel. Neither the Go module nor a Python package is published yet.
 
 The goal is for a developer to install by name and then run the first guest with an empty cache and no network. Build the Rust library with the pinned guest once per host. Keep kernels, images and the libraries containing them out of Git. Keep the application free of implicit downloads and CLI subprocesses.
 
@@ -50,13 +50,31 @@ The [upstream project list](https://github.com/pithings/unkernel/issues/63) incl
 | [libkrun-go](https://github.com/mishushakov/libkrun-go) | The system must provide libkrun. | This adds a manual prerequisite to the consuming app. |
 | [Wasmtime Python](https://github.com/bytecodealliance/wasmtime-py/blob/main/CONTRIBUTING.md) | Build tooling stages the host shared library inside the package. | Continue bundling the native library in each platform wheel. |
 
-## Proposed Go module hosting
+## The Go modules
 
-Keep the public import path `github.com/loykin/pocketbox`. For a release, generate a separate Go module for each supported host containing a small cgo package and its native archive. Use an immutable version per module. The main module contains the C API declarations and platform-specific files importing the appropriate native package for its linker flags. A developer building the main module from source also needs a local option for testing a new native build before publishing it.
+There are two, and neither needs cgo or a C compiler.
 
-Serve each native module from a controlled HTTPS endpoint with [go-import metadata and the Go proxy protocol](https://go.dev/ref/mod#vcs-find). Publish the version list, metadata, go.mod and module ZIP. Test public resolution with the standard Go proxy and checksum database before tagging a wrapper that requires those versions. A standalone ZIP attached to a GitHub release does not establish this dependency.
+| Module | What it has | Where it is |
+| --- | --- | --- |
+| `github.com/loykin/pocketbox` | The Go code at the root of this repository. It loads the library and calls it with [purego](https://github.com/ebitengine/purego). | In Git, with the tag of the release |
+| `loykin.github.io/pocketbox/native` | The shared library for each host, compressed, with its Core manifest. [scripts/gomod.py](../scripts/gomod.py) makes it of the three Core ZIPs. | In the GitHub release `go/loykin.github.io/pocketbox/native/@v` |
 
-Keep cgo and the host C compiler as build requirements. On macOS and Linux aim to link the guest statically into the application. Windows currently needs a DLL. Test a compatible static library or an explicit DLL deployment strategy before promising a single executable there.
+GitHub Pages only has [a small page](native/index.html) at the address of the second module. It leads the Go command to the release, whose tag makes the address of each file what the [Go proxy protocol](https://go.dev/ref/mod#goproxy-protocol) asks for. So no binary is in Git or on Pages.
+
+It is one module for all hosts, as `go get` and `go mod tidy` fetch the modules of other hosts in any case. Only the library for the host goes into a program.
+
+The root `go.mod` names the exact version of the second module. Its `replace` line applies in this repository alone, where the library is the one that was just built. The binding refuses a library with another ABI revision or Core ID. No compiler compares the Go declarations with `pocketbox.h`, so a [test](../native_test.go) does.
+
+The workflow [Go module](../.github/workflows/go-module.yml) puts the second module there once a release of pocketbox is published. Until it is done, others cannot build the new version. If it fails, start it again.
+
+### Before the first version
+
+A version that the public Go proxy has seen can never be changed. Do not ask for `github.com/loykin/pocketbox` with `go get` before v0.0.1 is published.
+
+1. In the settings of the repository, have Pages publish the folder `/docs` of `main`. Leave immutable releases off, as all versions of the second module go into one release.
+2. Start the workflow "Release" by hand, which publishes nothing.
+3. Start "Go module" by hand with the version `v0.0.1-rc.1` and the number of that run. It puts a trial version there, and gets it back over Pages and the release without the public proxy.
+4. Push the tag `v0.0.1`, check the draft and publish it. "Go module" runs by itself then.
 
 ## Proposed Python registry publishing
 
@@ -64,9 +82,7 @@ Publish one wheel per supported host and Python compatibility range under a sing
 
 ## Local experiment and remaining checks
 
-On macOS arm64 a temporary file-based Go proxy served a modified wrapper and a native module containing the current static library. A fresh consumer used `go get github.com/loykin/pocketbox` without a replace directive. With the proxy disabled after installation, the application built and printed `HELLO`. A vendored build passed too. The native module compressed to about 30 MiB. The linked application used system libraries and no pocketbox dylib.
-
-With Go 1.27.5, adding placeholder Linux and Windows modules to the test also caused `go get` to fetch them on macOS. Budget for multiple module downloads even though only one archive is linked. Those placeholders did not exercise native builds on those hosts.
+`scripts/sdk.py` serves both Go modules from folders. An empty project gets them by name without a `replace` line, builds with `CGO_ENABLED=0`, and runs with an empty cache. The CI does this on Linux and Windows. What only a real release shows is GitHub Pages, the download from the release and the public Go proxy.
 
 A separate clean Python environment installed `pocketbox` by name from a temporary local package index and ran the same example. The arm64 wheel was about 26 MiB. Neither test needed a guest cache. These tests bypassed public registries and did not verify public Go checksums, PyPI ownership or other hosts.
 

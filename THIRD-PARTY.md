@@ -44,4 +44,6 @@ A release has the licences of all of this in `pocketbox-notices.txt` and prints 
 - The base initramfs, disk template and Alpine Linux 3.24.4 image come from unkernel 0.3.0-261130-3ef745b, commit `3ef745b6d1bbe3c0af1f96cb0ed5591bf7ea2d56`. We replace `kw/layer/usr/bin/kwbox` with the tools compiled from the same commit as the kernel (`scripts/kernel/kwbox.sh`), and add its files for x86-64 and i386 programs (`scripts/kernel/x86.sh`). The initramfs has BusyBox (GPL-2.0-only) and unkernel's init, tools and drivers (GPL-2.0-or-later). The image has 18 packages, among them BusyBox, apk-tools and scanelf under GPL-2.0-only, and files of unkernel, GPL-2.0-or-later.
 - The Rust crates in `Cargo.lock` that the system needs, all usable under permissive licences (`scripts/release/notices.py` refuses others), and Rust's standard library.
 
+Programs in Go that use `github.com/loykin/pocketbox` also have [purego](https://github.com/ebitengine/purego) in them, Apache-2.0. The Go command gets it; it is not in anything that we publish.
+
 Whoever passes the executable on has to provide the corresponding source of the parts under the GPL.

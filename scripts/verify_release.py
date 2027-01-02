@@ -5,7 +5,8 @@ import sys
 import zipfile
 from pathlib import Path
 
-from core import identity
+from core import ROOT, identity
+from gomod import MODULE
 from sdk import TARGETS
 
 EXECUTABLES = {"darwin-arm64": "pocketbox-macos-arm64",
@@ -35,11 +36,10 @@ def verify_release(folder, tag):
         expected.add(path.name)
     for target, host in TARGETS.items():
         core = f"pocketbox-core-{host}.zip"
-        go = f"pocketbox-go-{host}.zip"
-        expected.update([core, go, EXECUTABLES[host]])
+        expected.update([core, EXECUTABLES[host]])
         manifest = read_manifest(folder / core)
-        if manifest != wheels.get(host) or manifest != read_manifest(folder / go):
-            raise ValueError(f"SDKs do not match the {host} core")
+        if manifest != wheels.get(host):
+            raise ValueError(f"The wheel does not match the {host} core")
         inputs = manifest["inputs"]
         if inputs["target"] != target or "v" + inputs["version"] != tag:
             raise ValueError(f"Wrong target or tag for {core}")
@@ -53,5 +53,12 @@ def verify_release(folder, tag):
         raise ValueError(f"Missing or unexpected release files: {expected ^ actual}")
 
 
+def verify_go_mod(text, tag):
+    """What a tag says of its Go module cannot be changed any more."""
+    if f"\t{MODULE} {tag}\n" not in text:
+        raise ValueError(f"go.mod does not require {MODULE} {tag}")
+
+
 if __name__ == "__main__":
+    verify_go_mod((ROOT / "go.mod").read_text(encoding="utf-8"), sys.argv[2])
     verify_release(Path(sys.argv[1]), sys.argv[2])
