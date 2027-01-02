@@ -528,20 +528,29 @@ fn a_command_gets_input_while_it_runs() {
     count.write(&much).unwrap();
     count.close_input();
     assert_eq!(count.wait().unwrap().text().trim(), "3000000");
-    let deaf = machine.command(["sleep", "100"]).open_input().spawn();
-    let deaf = deaf.unwrap();
+    let deaf = machine
+        .command(["sh", "-c", "read a; echo \"$a\"; exec sleep 100"])
+        .open_input()
+        .spawn()
+        .unwrap();
+    let long = Duration::from_secs(10);
     std::thread::scope(|scope| {
-        let write = scope.spawn(|| deaf.write(&much));
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(!write.is_finished());
+        let write = scope.spawn(|| {
+            deaf.write(b"ready\n").unwrap();
+            // A write can finish in the buffers before the kill takes effect.
+            while deaf.write(&much).is_ok() {}
+        });
+        assert_eq!(line(&deaf), "ready\n");
         deaf.kill();
-        assert!(write.join().unwrap().is_err());
+        let end = deaf.wait_timeout(long).unwrap().expect("it still runs");
+        assert_eq!(end.code, 128 + 9);
+        assert!(deaf.write(b"late").is_err());
+        write.join().unwrap();
     });
     // Nobody can write to these any more.
     assert_eq!(begin().output().unwrap().text(), "over\n");
     let left = "cat > /dev/null; touch /tmp/left";
     drop(machine.command(["sh", "-c", left]).open_input().spawn());
-    let long = Duration::from_secs(10);
     machine.wait_for(["test", "-e", "/tmp/left"], long).unwrap();
     let none = machine.command(["sleep", "1"]).spawn().unwrap();
     assert!(none.write(b"x").is_err());

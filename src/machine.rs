@@ -717,9 +717,10 @@ impl Machine {
                 all.retain(|other| !Arc::ptr_eq(&other.line, &line));
                 drop((all, line));
                 let end = outside(|| end).map_err(|e| (e.kind(), format!("{e:#}")));
+                // Once wait returns, no writer can add to the input.
+                input.end();
                 shared.said.lock().unwrap().end = Some(end);
                 shared.more.notify_all();
-                input.end();
             });
         }
         Process {
