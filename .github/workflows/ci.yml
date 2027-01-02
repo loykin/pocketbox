@@ -181,7 +181,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/test-msvc.ps1
-      - name: Test C (MinGW on Windows) and concurrent Go consumers
+      - name: Test Unicode paths in C (MinGW on Windows) and concurrent Go consumers
         run: scripts/test-c.sh
       - name: Test Go and Python SDKs in separate projects
         run: python scripts/sdk.py --cli "target/dist/pocketbox$(test "$RUNNER_OS" != Windows || echo .exe)"
@@ -213,13 +213,10 @@ jobs:
           cd "$RUNNER_TEMP/alone"
           time "$box" exec -- uname -a
           test ! -e cache
-          echo hello > note
-          mkdir 'output files'
-          packed='./output files/packed app.exe'
-          "$box" pack -o "$packed" --add note:/opt/note \
-            --run 'echo made > /etc/made' -- exec -- cat /etc/made /opt/note
-          "$packed" > output
-          test "$(tr '\n' ' ' < output)" = "made hello "
+          cd "$GITHUB_WORKSPACE"
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" scripts/path_cases.py cli "target/dist/$(basename "$box")"
       # Only to look at: how long one waits says nothing about whether it works.
       - name: Measure the waiting for short commands
         if: ${{ !cancelled() }}

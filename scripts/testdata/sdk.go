@@ -17,12 +17,21 @@ func check(err error) {
 
 func main() {
 	fmt.Println(pocketbox.Version(), pocketbox.ABIVersion(), pocketbox.CoreID(), pocketbox.Guest())
-	box := pocketbox.Options{File: "shared.qcow2", Memory: 256}
+	box := pocketbox.Options{
+		File:   os.Args[2],
+		Memory: 256,
+		Share:  []pocketbox.Folder{{From: os.Args[3], At: "/work", ReadOnly: true}},
+	}
 	if os.Args[1] == "create" {
 		check(pocketbox.Create(box, 0))
 	}
 	vm, err := pocketbox.Start(box)
 	check(err)
+	marker, err := vm.Run(context.Background(), "cat", "/work/marker")
+	check(err)
+	if marker != "mounted\n" {
+		panic("unexpected mounted file")
+	}
 	if os.Args[1] == "create" {
 		_, err = vm.Run(context.Background(), "sh", "-c", "echo go > ~/note")
 	} else {

@@ -76,7 +76,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/test-msvc.ps1
-      - name: Check C (MinGW on Windows), concurrent Go consumers and release packages
+      - name: Check Unicode paths in C and the release SDKs
         run: |
           scripts/test-c.sh
           py=python3
@@ -99,13 +99,10 @@ jobs:
           grep -q 'pocketbox-sources.tar of' notices
           grep -q 'GNU GENERAL PUBLIC LICENSE' notices
           test ! -e cache
-          echo hello > note
-          mkdir 'output files'
-          packed='./output files/packed app.exe'
-          "$box" pack -o "$packed" --add note:/opt/note \
-            --run 'echo made > /etc/made' -- exec -- cat /etc/made /opt/note
-          "$packed" > output
-          test "$(tr '\n' ' ' < output)" = "made hello "
+          cd "$GITHUB_WORKSPACE"
+          py=python3
+          if [ "$RUNNER_OS" = Windows ]; then py=python; fi
+          "$py" scripts/path_cases.py cli "release/$FILE"
       - name: Needs no glibc newer than 2.35, and has the guest its sources are listed for
         if: runner.os == 'Linux'
         run: |

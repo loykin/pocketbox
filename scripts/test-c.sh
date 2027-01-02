@@ -18,12 +18,9 @@ c() {
 	shift
 	"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$lib" crates/pocketbox-c/tests/test.c -o "$out" "$@"
 }
-# With a folder for its boxes.
+python=python3
 try() {
-	folder="$1-test boxes"
-	mkdir "$folder"
-	"$1" "$folder"
-	test -f "$folder/copy.qcow2"
+	"$python" scripts/path_cases.py c "$1"
 }
 signed() {
 	codesign --force --sign - --entitlements scripts/pocketbox.entitlements "$1" 2>/dev/null
@@ -58,6 +55,7 @@ Linux)
 	;;
 *)
 	export CC="${CC:-gcc}" CGO_ENABLED=0
+	python=python
 	c "$work/shared.exe" -municode "$lib/pocketbox_c.dll"
 	go vet ./...
 	go test -c -o "$go.exe" .

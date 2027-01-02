@@ -95,8 +95,7 @@ if [ -n "$hypervisor" ] && ! grep -q '^hypervisor: [1-9]' stats; then
 	exit 1
 fi
 test ! -e cache
-echo hello >note
-"$box" pack -o packed --add note:/opt/note --run 'echo made > /etc/made' -- exec -- cat /etc/made /opt/note
-test "$(./packed | tr '\n' ' ')" = "made hello "
+cd "$OLDPWD"
+python3 scripts/path_cases.py cli "$box"
 
 step All passed

@@ -13,6 +13,7 @@ from pathlib import Path
 
 import gomod
 from core import DIST, ROOT, library_names, verify
+from path_cases import paths
 
 TARGETS = {
     "aarch64-apple-darwin": "darwin-arm64",
@@ -82,10 +83,18 @@ def test(work, native, wheel, manifest):
     run("go", "build", "-o", consumer, ".", cwd=app, env=env)
     data = manifest["inputs"]
     expected = f"{data['version']} {data['abi']} {manifest['core_id']} {data['guest']['release']}"
-    for cmd in ([consumer, "create"], [python, "-I", fixtures / "sdk.py"], [consumer, "read"]):
-        actual = subprocess.check_output(cmd, cwd=app, env=env, text=True, timeout=120).strip()
-        if actual != expected:
-            raise RuntimeError(f"{cmd[0]} reported {actual!r}, expected {expected!r}")
+    for folder in paths("Go -> Python -> Go"):
+        disk = folder / (folder.name + ".qcow2")
+        share = folder / "input"
+        share.mkdir()
+        (share / "marker").write_bytes(b"mounted\n")
+        for cmd in ([consumer, "create"], [python, "-I", fixtures / "sdk.py"], [consumer, "read"]):
+            actual = subprocess.check_output([*cmd, disk, share], cwd=app, env=env,
+                                             text=True, timeout=120).strip()
+            if actual != expected:
+                raise RuntimeError(f"{cmd[0]} reported {actual!r}, expected {expected!r}")
+            if not disk.is_file():
+                raise RuntimeError("Missing shared disk at the requested path")
     print(f"Go -> Python -> Go passed with core {expected}")
     # The library itself is there, for Go, and no Linux.
     if [p.name for p in (work / "cache").iterdir()] != ["lib"]:
