@@ -125,10 +125,51 @@ jobs:
   sources:
     uses: ./.github/workflows/sources.yml
 
+  # Also by hand, so that it is known before there is a tag.
+  check:
+    name: Check the three sets of packages
+    needs: [build, sources]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: release
+          pattern: "{linux-x64,windows-x64,macos-arm64,notices,sources}"
+          merge-multiple: true
+      - run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          python3 scripts/verify_release.py release "v$version"
+
+  # The workflow "Go module" makes it again once the release is published. It keeps nothing else from
+  # being released: what it finds after the tag is for the next version.
+  go:
+    name: Build programs in Go for each host with the libraries
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: release
+          pattern: "{linux-x64,windows-x64,macos-arm64}"
+          merge-multiple: true
+      - run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          for version in "v$version" "v$version-rc.1"; do
+            python3 scripts/gomod.py "$version" "$RUNNER_TEMP/$version" release/pocketbox-core-*.zip
+          done
+
   release:
     name: Draft the release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [build, sources]
+    needs: [build, sources, check]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -142,11 +183,6 @@ jobs:
           path: release
           pattern: "{linux-x64,windows-x64,macos-arm64,notices,sources}"
           merge-multiple: true
-      - name: Check the three sets of packages before drafting
-        run: python3 scripts/verify_release.py release "$GITHUB_REF_NAME"
-      # The workflow "Go module" makes it again once the release is published.
-      - name: Programs in Go for each host build with these libraries
-        run: python3 scripts/gomod.py "$GITHUB_REF_NAME" "$RUNNER_TEMP/module" release/pocketbox-core-*.zip
       # All packages name it as the place of the source and the licences.
       - name: The guest has its release
         env:

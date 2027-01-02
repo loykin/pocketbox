@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -124,12 +125,20 @@ def consumer(work, released, version):
     known = Path(subprocess.check_output(["go", "env", "GOMODCACHE"], cwd=ROOT, text=True).strip())
     proxy = work / "proxy"
     shutil.copytree(released, proxy / MODULE / "@v")
-    tracked = subprocess.check_output(
-        ["git", "ls-files", "-z", "-c", "-o", "--exclude-standard", "--", ".", ":!.claude"], cwd=ROOT)
-    files = [(name, ROOT / name) for name in tracked.decode().split("\0")
-             if name and (ROOT / name).is_file()]
+    # What a tag has, and not what else is in the folder: a release has its packages there.
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT)
+    files = {name: ROOT / name for name in tracked.decode().split("\0")
+             if name and (ROOT / name).is_file()}
     go_mod = (ROOT / "go.mod").read_text(encoding="utf-8")
-    package(proxy / ROOT_MODULE / "@v", ROOT_MODULE, version, go_mod, files)
+    if "-" in version:
+        # A trial of the libraries. That go.mod names the version of a release is checked by
+        # verify_release.py, and here as nothing else can be found.
+        go_mod, count = re.subn(rf"(\t{re.escape(MODULE)}) v\S+", rf"\g<1> {version}", go_mod)
+        if count != 1:
+            raise ValueError("go.mod does not require the libraries")
+    files["go.mod"] = work / "root.mod"
+    files["go.mod"].write_bytes(go_mod.encode())
+    package(proxy / ROOT_MODULE / "@v", ROOT_MODULE, version, go_mod, files.items())
     env = dict(os.environ, GOWORK="off", GOSUMDB="off", GOFLAGS="-modcacherw", CGO_ENABLED="0",
                GOMODCACHE=str(work / "modules"),
                GOPROXY=f"{proxy.as_uri()},{(known / 'cache/download').as_uri()},off")
@@ -141,6 +150,10 @@ def consumer(work, released, version):
     for command in (["mod", "init", "example.org/consumer"], ["get", f"{ROOT_MODULE}@{version}"],
                     ["mod", "tidy"], ["mod", "verify"]):
         subprocess.run(["go", *command], cwd=app, env=env, check=True)
+    for module in [ROOT_MODULE, MODULE]:
+        chosen = subprocess.check_output(["go", "list", "-m", module], cwd=app, env=env, text=True)
+        if chosen.split() != [module, version]:
+            raise ValueError(f"{chosen.strip()} was taken, and not {version}")
     return app, env
 
 

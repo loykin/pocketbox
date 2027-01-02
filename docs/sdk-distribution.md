@@ -65,7 +65,7 @@ It is one module for all hosts, as `go get` and `go mod tidy` fetch the modules 
 
 The root `go.mod` names the exact version of the second module. Its `replace` line applies in this repository alone, where the library is the one that was just built. The binding refuses a library with another ABI revision or Core ID. No compiler compares the Go declarations with `pocketbox.h`, so a [test](../native_test.go) does.
 
-The workflow [Go module](../.github/workflows/go-module.yml) puts the second module there once a release of pocketbox is published. Until it is done, others cannot build the new version. If it fails, start it again.
+The workflow [Go module](../.github/workflows/go-module.yml) puts the second module there once a release of pocketbox is published. Until it is done, others cannot build the new version. If it fails, start it again: it goes on with the files that are there, and refuses others for the same version.
 
 ### Before the first version
 

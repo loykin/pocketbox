@@ -28,8 +28,8 @@ pocketbox = { path = "$root" }
 [workspace]
 EOF
 cp examples/uppercase.rs "$work/app/src/main.rs"
-# The versions that are tested here.
-cp Cargo.lock "$work/app"
+# The versions that are tested here. With FRESH set those that a new project gets today.
+[ -n "${FRESH:-}" ] || cp Cargo.lock "$work/app"
 (
 	cd "$work/app"
 	unset POCKETBOX_EMBED

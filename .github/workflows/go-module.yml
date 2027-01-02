@@ -42,23 +42,15 @@ jobs:
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ github.event.release.tag_name || inputs.version }}
       RUN: ${{ inputs.run }}
-      TAG: go/loykin.github.io/pocketbox/native/@v
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Is it a new version, and a trial if by hand
+      - name: Is it a version, and a trial if by hand
         run: |
           [[ $VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             [[ $VERSION == *-* && $RUN =~ ^[0-9]+$ ]]
-          fi
-          gh api "repos/$GH_REPO/releases" --paginate \
-            --jq ".[] | select(.tag_name == \"$TAG\") | .assets[].name" > there
-          # The last that is put there. Without it a run failed, and can be started again.
-          if grep -Fx "$VERSION.info" there; then
-            echo "::error::$VERSION is there already, and must not change"
-            exit 1
           fi
       - name: Get the libraries
         run: |
@@ -74,18 +66,7 @@ jobs:
       - name: Make the module, and build programs with it
         run: python3 scripts/gomod.py "$VERSION" module cores/*.zip
       - name: Put it into the release
-        run: |
-          { sed -n 's/\.info$//p' there; echo "$VERSION"; } | sort -V > module/list
-          if ! gh release view "$TAG" > /dev/null 2>&1; then
-            echo 'The files of `loykin.github.io/pocketbox/native`, for the Go command. [github.com/loykin/pocketbox](https://github.com/loykin/pocketbox) uses this module, and nobody has to download anything here. The source and the licences of the Linux inside are in the release that the README.md of each version names.' > notes.md
-            gh release create "$TAG" --prerelease --target "$GITHUB_SHA" \
-              --title "The libraries for Go" --notes-file notes.md
-          fi
-          # What a version is found by comes last, so that half of one is never seen.
-          cd module
-          gh release upload "$TAG" "$VERSION.zip" "$VERSION.mod" --clobber
-          gh release upload "$TAG" "$VERSION.info"
-          gh release upload "$TAG" list --clobber
+        run: scripts/release/go-module.sh "$VERSION" module
       - name: Get it as others do, but for the public proxy
         env:
           GOPROXY: direct
