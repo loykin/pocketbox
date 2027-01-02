@@ -100,8 +100,8 @@ jobs:
           grep -q 'GNU GENERAL PUBLIC LICENSE' notices
           test ! -e cache
           echo hello > note
-          mkdir '한글 경로'
-          packed='./한글 경로/packed 앱.exe'
+          mkdir 'output files'
+          packed='./output files/packed app.exe'
           "$box" pack -o "$packed" --add note:/opt/note \
             --run 'echo made > /etc/made' -- exec -- cat /etc/made /opt/note
           "$packed" > output

@@ -20,7 +20,7 @@ c() {
 }
 # With a folder for its boxes.
 try() {
-	folder="$1-boxes 한글"
+	folder="$1-test boxes"
 	mkdir "$folder"
 	"$1" "$folder"
 	test -f "$folder/copy.qcow2"

@@ -26,7 +26,8 @@ try {
     $env:Path = "$lib;$env:Path"
     & cl.exe /nologo /utf-8 /std:c11 /MT "/I$lib" crates/pocketbox-c/tests/test.c "$lib\pocketbox_c.dll.lib" "/Fo$work\test.obj" "/Fe$work\test.exe"
     if ($LASTEXITCODE) { throw 'MSVC build failed' }
-    $boxes = New-Item -ItemType Directory -Path "$work\한글 경로"
+    # Reproduce the CP949 argument conversion failure with two Hangul syllables.
+    $boxes = New-Item -ItemType Directory -Path "$work\boxes `u{D55C}`u{AE00}"
     & "$work\test.exe" $boxes.FullName
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$boxes\copy.qcow2")) {
         throw 'MSVC C API test failed'
